@@ -1,0 +1,237 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
+	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
+	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
+	"github.com/adrianliechti/wingman-engine/pkg/model/qwen"
+)
+
+type config struct {
+	graph.Config
+	Ink  *inkling.Config `json:"-"`
+	M5   *mistral.Config `json:"-"`
+	Muse *muse.Config    `json:"-"`
+	Q4   *qwen.Config    `json:"-"`
+}
+
+func configuredBatch(key string, fallback, limit int) (int, error) {
+	s := os.Getenv(key)
+	if s == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > limit {
+		return 0, fmt.Errorf("%s must be in 1..%d", key, limit)
+	}
+	return n, nil
+}
+
+func readConfig(dir string) (config, error) {
+	var c config
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if os.IsNotExist(err) {
+		if data, e := os.ReadFile(filepath.Join(dir, "params.json")); e == nil {
+			c.Config, c.M5, err = mistral.Parse(data)
+			return c, err
+		}
+	}
+	if err != nil {
+		return c, err
+	}
+	if err = json.Unmarshal(raw, &c); err != nil {
+		return c, err
+	}
+	if c.Type == "inkling2_loop" {
+		c.Config, c.Ink, err = inkling.Parse(raw)
+		return c, err
+	}
+	if c.Type == "muse_glimmer" {
+		c.Config, c.Muse, err = muse.Parse(raw)
+		return c, err
+	}
+	if c.Type == "qwen4_moe" {
+		var nested struct {
+			Text json.RawMessage `json:"text_config"`
+		}
+		if err = json.Unmarshal(raw, &nested); err != nil {
+			return c, err
+		}
+		var q qwen.Config
+		if err = json.Unmarshal(nested.Text, &q); err != nil {
+			return c, fmt.Errorf("qwen4_moe text_config: %w", err)
+		}
+		if err = json.Unmarshal(nested.Text, &c); err != nil {
+			return c, err
+		}
+		c.Type, c.Q4, c.Intermediate, c.Theta = "qwen4_moe", &q, q.ExpertWidth, q.Rope.Theta
+	}
+	if c.Dim == 0 && c.Heads > 0 {
+		c.Dim = c.Hidden / c.Heads
+	}
+	return c, nil
+}
+
+func (c config) validate() error {
+	if c.Ink != nil {
+		if err := c.Ink.Validate(c.Config); err != nil {
+			return err
+		}
+	} else if c.M5 != nil {
+		if err := c.M5.Validate(c.Config); err != nil {
+			return err
+		}
+	} else if c.Q4 != nil {
+		if err := c.Q4.Validate(c.Config); err != nil {
+			return err
+		}
+		if c.Sliding || c.Scaling != nil || c.Quantization != nil || (c.Activation != "" && c.Activation != "silu") {
+			return errors.New("expected Qwen4 SiLU, default RoPE and floating point source weights")
+		}
+	} else if c.Muse != nil {
+		if err := c.Muse.Validate(c.Config); err != nil {
+			return err
+		}
+	} else if c.Type == "muse_glimmer" {
+		return errors.New("muse_glimmer requires packed fractional_q4 INT4 or ModelOpt NVFP4 weights")
+	} else {
+		return fmt.Errorf("unsupported architecture %q (expected qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
+	}
+	if c.Hidden <= 0 || c.Hidden > 65536 || c.Intermediate <= 0 || c.Intermediate > 262144 ||
+		c.Heads <= 0 || c.Heads > 512 || c.KVHeads <= 0 || c.Heads%c.KVHeads != 0 ||
+		c.Dim <= 0 || c.Dim%2 != 0 || c.Dim > 1024 || c.Layers <= 0 || c.Layers > 512 ||
+		c.Vocab <= 0 || c.Vocab > 1<<20 || c.MaxLen <= 0 || c.Epsilon <= 0 || c.Ink == nil && c.Theta <= 0 || c.EOS < 0 || c.EOS >= c.Vocab {
+		return errors.New("invalid model dimensions or parameters")
+	}
+	return nil
+}
+
+// Report describes a local snapshot without allocating weights. Estimates
+// cover eligible matrices only and exclude activations and device overhead.
+type Report struct {
+	Architecture                                             string
+	KVBytesAt4096, KVBytesAt4096Int8, KVBytesAt4096Int4      int64
+	Supported                                                bool
+	Reason                                                   string `json:",omitempty"`
+	Shards, Tensors                                          int
+	DiskEmbeddingBytes                                       int64 `json:",omitempty"`
+	ContextLimit                                             int   `json:",omitempty"`
+	SourceBytes, WeightBytes4, WeightBytes8, KVBytesPerToken int64
+	WeightBytesSourceExperts4                                int64 `json:",omitempty"`
+	WeightBytes4ExpertGroup64                                int64 `json:",omitempty"`
+	WeightBytes8Experts4                                     int64 `json:",omitempty"`
+}
+
+// Inspect reads the headers of a local snapshot by name or explicit path.
+func Inspect(dir string) (Report, error) {
+	dir, err := ModelPath(dir)
+	if err != nil {
+		return Report{}, err
+	}
+	c, err := readConfig(dir)
+	if err != nil {
+		return Report{}, err
+	}
+	s, err := checkpoint.Open(dir)
+	if err != nil {
+		return Report{}, err
+	}
+	r := Report{Architecture: c.Type, Shards: s.Shards, Tensors: len(s.Tensors), SourceBytes: s.Size, WeightBytes4: s.Bytes(4), WeightBytes8: s.Bytes(8)}
+	if err = c.validate(); err == nil {
+		var plan *graph.Program
+		plan, err = planModel(c, s, c.MaxLen)
+		if err == nil {
+			report(plan, &r)
+			r.Supported = true
+			r.ContextLimit = c.MaxLen
+			return r, nil
+		}
+	}
+	r.Reason = err.Error()
+	return r, nil
+}
+
+func planModel(c config, s *checkpoint.Snapshot, limit int) (*graph.Program, error) {
+	if c.Ink != nil {
+		return c.Ink.Plan(c.Config, s, limit)
+	}
+	if c.Muse != nil {
+		return c.Muse.Plan(c.Config, s, limit)
+	}
+	if c.M5 != nil {
+		return c.M5.Plan(c.Config, s, limit)
+	}
+	return c.Q4.Plan(c.Config, s, limit)
+}
+func report(p *graph.Program, r *Report) {
+	r.WeightBytes4, r.WeightBytes8 = 0, 0
+	bits4 := 4
+	if p.Config.Type == "mistral5_nano" {
+		bits4 = 0 // the native MXFP4 checkpoint keeps BF16 dense layers
+	}
+	for _, b := range p.Buffers {
+		if b.Name == "" {
+			continue
+		}
+		if b.Packed != nil {
+			r.WeightBytes4 += int64(b.Packed.Size())
+			r.WeightBytes8 += int64(b.Packed.Size())
+			continue
+		}
+		size := func(bits, expertBits int) int64 {
+			if b.Vector {
+				return int64(b.N) * 4
+			}
+			return b.Tensor.Bytes(b.Bits(bits, expertBits))
+		}
+		r.WeightBytes4 += size(bits4, 0)
+		r.WeightBytes8 += size(8, 0)
+		if p.Config.Type == "qwen4_moe" {
+			if b.Expert {
+				expert := b.Tensor
+				expert.Q4Group64 = true
+				r.WeightBytes4ExpertGroup64 += expert.Bytes(b.Bits(4, 0))
+			} else {
+				r.WeightBytes4ExpertGroup64 += size(4, 0)
+			}
+			r.WeightBytesSourceExperts4 += size(0, 4)
+			r.WeightBytes8Experts4 += size(8, 4)
+		}
+	}
+	if p.Table != nil {
+		r.DiskEmbeddingBytes = p.Table.Bytes()
+	}
+	if p.Config.Type == "muse_glimmer" || p.Config.Type == "inkling2_loop" {
+		r.WeightBytes8 = 0
+	}
+	r.KVBytesPerToken = p.KVBytesPerToken
+	tokens := min(p.Config.MaxLen, 4096)
+	r.KVBytesAt4096 = int64(tokens)*r.KVBytesPerToken - int64(max(0, tokens-p.Slots))*p.WindowBytesPerToken
+
+	// The indexer and recurrent state retain their original precision.
+	var groups int64
+	for _, op := range p.Steps {
+		if op.Kind != "score" && op.Kind != "mix" {
+			continue
+		}
+		if op.Stride%32 != 0 {
+			return
+		}
+		slots := tokens
+		if op.Slots != 0 {
+			slots = min(tokens, op.Slots)
+		}
+		groups += int64(slots) * int64(op.Stride/32)
+	}
+	r.KVBytesAt4096Int8 = r.KVBytesAt4096 - groups*(32-9)*4
+	r.KVBytesAt4096Int4 = r.KVBytesAt4096 - groups*(32-5)*4
+}

@@ -1,0 +1,250 @@
+version: "3"
+
+vars:
+  WINGMAN_HOME: '{{default "" .WINGMAN_HOME}}'
+  WINGMAN_MODELS: '{{default "" .WINGMAN_MODELS}}'
+  REPO: '{{default "Qwen/Qwen4-35B-A3B" .REPO}}'
+  # Task normally lets a parent shell variable win over task-level env.
+  # Apply the resolved values to both weight caching and snapshot lookup.
+  MODEL_ENV: 'WINGMAN_HOME="$WM_HOME" WINGMAN_MODELS="$WM_MODEL_ROOT"'
+  MODEL_ROOT: '{{default (printf "%s/models" (default (printf "%s/.wingman" .HOME) .WINGMAN_HOME)) .WINGMAN_MODELS}}'
+  MODEL: '{{default (printf "%s/%s" .MODEL_ROOT (base .REPO)) .MODEL}}'
+  BACKEND: '{{default (ternary "metal" "cuda" (eq OS "darwin")) .BACKEND}}'
+  KV_BITS: '{{default "32" .KV_BITS}}'
+  BITS: '{{default "4" .BITS}}'
+  PROMPT: '{{default "What is the capital of Switzerland?" .PROMPT}}'
+  LISTEN: '{{default "127.0.0.1:8080" .LISTEN}}'
+  NAME: '{{default (ternary "muse" (ternary "mistral" (ternary "inkling" "qwen" (contains "Inkling" .MODEL)) (contains "NemoChonk" .MODEL)) (contains "Muse-Glimmer" .MODEL)) .NAME}}'
+
+env:
+  WM_HOME: '{{.WINGMAN_HOME}}'
+  WM_REPO: '{{.REPO}}'
+  WM_MODEL: '{{.MODEL}}'
+  WM_MODEL_ROOT: '{{.MODEL_ROOT}}'
+  WM_BACKEND: '{{.BACKEND}}'
+  WM_KV_BITS: '{{.KV_BITS}}'
+  WM_BITS: '{{.BITS}}'
+  WM_EXPERT_BITS: '{{default "0" .EXPERT_BITS}}'
+  WM_EXPERT_GROUP_SIZE: '{{default "0" .EXPERT_GROUP_SIZE}}'
+  WM_CONTEXT: '{{default "0" .CONTEXT}}'
+  WM_PROMPT: '{{.PROMPT}}'
+  WM_LISTEN: '{{.LISTEN}}'
+  WM_NAME: '{{.NAME}}'
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  download:
+    desc: Download the pinned raw Hugging Face files (resumes partial downloads)
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
+
+  verify:
+    desc: Verify the downloaded model files against Hugging Face checksums
+    cmds:
+      - VERIFY=1 env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
+
+  prepare:
+    internal: true
+    cmds:
+      - |
+        if [ "$WM_MODEL" = "$WM_MODEL_ROOT/${WM_REPO##*/}" ] || [ "$WM_MODEL" = "${WM_REPO##*/}" ]; then
+          env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
+        fi
+
+  run:
+    desc: Download once and stream an answer (override PROMPT, MODEL, BACKEND or BITS)
+    cmds:
+      - task: prepare
+      - task: gpu
+      - env {{.MODEL_ENV}} bin/wingman run -model "$WM_MODEL" -backend "$WM_BACKEND" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS" -context "$WM_CONTEXT" -prompt "$WM_PROMPT" {{.CLI_ARGS}}
+
+  server:
+    desc: Download once and start the local Wingman OpenAI API
+    cmds:
+      - task: prepare
+      - task: gpu-server
+      - env {{.MODEL_ENV}} bin/wingman-server -model "$WM_MODEL" -name "$WM_NAME" -listen "$WM_LISTEN" -backend "$WM_BACKEND" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS" -context "$WM_CONTEXT" {{.CLI_ARGS}}
+
+  demo:
+    desc: Offline smoke test with a tiny deterministic checkpoint
+    cmds:
+      - test -f "$WM_MODEL_ROOT/tiny/model.safetensors.index.json" || go run ./testdata/tiny.go "$WM_MODEL_ROOT/tiny"
+      - task: gpu
+      - env {{.MODEL_ENV}} bin/wingman run -model "$WM_MODEL_ROOT/tiny" -backend "$WM_BACKEND" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS" -prompt hello
+
+  inspect:
+    desc: Inspect the local checkpoint headers and memory estimates
+    cmds:
+      - env {{.MODEL_ENV}} go run ./cmd/wingman inspect -model "$WM_MODEL"
+
+  cli:
+    desc: Build a standalone CPU CLI
+    cmds:
+      - CGO_ENABLED=0 go build -o bin/wingman ./cmd/wingman
+
+  build-server:
+    desc: Build a CPU server using the sibling Wingman checkout
+    dir: server
+    cmds:
+      - CGO_ENABLED=0 go build -o ../bin/wingman-server .
+
+  gpu:
+    desc: Build the CLI for the selected backend
+    cmds:
+      - ./scripts/build.sh cli "$WM_BACKEND"
+
+  gpu-server:
+    desc: Build the server for the selected backend
+    cmds:
+      - ./scripts/build.sh server "$WM_BACKEND"
+
+  test:
+    desc: Run core, portable kernel and Wingman handler tests
+    cmds:
+      - go test ./...
+      - sh testdata/task-paths.sh
+      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch)$' .
+      - cd server && go test ./...
+
+  test-gpu:
+    desc: Compare real device logits with the CPU using tiny local checkpoints
+    cmds:
+      - ./scripts/build.sh test "$WM_BACKEND"
+
+  test-model:
+    desc: Check the local model tokenizer and a known completion
+    env:
+      WM_MTP: '{{default "0" .MTP}}'
+      WM_ASSISTANT: '{{default "" .ASSISTANT}}'
+      WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'
+      WM_DRAFT_TREE: '{{default "0" .DRAFT_TREE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh model-test "$WM_BACKEND"
+
+  bench:
+    desc: Time loading, prefill and fixed-token decode on a local model
+    env:
+      WM_PREFILL: '{{default "128" .PREFILL}}'
+      WM_DECODE: '{{default "32" .DECODE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh bench "$WM_BACKEND"
+
+  bench-kv:
+    desc: Compare FP32, INT8 and INT4 KV on the ds4 prompt text
+    env:
+      WM_COMPARE_KV: '1'
+      WM_PREFILL: '{{default "128" .PREFILL}}'
+      WM_DECODE: '{{default "32" .DECODE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
+
+  bench-activations:
+    desc: Compare CUDA activation precision on one checkpoint and teacher-forced text
+    env:
+      WM_COMPARE_ACTIVATIONS: '1'
+      WM_PREFILL: '{{default "2048" .PREFILL}}'
+      WM_DECODE: '{{default "64" .DECODE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
+
+  bench-weights:
+    desc: Compare Qwen4 or Mistral weight precision (requires RAM for the source model and disk for the packed caches)
+    env:
+      WM_COMPARE_WEIGHTS: '1'
+      WM_PREFILL: '{{default "128" .PREFILL}}'
+      WM_DECODE: '{{default "32" .DECODE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
+
+  bench-chat:
+    desc: Compare growing chat and agent prompts with warm and empty KV caches
+    env:
+      WM_MTP: '{{default "0" .MTP}}'
+      WM_ASSISTANT: '{{default "" .ASSISTANT}}'
+      WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'
+      WM_DRAFT_TREE: '{{default "0" .DRAFT_TREE}}'
+      WM_CHAT: '1'
+      WM_PREFILL: '128'
+      WM_DECODE: '8'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh bench "$WM_BACKEND"
+
+  bench-spec:
+    desc: Compare greedy decoding with Qwen4, Mistral 5 or Inkling MTP or a local Muse DFlash-2 assistant
+    env:
+      WM_ASSISTANT: '{{default (printf "%s-assistant" .MODEL) .ASSISTANT}}'
+      WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'
+      WM_DRAFT_TREE: '{{default "0" .DRAFT_TREE}}'
+      WM_GENERATE: '{{default "96" .GENERATE}}'
+      WM_RUNS: '{{default "3" .RUNS}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh bench-spec "$WM_BACKEND"
+
+  glimmer-prompts:
+    desc: Fetch the pinned glimmer-turbo prompts and the source excerpt used for long context
+    cmds:
+      - |
+        set -eu
+        mkdir -p .cache
+        file=$(mktemp .cache/glimmer-turbo.XXXXXXXX)
+        trap 'rm -f "$file"' EXIT
+        go run ./scripts/glimmer-prompts.go > "$file"
+        mv "$file" .cache/glimmer-turbo.json
+
+  bench-sampled:
+    desc: Time the first token and sampled generation separately for a prompt or JSON prompt file
+    env:
+      WM_MTP: '{{default "0" .MTP}}'
+      WM_ASSISTANT: '{{default "" .ASSISTANT}}'
+      WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'
+      WM_DRAFT_TREE: '{{default "0" .DRAFT_TREE}}'
+      WM_GENERATE: '{{default "700" .GENERATE}}'
+      WM_RUNS: '{{default "3" .RUNS}}'
+      WM_PROMPTS: '{{default "" .PROMPTS}}'
+      WM_RETRY: '{{default "0" .RETRY}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh bench-sampled "$WM_BACKEND"
+
+  bench-prefill:
+    desc: Measure warm prompt throughput with eight teacher-forced decode steps
+    env:
+      WM_PREFILL_SWEEP: '1'
+      WM_LENGTHS: '{{default "128,512,2048" .LENGTHS}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
+
+  bench-ds4:
+    desc: Benchmark the ds4 Qwen4 prompt file, lengths and repeat counts
+    env:
+      WM_LENGTHS: '{{default "128,512,2048,8192,16384" .LENGTHS}}'
+      WM_MTP: '{{default "0" .MTP}}'
+      WM_ASSISTANT: '{{default "" .ASSISTANT}}'
+      WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'
+      WM_DRAFT_TREE: '{{default "0" .DRAFT_TREE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
+
+  bench-intervals:
+    desc: Measure incremental prefill and 128 greedy decode steps per ds4 frontier
+    env:
+      WM_LENGTHS: '{{default "2048,4096,6144,8192" .LENGTHS}}'
+      WM_INTERVALS: '1'
+      WM_MTP: '{{default "0" .MTP}}'
+      WM_ASSISTANT: '{{default "" .ASSISTANT}}'
+      WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'
+      WM_DRAFT_TREE: '{{default "0" .DRAFT_TREE}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
+
+  bench-compare:
+    desc: Compare Metal kernels and prompt chunk sizes in one loaded model
+    env:
+      WM_PREFILL: '{{default "128" .PREFILL}}'
+      WM_DECODE: '{{default "32" .DECODE}}'
+      WM_COMPARE: '1'
+      WINGMAN_METAL_BATCH: '64'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh bench metal

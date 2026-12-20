@@ -1,0 +1,6 @@
+/wingman
+/bin/
+/models/
+/.cache/
+*.safetensors
+.DS_Store

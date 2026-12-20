@@ -1,0 +1,7 @@
+A small railway crosses the valley between two lakes. On a clear day you can see both stations from a wooden bridge near the middle of the line. The railway keeps a public record of every arrival and departure. A volunteer at each station copies the times into a book, and every Friday the two volunteers meet to compare their notes.
+
+In spring the volunteers decided to write a program to find the longest delay on each route. The first version sorted the records by date and then compared scheduled and actual times. It worked for most trains. One evening a train left just before midnight and reached the next station after the date had changed. The program claimed that the train had arrived almost a day early.
+
+The volunteers added a date to every time in the book. They also gave each train a number so that a later departure would still match the correct arrival. One volunteer suggested a simple test. Take the journeys from a single week, calculate each delay by hand, shuffle the pages and run the program again. The answer should stay the same no matter which station sent its records first.
+
+By the end of summer the list included buses, ferries and a cable car that ran only on weekends. The records were now too long to check by hand. To keep the work manageable, the volunteers wrote a short report for each day that listed the total number of trips, the number of missing entries and the three largest delays. They kept the original records in a separate file so that anyone could repeat the calculation.

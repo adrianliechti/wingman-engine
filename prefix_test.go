@@ -1,0 +1,299 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Compare retries, edited replies, incremental prompts and eviction against
+// rebuilding each sequence from zero. Use token IDs so random fixture outputs
+// can't stop the test at EOS or introduce invalid UTF-8.
+func checkPrefix(t *testing.T, e *Engine) {
+	t.Helper()
+	ctx := context.Background()
+	test := func(ids []int, prompt bool) []float32 {
+		t.Helper()
+		v, err := e.advance(ctx, ids, prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.cfg.Muse != nil {
+			e.cfg.Muse.Softcap(v)
+		}
+		return slices.Clone(v)
+	}
+	base := []int{23, 29, 37, 41, 24, 99, 55, 98, 17}
+	tail := []int{23, 1, 257, 4}
+	branch := append(slices.Clone(base), 42, 37, 11)
+	want := test(branch, true)
+	e.resetPrefix()
+	saved := test(base, true)
+	test(tail, false)
+	if n, err := e.resume(base); err != nil || n != len(base) {
+		t.Fatal(n, err)
+	}
+	if !slices.Equal(saved, test(nil, true)) {
+		t.Fatal("changed prompt logits on retry")
+	}
+	test(tail, false)
+	n, err := e.resume(branch)
+	if err != nil || n != len(base) {
+		t.Fatalf("unexpected shared prefix %d: %v", n, err)
+	}
+	got := test(branch[n:], true)
+	for i, v := range want {
+		if !(math.Abs(float64(v-got[i])) < 1e-3) {
+			t.Fatalf("restored logit %d = %f, want %f", i, got[i], v)
+		}
+	}
+	if e.slots == 0 || e.slots >= e.limit {
+		return
+	}
+	e.resetPrefix()
+	prompt := make([]int, min(e.slots+23, e.limit))
+	for i := range prompt {
+		prompt[i] = (i*19 + 37) % 251
+	}
+	test(prompt, true)
+	edit := slices.Clone(prompt)
+	edit[len(edit)-5]++
+	n, err = e.resume(edit)
+	expected := len(edit) - 5
+	if e.cfg.Ink != nil { // Editing before the saved convolution checkpoint requires replay.
+		expected = 0
+	}
+	if err != nil || n != expected {
+		t.Fatal("missed resident prefix", n, err)
+	}
+	got = test(edit[n:], true)
+	if n, err = e.resume(edit[:12]); err != nil || n != 0 {
+		t.Fatal("reused evicted KV", n, err)
+	}
+	want = test(edit, true)
+	for i, v := range want {
+		if !(math.Abs(float64(v-got[i])) < 1e-3) {
+			t.Fatalf("ring logit %d = %f, want %f", i, got[i], v)
+		}
+	}
+	if e.cfg.Muse == nil {
+		return
+	}
+	// Fill the spare slots, then overwrite the first key needed to
+	// answer the original question. Retry and change just the answer.
+	e.resetPrefix()
+	test(base, true)
+	want = test(tail, false)
+	free := e.slots - e.window + 1
+	test(prompt[:free-len(tail)], false)
+	if e.savedWindow || e.rewindFloor > len(base) {
+		t.Fatal("saved a window before eviction")
+	}
+	test(prompt[:8], false)
+	if !e.savedWindow || e.rewindFloor <= len(base) {
+		t.Fatal("missed first ring eviction")
+	}
+	if n, err := e.resume(append(slices.Clone(base), 31)); err != nil || n != len(base) {
+		t.Fatal("failed to restore prompt after eviction", n, err)
+	}
+	if got = test(tail, false); !slices.Equal(got, want) {
+		t.Fatal("restored prompt differs from a fresh pass")
+	}
+	test(tail, true)
+	if e.savedWindow {
+		t.Fatal("reused a window across different prompts")
+	}
+}
+
+func TestPrefix(t *testing.T) {
+	for _, dir := range []string{qFixture(t), museFixture(t)} {
+		e, err := Open(dir, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkPrefix(t, e)
+		e.Close()
+	}
+}
+
+type windowProbe struct {
+	runner
+	failSave, failRestore bool
+	saves, restores       int
+}
+
+func (p *windowProbe) windowCheckpoint(save bool) bool {
+	if save {
+		p.saves++
+		return !p.failSave
+	}
+	p.restores++
+	return !p.failRestore
+}
+
+func TestWindowCheckpoint(t *testing.T) {
+	c, err := readConfig(museFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode            string
+		reuse, restores int
+	}{
+		{"retry", 64, 1},
+		{"change-prompt", 0, 0},
+		{"save-failed", 0, 0},
+		{"restore-failed", 0, 1},
+	} {
+		p := &windowProbe{failSave: tc.mode == "save-failed", failRestore: tc.mode == "restore-failed"}
+		e := Engine{cfg: c, run: p, savedAt: 64, prefix: make([]int, 64), slots: 36, window: 32}
+		// A failed draft can touch more rows than it commits. Once the
+		// first key is evicted, a later write cannot recover the window.
+		for range 12 {
+			e.protectWindow(8)
+			e.record([]int{1}, 8)
+		}
+		ids := make([]int, 65)
+		if tc.mode == "change-prompt" {
+			ids[60] = 2
+		}
+		n, err := e.resume(ids)
+		if err != nil || n != tc.reuse || p.saves != 1 || p.restores != tc.restores {
+			t.Errorf("%s reused %d tokens, %d saves, %d restores, err %v", tc.mode, n, p.saves, p.restores, err)
+		}
+	}
+}
+
+func benchmarkChat(t *testing.T, e *Engine, text string) {
+	t.Helper()
+	type result struct {
+		text  string
+		end   Chunk
+		first time.Duration
+		ids   []int
+	}
+	budget := 8
+	if e.cfg.M5 != nil || e.cfg.Ink != nil {
+		budget = 1024
+	}
+	run := func(messages []Message) result {
+		t.Helper()
+		var res result
+		start := time.Now()
+		req := Request{Messages: messages, MaxTokens: budget}
+		for c, err := range e.generate(context.Background(), req, func(id int) { res.ids = append(res.ids, id) }) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.first == 0 && c.Text != "" {
+				res.first = time.Since(start)
+			}
+			res.text += c.Text
+			if c.Finish != "" {
+				res.end = c
+			}
+		}
+		if res.first == 0 || strings.TrimSpace(res.text) == "" {
+			t.Fatalf("no visible output within %d tokens: %+v", budget, res.end)
+		}
+		return res
+	}
+	history := []Message{{Role: "system", Text: "Read this background and answer the user's questions briefly.\n\n" + text[:min(500, len(text))]}, {Role: "user", Text: "What is the capital of France? Reply with one word."}}
+	first := run(history)
+	if e.draftTokens > 0 {
+		fmt.Printf("draft tokens per check: up to %d\n", e.draftTokens)
+	}
+	history = append(history, Message{Role: "assistant", Text: first.text}, Message{Role: "user", Text: "And Germany? One word."})
+	fmt.Println("request       cached/input  cached TTFT  fresh TTFT  speedup  reply")
+	var previous string
+	for _, step := range []string{"follow-up", "tool result", "retry"} {
+		if step == "tool result" {
+			// Preserve the completed turn. Simulate a tool exchange as
+			// text so this benchmark also runs without the server adapter.
+			history = append(history,
+				Message{Role: "assistant", Text: previous},
+				Message{Role: "user", Text: "Look up which country Bern is in."},
+				Message{Role: "assistant", Text: `<tool_call>
+{"name":"lookup","arguments":{"city":"Bern"}}
+</tool_call>`},
+				Message{Role: "user", Text: "<tool_response>Bern is in Switzerland.</tool_response>\nWhich country is Bern in? One word."})
+		}
+		cached := run(history)
+		e.resetPrefix()
+		fresh := run(history)
+		previous = fresh.text
+		if cached.text != fresh.text || !slices.Equal(cached.ids, fresh.ids) || cached.end.Finish != fresh.end.Finish || cached.end.OutputTokens != fresh.end.OutputTokens {
+			t.Fatalf("%s mismatch: cached %q, fresh %q", step, cached.text, fresh.text)
+		}
+		if cached.end.CachedTokens == 0 || fresh.end.CachedTokens != 0 {
+			t.Fatalf("%s invalid cache counts: %+v %+v", step, cached.end, fresh.end)
+		}
+		fmt.Printf("%-12s %5d/%-5d %11s %11s %7.2fx  %q\n", step, cached.end.CachedTokens, cached.end.InputTokens, cached.first.Round(time.Microsecond), fresh.first.Round(time.Microsecond), float64(fresh.first)/float64(cached.first), strings.TrimSpace(cached.text))
+	}
+}
+
+func TestCacheExpiryAndBoundaries(t *testing.T) {
+	e := fixture(t, Options{})
+	r := Request{Messages: []Message{{Role: "user", Text: "hello"}}, Cache: CacheControl{Key: "agent-a", TTL: time.Hour}}
+	check := func(want int) {
+		t.Helper()
+		text, end, err := collect(e, r)
+		if err != nil || text != "OK" || end.CachedTokens != want {
+			t.Fatal(text, end, err)
+		}
+	}
+	check(0)
+	check(63)
+	e.expires = time.Now().Add(-time.Second)
+	check(0)
+	r.Cache.Explicit = true
+	check(0)
+	check(0)
+	r.Cache.ThroughMessage = 1
+	check(0)
+	ids, _ := e.encode(r)
+	n, err := e.breakpoint(r, ids)
+	if err != nil || n <= 0 || n >= len(ids) {
+		t.Fatal(n, err)
+	}
+	check(n)
+	r.Cache.ThroughByte = 100
+	if _, _, err := collect(e, r); err == nil {
+		t.Fatal("invalid cache breakpoint accepted")
+	}
+	r.Cache.ThroughByte = 0
+	r.Cache.ThroughMessage = 2
+	if _, _, err := collect(e, r); err == nil {
+		t.Fatal("invalid cache message accepted")
+	}
+}
+
+func TestCacheTextBeforeToolCalls(t *testing.T) {
+	e := fixture(t, Options{})
+	r := Request{
+		Tools: []Tool{{Name: "read"}},
+		Messages: []Message{
+			{Role: "user", Text: "check"},
+			{Role: "assistant", Text: "checking", ToolCalls: []ToolCall{{Name: "read", Arguments: []byte(`{"path":"file"}`)}}},
+			{Role: "tool", Name: "read", Text: "content"},
+		},
+		Cache: CacheControl{Explicit: true, ThroughMessage: 2, ThroughByte: len("checking")},
+	}
+	ids, err := e.encode(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := e.breakpoint(r, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Cache.ThroughByte = 0
+	whole, err := e.breakpoint(r, ids)
+	if err != nil || text == 0 || text >= whole || whole >= len(ids) || len(r.Messages[1].ToolCalls) != 1 {
+		t.Fatalf("text %d, call %d, prompt %d, error %v", text, whole, len(ids), err)
+	}
+}

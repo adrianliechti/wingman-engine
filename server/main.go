@@ -1,0 +1,89 @@
+// Command server exposes a single local checkpoint via Wingman's OpenAI API.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	engine "github.com/adrianliechti/wingman-engine"
+	"github.com/adrianliechti/wingman-engine/server/local"
+	"github.com/adrianliechti/wingman/config"
+	"github.com/adrianliechti/wingman/pkg/policy/noop"
+	"github.com/adrianliechti/wingman/pkg/provider"
+	"github.com/adrianliechti/wingman/server/openai"
+	"github.com/go-chi/chi/v5"
+)
+
+func handler(name string, c provider.Completer) http.Handler {
+	cfg := &config.Config{Policy: noop.New()}
+	cfg.RegisterCompleter(name, c)
+	r := chi.NewMux()
+	r.Route("/v1", openai.New(cfg).Attach)
+	return http.MaxBytesHandler(r, 4<<20)
+}
+
+func main() {
+	var opts engine.Options
+	model := flag.String("model", engine.DefaultModel, "snapshot name in the shared models directory or explicit path")
+	name := flag.String("name", "", "served model ID (defaults to directory name)")
+	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address, no authentication")
+	flag.StringVar(&opts.Backend, "backend", "cpu", "cpu, metal or cuda")
+	flag.IntVar(&opts.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
+	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8)")
+	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "Qwen4 routed expert bits (4 or 8, 0 inherits -bits)")
+	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "Qwen4 INT4 routed expert group size (32 or 64, default 32)")
+	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
+	flag.BoolVar(&opts.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
+	flag.StringVar(&opts.DFlash2, "dflash2", "", "name or path of the matching Muse DFlash-2 assistant")
+	flag.BoolVar(&opts.DraftTree, "draft-tree", false, "verify alternative Muse DFlash-2 branches on CUDA or Metal")
+	flag.IntVar(&opts.DraftTokens, "draft-tokens", 0, "proposals per step")
+	flag.IntVar(&opts.Context, "context", 0, "context length")
+	sampling := flag.Bool("model-sampling", false, "use model-recommended sampling settings")
+	flag.Parse()
+	if *model == "" {
+		*model = engine.DefaultModel
+	}
+	if *name == "" {
+		*name = filepath.Base(filepath.Clean(*model))
+	}
+	e, err := engine.Open(*model, opts)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer e.Close()
+	srv := &http.Server{
+		Handler:           handler(*name, &local.Completer{Model: *name, Engine: e, ModelSampling: *sampling}),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(listener) }()
+	log.Printf("serving %s on http://%s/v1 (%s)", *name, listener.Addr(), opts.Backend)
+	select {
+	case <-ctx.Done():
+		timeout, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(timeout); err != nil {
+			srv.Close()
+		}
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}
+}

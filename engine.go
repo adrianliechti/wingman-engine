@@ -1,0 +1,566 @@
+// Package engine runs a local Hugging Face checkpoint. Generate is synchronous,
+// lazy and cancelable. Each engine owns a single reusable KV cache.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
+	"github.com/adrianliechti/wingman-engine/pkg/model"
+	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
+	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
+	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
+	"github.com/adrianliechti/wingman-engine/pkg/model/qwen"
+)
+
+type Options struct {
+	MTP             bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
+	DFlash2         string // directory containing the paired Muse assistant
+	DraftTree       bool   // verify alternative DFlash-2 branches on CUDA or Metal
+	DraftTokens     int    // maximum speculative tokens per verification, 0 for model default
+	KVBits          int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
+	Backend         string // cpu (default), metal or cuda
+	Bits            int    // 0 keeps source precision, 4/8 pack Qwen4, 8 packs Mistral dense weights
+	ExpertBits      int    // Qwen4 routed experts only, 0 inherits Bits
+	ExpertGroupSize int    // Qwen4 INT4 routed experts only, 0/32 for standard or 64 to save memory
+	CacheDir        string // defaults to WeightsDir(), "-" disables disk caching
+	Context         int    // defaults to the smaller of 4096 and the model limit
+}
+
+type Message = model.Message
+type Tool = model.Tool
+type ToolCall = model.ToolCall
+
+type Request struct {
+	Cache           CacheControl
+	Prompt          string // raw completion, mutually exclusive with Messages
+	Messages        []Message
+	Tools           []Tool // functions available in this chat
+	MaxTokens       int    // zero defaults to 256, or 1024 for Mistral and high-effort Inkling
+	Stop            []string
+	Temperature     float64 // zero for greedy decoding
+	TopK            int     // zero leaves the vocabulary unrestricted
+	TopP            float64 // zero or one disables nucleus sampling
+	MinP            float64 // minimum probability relative to the best token
+	PresencePenalty float64 // subtract once per distinct token already generated
+	ModelSampling   bool    // use the checkpoint's recommended sampling settings
+	Seed            uint64
+	Thinking        bool   // request higher reasoning effort for chat
+	ReasoningEffort string // off, minimal, low, medium, high, xhigh or max
+}
+
+type Finish string
+
+const (
+	EndTurn      Finish = "end_turn"
+	MaxTokens    Finish = "max_tokens"
+	ContextLimit Finish = "context_exceeded"
+	StopSequence Finish = "stop_sequence"
+)
+
+type Chunk struct {
+	ToolCall                                *ToolCall // a complete native invocation, without executing it
+	Speculation                             Speculation
+	Text                                    string
+	Finish                                  Finish
+	Stop                                    string
+	InputTokens, OutputTokens, CachedTokens int
+	CacheWriteTokens                        int
+}
+
+var ErrInvalidRequest = errors.New("invalid request")
+
+type runner interface {
+	// forward overwrites the cache from pos and returns the last token's
+	// raw projection for both greedy and temperature-based requests.
+	forward(ctx context.Context, ids []int, pos int) ([]float32, error)
+	close()
+	checkpoint(save bool) error
+	windowCheckpoint(save bool) bool
+}
+
+type Engine struct {
+	cacheKey                   string
+	expires                    time.Time
+	reuseLimit                 int
+	savedAt                    int
+	savedWindow                bool
+	promptLogits               []float32
+	cfg                        config
+	tok                        *tokenizer.BPE
+	limit                      int
+	slot                       chan struct{}
+	run                        runner
+	draftTokens                int
+	draftTree                  bool
+	prefix                     []int
+	window, slots, rewindFloor int
+}
+
+// Open loads a local snapshot by name or explicit path. See ModelPath.
+func Open(dir string, opts Options) (*Engine, error) {
+	if opts.Bits != 0 && opts.Bits != 4 && opts.Bits != 8 {
+		return nil, errors.New("bits must be 0, 4 or 8")
+	}
+	dir, err := ModelPath(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.DFlash2 != "" {
+		opts.DFlash2, err = ModelPath(opts.DFlash2)
+		if err != nil {
+			return nil, err
+		}
+	}
+	c, err := readConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err = c.validate(); err != nil {
+		return nil, err
+	}
+	if opts.ExpertBits != 0 && (c.Q4 == nil || opts.ExpertBits != 4 && opts.ExpertBits != 8) {
+		return nil, errors.New("expert bits must be 4 or 8 and require Qwen4")
+	}
+	if n := opts.ExpertGroupSize; n != 0 {
+		bits := opts.ExpertBits
+		if bits == 0 {
+			bits = opts.Bits
+		}
+		if c.Q4 == nil || bits != 4 || (n != 32 && n != 64) {
+			return nil, errors.New("expert group size must be 32 or 64 and requires Qwen4 INT4 routed experts")
+		}
+	}
+	if c.Ink != nil && opts.Bits == 8 {
+		return nil, errors.New("Inkling already has NVFP4 and MXFP8 experts, use bits 4 or 0")
+	}
+	if c.Muse != nil && opts.Bits == 8 {
+		return nil, errors.New("Muse is already packed, use bits 4 or 0")
+	}
+	// A 4-bit request for a checkpoint with native 4-bit tensors
+	// keeps the rest of its shipped mixed precision intact.
+	if opts.Bits == 4 && (c.Ink != nil || c.Muse != nil || c.M5 != nil) {
+		opts.Bits = 0
+	}
+	if opts.Context == 0 {
+		opts.Context = min(c.MaxLen, 4096)
+	}
+	if opts.Context < 2 || opts.Context > c.MaxLen {
+		return nil, fmt.Errorf("context must be between 2 and %d", c.MaxLen)
+	}
+	if (opts.Bits != 0 || opts.ExpertBits != 0) && opts.CacheDir == "" {
+		opts.CacheDir, err = WeightsDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.CacheDir == "-" {
+		opts.CacheDir = ""
+	}
+	snap, err := checkpoint.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	drafts, err := draftLength(c, opts)
+	if err != nil {
+		return nil, err
+	}
+	opts.DraftTokens = drafts
+	if c.Muse != nil && opts.Backend == "cuda" {
+		// Both KV rings need space for a whole batch before the first read.
+		c.PromptBatch, err = configuredBatch("WINGMAN_CUDA_BATCH", muse.CUDABatch, muse.CUDABatch)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var program *graph.Program
+	switch {
+	case opts.MTP && c.Ink != nil:
+		program, err = c.Ink.PlanMTP(c.Config, snap, opts.Context, dir)
+	case opts.MTP && c.M5 != nil:
+		program, err = c.M5.PlanMTP(c.Config, snap, opts.Context)
+	case opts.MTP:
+		program, err = c.Q4.PlanMTP(c.Config, snap, opts.Context)
+	case opts.DFlash2 != "":
+		program, err = c.Muse.PlanDFlash2(c.Config, snap, opts.Context, opts.DFlash2)
+	default:
+		program, err = planModel(c, snap, opts.Context)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = program.PackKV(opts.KVBits); err != nil {
+		return nil, err
+	}
+	tokPath := filepath.Join(dir, "tokenizer.json")
+	if _, err := os.Stat(tokPath); os.IsNotExist(err) {
+		tokPath = filepath.Join(dir, "tokenizer-compat", "tokenizer.json")
+	}
+	var tok *tokenizer.BPE
+	if c.M5 != nil {
+		tok, err = mistral.Load(filepath.Join(dir, "tekken.json"), c.Vocab)
+	} else {
+		tok, err = tokenizer.Load(tokPath, c.Vocab)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.Ink != nil {
+		if err = inkling.Configure(tok, c.EOS); err != nil {
+			return nil, err
+		}
+	}
+	if c.Muse != nil {
+		if err = muse.Configure(tok, c.Muse.BOS, c.EOS); err != nil {
+			return nil, err
+		}
+	}
+	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
+	switch opts.Backend {
+	case "", "cpu":
+		e.run, err = newCPU(program, opts)
+		if err != nil {
+			return nil, err
+		}
+	case "metal", "cuda":
+		e.run, err = newGPU(program, opts)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unknown backend %q", opts.Backend)
+	}
+	return e, nil
+}
+
+// StreamsThinking reports whether reasoning markers appear in the response.
+// Muse, Inkling and Mistral filter private blocks before streaming text.
+func (e *Engine) StreamsThinking() bool { return e.cfg.Q4 != nil }
+
+// Close waits for the current generation. Call after leaving the iterator.
+func (e *Engine) Close() {
+	e.slot <- struct{}{}
+	defer func() { <-e.slot }()
+	if e.run != nil {
+		e.run.close()
+		e.run = nil
+		e.resetPrefix()
+	}
+}
+
+func (e *Engine) encode(r Request) ([]int, error) {
+	if (r.Prompt == "") == (len(r.Messages) == 0) {
+		return nil, errors.New("provide either a prompt or chat messages")
+	}
+	if !r.validSampling() {
+		if r.ModelSampling {
+			return nil, errors.New("choose either model sampling or manual sampling settings")
+		}
+		return nil, errors.New("invalid sampling settings")
+	}
+	if r.MaxTokens < 0 {
+		return nil, errors.New("invalid generation settings")
+	}
+	switch r.ReasoningEffort {
+	case "", "none", "off", "minimal", "low", "medium", "high", "xhigh", "max":
+	default:
+		return nil, fmt.Errorf("unsupported reasoning effort %q", r.ReasoningEffort)
+	}
+	for _, s := range r.Stop {
+		if s == "" || !utf8.ValidString(s) {
+			return nil, errors.New("invalid stop sequence")
+		}
+	}
+	if r.Prompt != "" {
+		if len(r.Tools) > 0 {
+			return nil, errors.New("tools require chat messages")
+		}
+		if e.cfg.M5 != nil {
+			return append([]int{e.tok.Added["<s>"]}, e.tok.Encode(r.Prompt)...), nil
+		}
+		if e.cfg.Muse != nil {
+			return append([]int{e.cfg.Muse.BOS}, e.tok.Encode(r.Prompt)...), nil
+		}
+		return e.tok.Encode(r.Prompt), nil
+	}
+	return e.chat(r.Messages, r.Tools, r.effort(), true)
+}
+
+func (r Request) effort() string {
+	switch r.ReasoningEffort {
+	case "":
+		if r.Thinking {
+			return "high"
+		}
+	case "off", "none":
+	default:
+		return r.ReasoningEffort
+	}
+	return "off"
+}
+
+// Use the same template for generation and explicit cache boundaries.
+func (e *Engine) chat(messages []Message, tools []Tool, effort string, generation bool) ([]int, error) {
+	for _, m := range messages {
+		for _, c := range m.ToolCalls {
+			if m.Role != "assistant" || !c.Valid() {
+				return nil, errors.New("invalid assistant tool call")
+			}
+		}
+	}
+	render := qwen.ChatWithTools
+	switch {
+	case e.cfg.Ink != nil:
+		render = inkling.ChatWithTools
+	case e.cfg.Muse != nil:
+		render = muse.ChatWithTools
+	case e.cfg.M5 != nil:
+		render = mistral.ChatWithTools
+	}
+	return render(e.tok, messages, tools, effort, generation)
+}
+
+// Process native control tokens before joining UTF-8 fragments. A model
+// can finish a call with its end token, but never with a budget cutoff.
+type recipient interface {
+	Push(piece string) (visible bool, call *ToolCall, err error)
+}
+
+func (e *Engine) recipient(r Request, thinking bool) recipient {
+	if r.Prompt == "" {
+		switch {
+		case e.cfg.Ink != nil:
+			return &inkling.Recipient{Tools: len(r.Tools) > 0}
+		case e.cfg.Muse != nil:
+			return muse.NewRecipient(thinking, r.Tools...)
+		case e.cfg.M5 != nil:
+			return &mistral.Recipient{Thinking: thinking, Tools: len(r.Tools) > 0}
+		}
+	}
+	return nil
+}
+
+// Generate streams valid UTF-8 text followed by a terminal chunk with usage.
+// Breaking the range immediately releases the slot, including during prefill
+// errors. There is no producer goroutine to drain.
+func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error] {
+	return e.generate(ctx, r, nil)
+}
+
+// Benchmarks observe the complete token stream before stop handling,
+// special-token removal and filtering of private reasoning.
+func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) iter.Seq2[Chunk, error] {
+	return func(yield func(Chunk, error) bool) {
+		select {
+		case e.slot <- struct{}{}:
+			defer func() { <-e.slot }()
+		case <-ctx.Done():
+			yield(Chunk{}, ctx.Err())
+			return
+		}
+		if err := ctx.Err(); err != nil {
+			yield(Chunk{}, err)
+			return
+		}
+		if e.run == nil {
+			yield(Chunk{}, errors.New("engine closed"))
+			return
+		}
+		ids, err := e.encode(r)
+		if err == nil && len(ids) >= e.limit {
+			err = fmt.Errorf("prompt has %d tokens, context limit is %d", len(ids), e.limit)
+		}
+		if err != nil {
+			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			return
+		}
+		thinking := r.effort() != "off"
+		maxTokens := r.MaxTokens
+		if maxTokens == 0 {
+			maxTokens = 256
+			if e.cfg.M5 != nil || e.cfg.Ink != nil && thinking {
+				maxTokens = 1024
+			}
+		}
+		mark, err := e.breakpoint(r, ids)
+		if err != nil {
+			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			return
+		}
+		if r.Cache.Key != e.cacheKey || (!e.expires.IsZero() && !time.Now().Before(e.expires)) || mark == 0 {
+			e.resetPrefix()
+		}
+		e.cacheKey = r.Cache.Key
+		defer func() {
+			if mark == 0 {
+				e.resetPrefix()
+				return
+			}
+			ttl := r.Cache.TTL
+			if ttl == 0 {
+				ttl = 30 * time.Minute
+			}
+			e.expires = time.Now().Add(ttl)
+		}()
+		shared, err := e.resume(ids[:mark])
+		if err != nil {
+			e.resetPrefix()
+			yield(Chunk{}, err)
+			return
+		}
+		e.reuseLimit = 0
+		if r.Cache.Explicit {
+			e.reuseLimit = mark
+		}
+		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, Finish: MaxTokens}
+		if mark > shared && mark < len(ids) {
+			if _, err := e.advance(ctx, ids[shared:mark], true); err != nil {
+				e.resetPrefix()
+				yield(Chunk{}, err)
+				return
+			}
+			shared = mark
+		}
+		budget := min(maxTokens, e.limit-len(ids))
+		if budget < maxTokens {
+			final.Finish = ContextLimit
+		}
+		draw := e.sampler(r)
+		input := ids[shared:]
+		pending := ""
+		recipient := e.recipient(r, thinking)
+		var verified []int
+		if e.draftTokens > 0 {
+			defer func() {
+				// A stop string, cancellation or early iterator exit can leave
+				// verified tokens unconsumed. Limit reuse to the same boundary
+				// ordinary decoding would have reached at this point.
+				through := len(ids) + max(0, final.OutputTokens-1)
+				if len(e.prefix) > through && (e.reuseLimit == 0 || e.reuseLimit > through) {
+					e.reuseLimit = through
+				}
+			}()
+		}
+		for range budget {
+			if err := ctx.Err(); err != nil {
+				yield(Chunk{}, err)
+				return
+			}
+			var id int
+			switch {
+			case len(verified) > 0:
+				id, verified = verified[0], verified[1:]
+			case e.draftTokens > 0 && final.OutputTokens > 0 && budget-final.OutputTokens >= 2:
+				verified, err = e.speculate(ctx, input[0], budget-final.OutputTokens, draw, &final.Speculation)
+				if err == nil {
+					id, verified = verified[0], verified[1:]
+				}
+			default:
+				var logits []float32
+				logits, err = e.advance(ctx, input, final.OutputTokens == 0 && mark == len(ids))
+				if err == nil {
+					id = draw(logits)
+				}
+			}
+			if err != nil {
+				e.resetPrefix()
+				yield(Chunk{}, err)
+				return
+			}
+			if err = ctx.Err(); err != nil {
+				yield(Chunk{}, err)
+				return
+			}
+			if id < 0 {
+				yield(Chunk{}, errors.New("non-finite logits"))
+				return
+			}
+			if onToken != nil {
+				onToken(id)
+			}
+			final.OutputTokens++
+			piece := e.tok.Piece(id)
+			end := e.isEnd(id, piece)
+			if piece == "" && !end {
+				yield(Chunk{}, fmt.Errorf("model selected undefined token %d", id))
+				return
+			}
+			input = []int{id}
+			if recipient != nil {
+				visible, call, err := recipient.Push(piece)
+				if err != nil {
+					yield(Chunk{}, err)
+					return
+				}
+				if call != nil {
+					if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
+						return
+					}
+					pending = ""
+					if !yield(Chunk{ToolCall: call}, nil) {
+						return
+					}
+				}
+				if !visible && !end {
+					continue
+				}
+			}
+			if end {
+				final.Finish = EndTurn
+				break
+			}
+			pending += piece
+			text, rest, stop := splitOutput(pending, r.Stop)
+			pending = rest
+			if text != "" && !yield(Chunk{Text: text}, nil) {
+				return
+			}
+			if stop != "" {
+				final.Finish = StopSequence
+				final.Stop = stop
+				break
+			}
+		}
+		if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
+			return
+		}
+		yield(final, nil)
+	}
+}
+
+// Never release a possible stop prefix or part of a multi-byte rune.
+func splitOutput(s string, stops []string) (text, rest, stop string) {
+	n := len(s)
+	for _, seq := range stops {
+		if i := strings.Index(s, seq); i >= 0 && i < n {
+			n, stop = i, seq
+		}
+	}
+	if stop != "" {
+		return strings.ToValidUTF8(s[:n], "\ufffd"), "", stop
+	}
+	for _, seq := range stops {
+		for i := min(len(seq)-1, len(s)); i > len(s)-n; i-- {
+			if strings.HasSuffix(s, seq[:i]) {
+				n = len(s) - i
+				break
+			}
+		}
+	}
+	i := 0
+	for i < n && utf8.FullRuneInString(s[i:n]) {
+		_, k := utf8.DecodeRuneInString(s[i:n])
+		i += k
+	}
+	return strings.ToValidUTF8(s[:i], "\ufffd"), s[i:], ""
+}
