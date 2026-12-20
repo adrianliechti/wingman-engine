@@ -7,6 +7,94 @@
 // Four SIMD groups split a prompt tile into quadrants. Expand a packed
 // word once and use it for every prompt row in that threadgroup.
 #if defined(WM_MATRIX)
+// One SIMD group keeps eight 128-wide queries and their outputs in registers.
+// Stream 32 keys at a time through both products, including the short final
+// tile of the prompt. Lanes differing by bits 0 and 3 share a matrix row.
+kernel void wm_image_tile(
+    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const float *k [[buffer(2)]], device const float *v [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    uint h=p.stride, first=tile.x*8*h+tile.y*128, pre=p.window*h;
+    uint r=((lane>>2)&4u)+((lane>>1)&3u), c=((lane>>1)&4u)+2*(lane&1u);
+    simdgroup_float8x8 q[16], acc[16];
+    for (uint i=0;i<16;i++) {
+        simdgroup_load(q[i],x+2*pre+first+8*i,h,0,false);
+        acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    }
+    float peak=-3.4028234e38f, sum=0.0f;
+    for (uint part=0;part<2;part++) {
+        uint count=part ? p.state-p.window : p.window;
+        device const float *keys=(part ? k : x)+tile.y*128;
+        device const float *values=(part ? v : x+pre)+tile.y*128;
+        for (uint t=0;t<count;t+=32) {
+            simdgroup_float8x8 scores[4];
+            float top=peak;
+            for (uint j=0;j<4;j++) {
+                uint key=t+8*j;
+                scores[j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+                for (uint i=0;i<16;i++) {
+                    simdgroup_float8x8 b;
+                    if (key+8<=count) simdgroup_load(b,keys+key*h+i*8,h,0,true);
+                    else for (uint a=0;a<2;a++)
+                        b.thread_elements()[a]=key+c+a<count ? keys[(key+c+a)*h+i*8+r] : 0.0f;
+                    simdgroup_multiply_accumulate(scores[j],q[i],b,scores[j]);
+                }
+                for (uint a=0;a<2;a++) {
+                    float s=key+c+a<count ? scores[j].thread_elements()[a]*p.queryScale : -3.4028234e38f;
+                    scores[j].thread_elements()[a]=s;
+                    top=max(top,s);
+                }
+            }
+            top=max(top,simd_shuffle_xor(top,1));
+            top=max(top,simd_shuffle_xor(top,8));
+            float scale=exp(peak-top), total=0.0f;
+            peak=top;
+            for (uint j=0;j<4;j++) for (uint a=0;a<2;a++) {
+                float prob=exp(scores[j].thread_elements()[a]-top);
+                scores[j].thread_elements()[a]=prob;
+                total+=prob;
+            }
+            total+=simd_shuffle_xor(total,1);
+            total+=simd_shuffle_xor(total,8);
+            sum=sum*scale+total;
+            for (uint i=0;i<16;i++) {
+                for (uint a=0;a<2;a++) acc[i].thread_elements()[a]*=scale;
+                for (uint j=0;j<4;j++) {
+                    uint key=t+8*j;
+                    simdgroup_float8x8 b;
+                    if (key+8<=count) simdgroup_load(b,values+key*h+i*8,h,0,false);
+                    else for (uint a=0;a<2;a++)
+                        b.thread_elements()[a]=key+r<count ? values[(key+r)*h+i*8+c+a] : 0.0f;
+                    simdgroup_multiply_accumulate(acc[i],scores[j],b,acc[i]);
+                }
+            }
+        }
+    }
+    for (uint i=0;i<16;i++) {
+        for (uint a=0;a<2;a++) acc[i].thread_elements()[a]/=sum;
+        simdgroup_store(acc[i],out+first+8*i,h,0,false);
+    }
+}
+
+// MPSMatrixMultiplication accepts FP16 weights and FP32 activations. Expand
+// each weight once per projection instead of once per tile of image rows.
+kernel void wm_image_unpack(device half4 *out [[buffer(0)]], device const uint *w [[buffer(1)]],
+                           constant wm_params &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i>=p.elements/4) return;
+    float4 v;
+    if (p.format==1) {
+        v=wm_bfloat4(reinterpret_cast<device const uint2 *>(w)[i]);
+    } else if (p.format==4) {
+        wm_affine a=wm_affine4(w,i/2,p);
+        v=wm_unpack4(w[i/2]>>(16*(i%2)),a.scale,a.bias);
+    } else {
+        uint g=p.elements/4+i/16;
+        v=wm_unpack8(w[i],wm_float(w[g]),wm_float(w[g+p.elements/64]));
+    }
+    out[i]=half4(v);
+}
+
 template<typename T>
 inline void wm_projection_word(threadgroup vec<T,4> *dst, device const uint *w,
                                uint base, constant wm_params &p) {

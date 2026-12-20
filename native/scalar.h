@@ -11,6 +11,11 @@ typedef unsigned int uint;
 static const uint lane = 0;
 static float wm_sum(float v) { return v; }
 static float wm_max(float v) { return v; }
+static uint wm_bits(float v) {
+    uint b;
+    std::memcpy(&b, &v, sizeof b);
+    return b;
+}
 static float wm_float(uint bits) {
     float value;
     std::memcpy(&value, &bits, 4);

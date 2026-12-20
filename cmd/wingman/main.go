@@ -24,7 +24,7 @@ func main() {
 	}
 }
 
-const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
+const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
 
 func run(command string, args []string) error {
 	switch command {
@@ -42,6 +42,8 @@ func run(command string, args []string) error {
 		}
 		_, err = fmt.Println(root)
 		return err
+	case "image":
+		return generateImage(args)
 	case "inspect", "run":
 	default:
 		fmt.Fprintln(os.Stderr, usage)

@@ -1,8 +1,8 @@
 # Wingman Engine
 
-Go text generation from raw Hugging Face safetensors. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
+Go text and image generation from raw Hugging Face safetensors. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
 
-[Supported models](#supported-models) · [Setup](#setup) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
+[Supported models](#supported-models) · [Setup](#setup) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
 
 ## Supported models
 
@@ -15,7 +15,7 @@ Go text generation from raw Hugging Face safetensors. The core module has no thi
 | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c) | Original NVFP4 and MXFP8 experts, BF16 dense weights | 20.19 GB including DSpark | DGX Spark |
 | [Tiny Qwen4 fixture](internal/testmodel/write.go) | Deterministic chat reply of `OK` | Generated offline | `task demo` |
 
-All checkpoints generate text. The [vision encoders](#images-and-video) let the models answer questions about images and, for Qwen4 and Muse, video. Image generation, video generation and audio are unsupported.
+The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. Video generation and audio are unsupported.
 
 On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. The Qwen4, Mistral 5 and Inkling snapshots include a predictor. Each Muse variant has a separate DFlash-2 assistant. The CPU reference supports ordinary decoding.
 
@@ -30,6 +30,55 @@ task demo
 bin/wingman models-dir
 bin/wingman weights-dir
 ```
+
+### Text to image
+
+Use `wingman image` for generation. The default model is [Qwen-Image-2.1-Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) (32.45 GB). The download preserves the Diffusers directories. If you already have the snapshot, pass its path with `-model`.
+
+```sh
+task download REPO=Qwen/Qwen-Image-2.1-Turbo
+task verify REPO=Qwen/Qwen-Image-2.1-Turbo
+task gpu
+bin/wingman image -backend metal -seed 42 -width 256 -height 256 -output apple.png \
+  -prompt 'A single bright red apple with a green leaf, centered on a white background, studio photograph.'
+```
+
+Turbo uses the eight noise levels in `model_index.json`. For [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) (33.13 GB), download with `REPO=Qwen/Qwen-Image-2.1` and pass `-model Qwen-Image-2.1`. Its resolution-dependent schedule defaults to 40 steps. Only the original model accepts a different step count. The [Qwen examples](https://github.com/QwenLM/Qwen-Image-2.1#quick-start) include prompts for transparent backgrounds. Wingman preserves the alpha channel. Image editing is unsupported.
+
+The CLI defaults to 512 × 512 and writes `image.png`. Both dimensions must be multiples of 32 with at most 4,096 pixels per side and 5,242,880 pixels total. The decoder blends overlapping tiles above 512 pixels. Use `inspect` to check `ImageGeneration` and `task test-model REPO=Qwen/Qwen-Image-2.1-Turbo` to generate a small test image in memory.
+
+On Linux with NVIDIA CUDA, build with `task gpu BACKEND=cuda` and pass `-backend cuda`. The CLI and Go API default to `cpu`, which uses Accelerate on macOS with cgo. Pure Go builds are slower. The server uses the backend passed at startup. `task server` selects Metal on macOS and CUDA on Linux.
+
+The [Go implementation](internal/qwenimage) caches the prompt keys and values for all steps. Both GPU backends run the text and diffusion projections, attention, gated feed-forward layers and decoder convolutions. For grids up to 4,096 latent patches (1,024 × 1,024 pixels), the transformer also keeps intermediate activations on the GPU between layers. Larger grids use smaller projection batches. On Apple silicon, large matrix products use Metal Performance Shaders with FP32 activations and FP16 or FP32 weights. The CPU handles tokenization, the sampling schedule, decoder spatial attention and PNG encoding. A seed controls the starting noise. Floating-point differences between backends can change pixel values.
+
+Use the original Diffusers files for all precision settings. To reduce GPU memory use, add `-bits 8` or `-bits 4` to `wingman image`. The GPU packs eligible diffusion matrices during loading and caches them within a device memory budget. The text encoder, decoder and small projections retain their source weights. The numbers below count only the eligible Turbo matrices, including their scales and offsets. The download size stays the same.
+
+| CLI option | Diffusion matrix storage | Format |
+| --- | ---: | --- |
+| `-bits 0` (default) | 14.23 GB | Source BF16 |
+| `-bits 8` | 8.00 GB | Affine INT8, groups of 64 |
+| `-bits 4` | 4.45 GB | Affine INT4, groups of 32 |
+
+Quantization can change the composition, especially at 4 bits. It may also add time when the source matrices already fit in memory. Use `ImageRequest.Bits` in Go or `-image-bits` on the server, for example `task server REPO=Qwen/Qwen-Image-2.1-Turbo NAME=turbo -- -image-bits 8`. The server's `-bits` setting applies to language models.
+
+```go
+img, err := engine.GenerateImage(ctx, engine.DefaultImageModel, engine.ImageRequest{
+    Backend: "metal",
+    Prompt: "A watercolor of a red biplane over the Swiss Alps",
+    Width: 512, Height: 512, Seed: 42,
+})
+```
+
+The [server](#wingman-server) exposes one image model at a time and returns a base64-encoded PNG. Start it with `task server REPO=Qwen/Qwen-Image-2.1-Turbo NAME=turbo`, then run this request in another shell.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"turbo","prompt":"A watercolor fox","resolution":"0.5K","aspect_ratio":"1:1"}' \
+  | jq -r '.data[0].b64_json' | base64 -d > fox.png
+```
+
+Wingman uses `size` or `aspect_ratio` for proportions and `resolution` for the approximate pixel count of a square image (`0.5K`, `1K` or `2K`). The server rounds each dimension to the nearest 32 pixels and picks a fresh seed per request. Use the CLI or Go API to specify exact dimensions and a seed.
 
 ### Images and video
 
@@ -68,7 +117,9 @@ req := engine.Request{
 
 The OpenAI server accepts still images via `image_url` in Chat Completions and `input_image` in Responses. Use a base64 data URL such as `data:image/png;base64,...` within the server's 4 MiB request limit. Use the CLI or Go API for video.
 
-The [encoder](internal/vision) runs on the CPU with Accelerate on macOS when cgo is enabled and portable Go elsewhere. Large images and long clips can be slow. The selected CPU, Metal or CUDA decoder receives the projected rows during prefill. A matching cached prompt skips encoding its cached frames. Changing pixels or their positions invalidates the saved prefix. For an explicit cache boundary inside a message with parts, use the one-based `CacheControl.ThroughPart` with `ThroughMessage`.
+The [encoder](internal/vision) uses the same backend as the language model. Select `-backend metal` or `-backend cuda` to run patch projection, attention, feed-forward layers and the final vision projector on the GPU. This applies to still images and sampled video frames. The CPU handles decoding, resizing, patch layout, normalization, rotary positions and attention heads wider than 128 channels. The CPU backend uses Accelerate on macOS with cgo and portable Go elsewhere. On an M4, Accelerate can be faster than Metal for small images.
+
+The GPU attention kernel adapts [ds4's Qwen vision attention](https://github.com/antirez/ds4/blob/main/metal/qwen4_vision.metal) to a shared Metal and CUDA implementation. It processes four queries together and keeps frames and attention windows separate. Metal also has an eight-query matrix kernel for 128-channel heads. A matching cached prompt skips encoding its cached frames. Changing pixels or their positions invalidates the saved prefix. For an explicit cache boundary inside a message with parts, use the one-based `CacheControl.ThroughPart` with `ThroughMessage`.
 
 The Qwen4 spatial positions and Mistral image row separators follow the layouts in [ds4](https://github.com/antirez/ds4/blob/main/ds4.c). The [Qwen4 processor](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/processing_qwen4.py) and [Muse processor](https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/processing_muse_glimmer.py) specify how to mark video frames and timestamps.
 
@@ -428,7 +479,7 @@ For Qwen4 with 4-bit weights, smaller caches traded some agreement for memory. R
 
 On the Spark, `task bench-kv MODEL=Inkling-2-Mini PREFILL=2048 DECODE=64` gave 60/64 top-token matches and 0.00152 mean KL for INT8. INT4 gave 59/64 matches and 0.01624 mean KL. These short comparisons measure agreement on one passage.
 
-The CLI and server binaries default to CPU and 4-bit weights. Pass `-backend metal` to match the Mac tasks. The Go API keeps source precision when `Options.Bits` is zero. Other options include `-raw`, `-context`, `-temperature`, `-seed`, repeatable `-stop` and `-max-tokens` (default 256, or 1,024 for Mistral and high-effort Inkling). Use `-cache -` to turn off disk caching.
+For text generation the CLI and server binaries default to CPU and 4-bit weights. Pass `-backend metal` to match the Mac tasks. The Go API keeps source precision when `Options.Bits` is zero. Other options include `-raw`, `-context`, `-temperature`, `-seed`, repeatable `-stop` and `-max-tokens` (default 256, or 1,024 for Mistral and high-effort Inkling). Use `-cache -` to turn off disk caching.
 
 ## Measure performance
 

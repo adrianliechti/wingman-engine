@@ -115,7 +115,7 @@ tasks:
       - ./scripts/build.sh test "$WM_BACKEND"
 
   test-model:
-    desc: Check the local model tokenizer and a known completion
+    desc: Check a known completion or generate a small test image
     env:
       WM_MTP: '{{default "0" .MTP}}'
       WM_ASSISTANT: '{{default "" .ASSISTANT}}'

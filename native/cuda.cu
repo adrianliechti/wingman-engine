@@ -217,6 +217,11 @@ void wm_close(void *device) {
 }
 void wm_release(void *buffer) { cudaFree(buffer); }
 
+size_t wm_image_budget(void *) {
+    size_t available=0,total=0;
+    return cudaMemGetInfo(&available,&total)==cudaSuccess ? available*3/4 : 0;
+}
+
 void *wm_buffer(void *device, const void *data, size_t bytes) {
     cudaStream_t stream = ((Device *)device)->stream;
     char *buf = nullptr;
@@ -299,20 +304,20 @@ static void wm_grouped_attention(cudaStream_t stream,const wm_op &op,wm_params p
 
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
            float *logits, size_t bytes, char *error) {
-    if (n<1 || n>WM_CUDA_MAX_BATCH) {
+    if (n<1 || (ids && n>WM_CUDA_MAX_BATCH)) {
         snprintf(error, WM_ERROR_SIZE, "CUDA batch of %d tokens is outside 1..%d", n, WM_CUDA_MAX_BATCH);
         return -1;
     }
     cudaStream_t stream = ((Device *)device)->stream;
     cudaError_t rc = cudaSetDevice(0);
     int *tokens=((Device *)device)->tokens;
-    if (rc==cudaSuccess && n>1) rc=cudaMemcpyAsync(tokens,ids,n*sizeof(int),cudaMemcpyHostToDevice,stream);
+    if (rc==cudaSuccess && ids && n>1) rc=cudaMemcpyAsync(tokens,ids,n*sizeof(int),cudaMemcpyHostToDevice,stream);
     // Layer-major execution. Stateful scans consume all token rows in order.
     for (int j=0; j<count && rc==cudaSuccess; j++) {
         const wm_op &op=ops[j];
         if (op.output && !logits) break;
         wm_params p=wm_batch(&op,pos,n);
-        p.token=ids[0];
+        p.token=ids ? ids[0] : 0;
         dim3 grid(wm_groups(&op,pos+n-1),wm_rows(&op,p));
         Device *d=(Device *)device;
         if (op.kind==SCORE && p.verify && d->attention && p.position>=64 && !p.indexed &&
@@ -601,7 +606,11 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
                 wm_cuda_nvfp4<4><<<dim3(p.groups/64,(p.batch+31)/32),dim3(32,4),0,stream>>>((float *)op.out,d->packed,w,p);
         } else
 #endif
-        if (op.kind==PROJECT && !p.verify && p.batch>=8 && p.groups%64==0 && p.width%32==0 &&
+        if (op.kind==PROJECT && p.batch>=8 && p.groups%64==0 && p.width%32==0 &&
+            (p.format==0 || p.format==2)) {
+            wm_cuda_mm<<<dim3(p.groups/64,(p.batch+31)/32),128,0,stream>>>(
+                (float *)op.out,(const float *)op.x,(const uint *)op.weight,p);
+        } else if (op.kind==PROJECT && !p.verify && p.batch>=8 && p.groups%64==0 && p.width%32==0 &&
             (p.format==WM_FRACTIONAL || p.format==4 || p.format==8 || p.format==1 || p.format==WM_NVFP4)) {
             const float *a=(const float *)op.x;
             const uint *w=(const uint *)op.weight;
@@ -675,6 +684,13 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
     (kind==Q_EMBED4 || kind==DFLASH_TOP) && n>1 ? tokens : nullptr); break
             switch (op.kind) {
                 LAUNCH(PROJECT, wm_project);
+                LAUNCH(IMAGE_ATTENTION, wm_image_attention);
+                LAUNCH(IMAGE_PATCH, wm_image_patch);
+                LAUNCH(IMAGE_NORM, wm_image_norm);
+                LAUNCH(IMAGE_GELU, wm_image_gelu);
+                LAUNCH(IMAGE_MODULATE, wm_image_modulate);
+                LAUNCH(IMAGE_QK, wm_image_qk);
+                LAUNCH(IMAGE_PACK, wm_image_pack);
                 LAUNCH(SCORE, wm_score);
                 LAUNCH(SOFTMAX, wm_softmax);
                 LAUNCH(MIX, wm_mix);

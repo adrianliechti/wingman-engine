@@ -6,10 +6,11 @@ import (
 	"math"
 	"os"
 	"slices"
+
+	"github.com/adrianliechti/wingman-engine/internal/dense"
 )
 
-// Visual describes one vision parameter. Unlike the decoder, the encoder
-// visits each matrix just once per batch. Expand into reusable scratch.
+// Visual describes a vision or diffusion parameter expanded into reusable scratch.
 type Visual struct {
 	value, scale, minimum Tensor
 	nv                    *NVFP4
@@ -77,9 +78,9 @@ func (v Visual) Read(dst []float32, buf []byte) error {
 			return err
 		}
 		w := Weight{Rows: v.value.Shape[0], Cols: v.value.Shape[1] * 2, Data: buf}
-		for r := range w.Rows {
+		dense.Parallel(w.Rows, w.Cols, func(r int) {
 			w.nvRow(dst[r*w.Cols:], r)
-		}
+		})
 		return nil
 	}
 	data := buf
@@ -99,18 +100,24 @@ func (v Visual) Read(dst []float32, buf []byte) error {
 		data = data[t.Size:]
 	}
 	if v.value.Float() {
-		decode(dst, buf, v.value.DType)
+		// Parallelize expansion of the large BF16 transformer matrices.
+		const chunk = 1 << 18
+		size := int(width(v.value.DType))
+		dense.Parallel((len(dst)+chunk-1)/chunk, chunk, func(i int) {
+			start := i * chunk
+			decode(dst[start:min(start+chunk, len(dst))], buf[start*size:], v.value.DType)
+		})
 		return nil
 	}
 	if v.value.DType == "F8_E4M3" {
 		w := Weight{Rows: v.value.Shape[0], Cols: v.value.Shape[1], Data: buf, DType: MXFP8Type}
-		for r := range w.Rows {
+		dense.Parallel(w.Rows, w.Cols, func(r int) {
 			w.inklingRow(dst[r*w.Cols:], r)
-		}
+		})
 		return nil
 	}
 	scales, mins := buf[v.value.Size:], buf[v.value.Size+v.scale.Size:]
-	for g := range v.Count / 32 {
+	dense.Parallel(v.Count/32, 32, func(g int) {
 		scale := half(binary.LittleEndian.Uint16(scales[g*2:]))
 		out := dst[g*32:][:32]
 		if v.value.DType == "I8" {
@@ -127,6 +134,37 @@ func (v Visual) Read(dst []float32, buf []byte) error {
 		for i, x := range out {
 			out[i] = math.Float32frombits(uint32(toBF16(x)) << 16)
 		}
-	}
+	})
 	return nil
+}
+
+// ReadRows reads selected embedding rows in token order without loading the vocabulary.
+func (t Tensor) ReadRows(ids []int) ([]float32, error) {
+	if !t.Float() || len(t.Shape) != 2 || t.Shape[1] <= 0 {
+		return nil, fmt.Errorf("expected a floating point embedding matrix")
+	}
+	f, err := os.Open(t.File)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	cols := t.Shape[1]
+	data := make([]byte, int(width(t.DType))*cols)
+	out := make([]float32, len(ids)*cols)
+	for i, id := range ids {
+		if id < 0 || id >= t.Shape[0] {
+			return nil, fmt.Errorf("embedding index %d out of range", id)
+		}
+		if _, err := f.ReadAt(data, t.Offset+int64(id)*int64(len(data))); err != nil {
+			return nil, err
+		}
+		decode(out[i*cols:][:cols], data, t.DType)
+	}
+	return out, nil
+}
+
+// FloatTensor identifies parameters that can be sent directly to the
+// native projection kernels. Packed vision formats first need Read.
+func (v Visual) FloatTensor() (Tensor, bool) {
+	return v.value, v.value.Float() && v.nv == nil && v.scale.Size == 0
 }

@@ -26,6 +26,16 @@ import (
 func handler(name string, c provider.Completer) http.Handler {
 	cfg := &config.Config{Policy: noop.New()}
 	cfg.RegisterCompleter(name, c)
+	return routes(cfg)
+}
+
+func imageHandler(name string, renderer provider.Renderer) http.Handler {
+	cfg := &config.Config{Policy: noop.New()}
+	cfg.RegisterRenderer(name, renderer)
+	return routes(cfg)
+}
+
+func routes(cfg *config.Config) http.Handler {
 	r := chi.NewMux()
 	r.Route("/v1", openai.New(cfg).Attach)
 	return http.MaxBytesHandler(r, 4<<20)
@@ -39,6 +49,7 @@ func main() {
 	flag.StringVar(&opts.Backend, "backend", "cpu", "cpu, metal or cuda")
 	flag.IntVar(&opts.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
 	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8)")
+	imageBits := flag.Int("image-bits", 0, "GPU diffusion weight bits (0 for source, 4 or 8)")
 	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "Qwen4 routed expert bits (4 or 8, 0 inherits -bits)")
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "Qwen4 INT4 routed expert group size (32 or 64, default 32)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
@@ -55,13 +66,25 @@ func main() {
 	if *name == "" {
 		*name = filepath.Base(filepath.Clean(*model))
 	}
+	var api http.Handler
 	e, err := engine.Open(*model, opts)
-	if err != nil {
+	switch {
+	case errors.Is(err, engine.ErrImageModel):
+		if *imageBits != 0 && ((*imageBits != 4 && *imageBits != 8) || opts.Backend == "cpu") {
+			log.Fatal("-image-bits requires 0 for source or 4 or 8 on a GPU")
+		}
+		if _, err := engine.Inspect(*model); err != nil {
+			log.Fatal(err)
+		}
+		api = imageHandler(*name, local.NewRenderer(*model, opts.Backend, *imageBits))
+	case err != nil:
 		log.Fatal(err)
+	default:
+		defer e.Close()
+		api = handler(*name, &local.Completer{Model: *name, Engine: e, ModelSampling: *sampling})
 	}
-	defer e.Close()
 	srv := &http.Server{
-		Handler:           handler(*name, &local.Completer{Model: *name, Engine: e, ModelSampling: *sampling}),
+		Handler:           api,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}

@@ -3,34 +3,14 @@ package vision
 import (
 	"context"
 	"math"
-	"runtime"
 	"slices"
-	"sync"
-)
 
-func parallel(n, work int, fn func(int)) {
-	workers := min(n, runtime.GOMAXPROCS(0), 12)
-	if workers <= 1 || n*work < 1<<17 {
-		for i := range n {
-			fn(i)
-		}
-		return
-	}
-	var wg sync.WaitGroup
-	for i := range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := i * n / workers; j < (i+1)*n/workers; j++ {
-				fn(j)
-			}
-		}()
-	}
-	wg.Wait()
-}
+	"github.com/adrianliechti/wingman-engine/internal/dense"
+)
 
 type workspace struct {
 	*Encoder
+	device Device
 	ctx    context.Context
 	err    error
 	raw    []byte
@@ -51,21 +31,28 @@ func (w *workspace) read(p param) []float32 {
 func (w *workspace) apply(l linear, x []float32) []float32 {
 	rows := len(x) / l.in
 	out := make([]float32, rows*l.out)
-	weights := w.read(l.weight)
 	if w.err != nil {
 		return out
 	}
-	multiply(out, x, weights, rows, l.out, l.in)
-	if l.bias.Count > 0 {
-		bias := w.read(l.bias)
-		for i := range rows {
-			r := out[i*l.out:][:l.out]
-			for j, b := range bias {
-				r[j] += b
-			}
+	if w.device != nil {
+		w.err = w.device.Project(out, x, l.weight, l.in, l.out)
+	} else if weights := w.read(l.weight); w.err == nil {
+		dense.Multiply(out, x, weights, rows, l.out, l.in)
+	}
+	w.addBias(out, l.bias)
+	return out
+}
+
+func (w *workspace) addBias(out []float32, p param) {
+	if w.err != nil || p.Count == 0 {
+		return
+	}
+	bias := w.read(p)
+	for i := 0; i < len(out); i += len(bias) {
+		for j, b := range bias {
+			out[i+j] += b
 		}
 	}
-	return out
 }
 
 func (w *workspace) normalize(n norm, x []float32) []float32 {
@@ -76,7 +63,7 @@ func (w *workspace) normalize(n norm, x []float32) []float32 {
 	gain := slices.Clone(w.read(n.gain))
 	bias := w.read(n.bias)
 	out := make([]float32, len(x))
-	parallel(len(x)/h, h, func(i int) {
+	dense.Parallel(len(x)/h, h, func(i int) {
 		r := x[i*h:][:h]
 		var mean, ss float32
 		if len(bias) > 0 {
@@ -111,7 +98,7 @@ func (w *workspace) residual(x, y []float32, p param) {
 }
 
 func gelu(x []float32, approx bool) {
-	parallel((len(x)+1023)/1024, 1024, func(i int) {
+	dense.Parallel((len(x)+1023)/1024, 1024, func(i int) {
 		for j := i * 1024; j < min((i+1)*1024, len(x)); j++ {
 			v := float64(x[j])
 			if approx {
@@ -121,6 +108,29 @@ func gelu(x []float32, approx bool) {
 			}
 		}
 	})
+}
+
+func (w *workspace) mlp(b block, x []float32) []float32 {
+	if w.device != nil && w.err == nil {
+		out := make([]float32, len(x))
+		if b.gate.in != 0 {
+			w.err = w.device.SwiGLU(out, x, b.gate.weight, b.up.weight, b.down.weight, b.up.in, b.up.out)
+		} else if bias := w.read(b.up.bias); w.err == nil {
+			w.err = w.device.GELU(out, x, bias, b.up.weight, b.down.weight, b.up.in, b.up.out, w.kind == Qwen)
+		}
+		w.addBias(out, b.down.bias)
+		return out
+	}
+	y := w.apply(b.up, x)
+	if b.gate.in != 0 {
+		gate := w.apply(b.gate, x)
+		for i, g := range gate {
+			y[i] *= g / float32(1+math.Exp(-float64(g)))
+		}
+	} else {
+		gelu(y, w.kind == Qwen)
+	}
+	return w.apply(b.down, y)
 }
 
 // Position tables use corner alignment for Qwen and pixel centres for
@@ -176,6 +186,44 @@ func (e *Encoder) rotary(dst []rotation, x, y int) {
 	}
 }
 
+func (e *Encoder) rotatePair(qr, kr []float32, rot []rotation) {
+	d := len(qr)
+	for j, r := range rot {
+		a, b := j, j+d/2
+		if e.kind == Mistral || e.kind == Inkling {
+			a, b = j*2, j*2+1
+		}
+		qr[a], qr[b] = qr[a]*r.cos-qr[b]*r.sin, qr[a]*r.sin+qr[b]*r.cos
+		kr[a], kr[b] = kr[a]*r.cos-kr[b]*r.sin, kr[a]*r.sin+kr[b]*r.cos
+	}
+}
+
+// Pack one window in row-major order, preserving the checkpoint's original
+// patch positions for RoPE even when the rows are not consecutive.
+func (w *workspace) attendDevice(out, q, k, v []float32, stride int, rot []rotation, region []int) {
+	h, d := w.hidden, w.hidden/w.heads
+	count := len(region) * h
+	queries, keys, values := make([]float32, count), make([]float32, count), make([]float32, count)
+	dense.Parallel(len(region), h, func(i int) {
+		row := region[i]
+		off := row * stride
+		copy(queries[i*h:][:h], q[off:])
+		copy(keys[i*h:][:h], k[off:])
+		copy(values[i*h:][:h], v[off:])
+		angles := rot[row*(d/2):][:d/2]
+		for j := i * h; j < (i+1)*h; j += d {
+			w.rotatePair(queries[j:][:d], keys[j:][:d], angles)
+		}
+	})
+	w.err = w.device.Attention(queries, keys, values, nil, nil, w.heads, w.heads, d, false)
+	if w.err != nil {
+		return
+	}
+	for i, row := range region {
+		copy(out[row*h:][:h], queries[i*h:])
+	}
+}
+
 // Gather each attention region by head. Tiling query rows bounds score
 // storage even for a full-resolution frame. Regions never cross frames.
 func (w *workspace) attend(q, k, v []float32, rot []rotation, regions [][]int) []float32 {
@@ -186,10 +234,16 @@ func (w *workspace) attend(q, k, v []float32, rot []rotation, regions [][]int) [
 		stride = 3 * h
 		k, v = q[h:], q[2*h:]
 	}
-	scale := float32(1 / math.Sqrt(float64(d)))
 	for _, region := range regions {
 		n := len(region)
-		parallel(w.heads, n*n*d, func(head int) {
+		if w.device != nil && d <= 128 {
+			w.attendDevice(out, q, k, v, stride, rot, region)
+			if w.err != nil {
+				return out
+			}
+			continue
+		}
+		dense.Parallel(w.heads, n*n*d, func(head int) {
 			if w.ctx.Err() != nil {
 				return
 			}
@@ -202,39 +256,11 @@ func (w *workspace) attend(q, k, v []float32, rot []rotation, regions [][]int) [
 				for j := range d {
 					values[j*n+i] = v[off+j]
 				}
-				for j, r := range rot[row*(d/2):][:d/2] {
-					a, b := j, j+d/2
-					if w.kind == Mistral || w.kind == Inkling {
-						a, b = j*2, j*2+1
-					}
-					qr[a], qr[b] = qr[a]*r.cos-qr[b]*r.sin, qr[a]*r.sin+qr[b]*r.cos
-					kr[a], kr[b] = kr[a]*r.cos-kr[b]*r.sin, kr[a]*r.sin+kr[b]*r.cos
-				}
+				w.rotatePair(qr, kr, rot[row*(d/2):][:d/2])
 			}
-			const tile = 64
-			scores, z := make([]float32, min(tile, n)*n), make([]float32, min(tile, n)*d)
-			for start := 0; start < n; start += tile {
-				if w.ctx.Err() != nil {
-					return
-				}
-				count := min(tile, n-start)
-				multiply(scores, queries[start*d:], keys, count, n, d)
-				for i := range count {
-					row := scores[i*n:][:n]
-					peak := slices.Max(row)
-					var sum float32
-					for j, a := range row {
-						row[j] = float32(math.Exp(float64((a - peak) * scale)))
-						sum += row[j]
-					}
-					for j := range row {
-						row[j] /= sum
-					}
-				}
-				multiply(z, scores, values, count, d, n)
-				for i, row := range region[start : start+count] {
-					copy(out[row*h+head*d:][:d], z[i*d:][:d])
-				}
+			dense.Attention(w.ctx, queries, keys, values, d, false)
+			for i, row := range region {
+				copy(out[row*h+head*d:][:d], queries[i*d:][:d])
 			}
 		})
 	}
@@ -244,13 +270,17 @@ func (w *workspace) attend(q, k, v []float32, rot []rotation, regions [][]int) [
 // Encode batches independent images and temporal pairs to amortize weight
 // reads without retaining the tower or expanding a whole video at once.
 func (e *Encoder) Encode(ctx context.Context, frames []Frame) ([][]float32, error) {
+	return e.EncodeWithDevice(ctx, frames, nil)
+}
+
+func (e *Encoder) EncodeWithDevice(ctx context.Context, frames []Frame, device Device) ([][]float32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(frames) == 0 {
 		return nil, nil
 	}
-	w := workspace{Encoder: e, ctx: ctx, raw: make([]byte, e.maxBytes), weight: make([]float32, e.maxWeight)}
+	w := workspace{Encoder: e, device: device, ctx: ctx, raw: make([]byte, e.maxBytes), weight: make([]float32, e.maxWeight)}
 	var out [][]float32
 	for len(frames) > 0 {
 		total, n := 0, 0
@@ -357,19 +387,11 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		a := w.attend(q, k, v, rot, regions)
 		w.residual(x, w.apply(b.o, a), b.scale1)
 		in = w.normalize(b.n2, x)
-		y := w.apply(b.up, in)
+		y := w.mlp(b, in)
 		if w.err != nil {
 			return nil
 		}
-		if b.gate.in != 0 {
-			gate := w.apply(b.gate, in)
-			for i, g := range gate {
-				y[i] *= g / float32(1+math.Exp(-float64(g)))
-			}
-		} else {
-			gelu(y, w.kind == Qwen)
-		}
-		w.residual(x, w.apply(b.down, y), b.scale2)
+		w.residual(x, y, b.scale2)
 	}
 	x = w.normalize(w.post, x)
 	merged := make([]float32, len(merge)*h)

@@ -1,10 +1,10 @@
 //go:build !darwin || !cgo
 
-package vision
+package dense
 
 // Row-major X times W-transpose, also used for attention score tiles.
-func multiply(dst, x, w []float32, m, n, k int) {
-	parallel(m, n*k, func(i int) {
+func Multiply(dst, x, w []float32, m, n, k int) {
+	Parallel(m, n*k, func(i int) {
 		a := x[i*k:][:k]
 		for j := range n {
 			b := w[j*k:][:k]

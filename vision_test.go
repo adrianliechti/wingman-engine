@@ -144,7 +144,8 @@ func checkVisionDevice(t *testing.T, backend string) {
 	}
 	defer device.close()
 	red, blue := solid(color.RGBA{255, 0, 0, 255}), solid(color.RGBA{0, 0, 255, 255})
-	visual := visionRequest(Part{Video: []image.Image{red, blue}}, Part{Text: "what?"})
+	still := visionRequest(Part{Image: red}, Part{Text: "what?"})
+	video := visionRequest(Part{Video: []image.Image{red, blue, blue}}, Part{Text: "what?"})
 	run := func(r Request) []float32 {
 		e.resetPrefix()
 		if _, _, err := collect(e, r); err != nil {
@@ -153,14 +154,14 @@ func checkVisionDevice(t *testing.T, backend string) {
 		return slices.Clone(e.promptLogits)
 	}
 	text := Request{Prompt: "text", MaxTokens: 1}
-	expected, plain := run(visual), run(text)
+	stillLogits, videoLogits, plain := run(still), run(video), run(text)
 	ref := e.run
 	defer func() { e.run = ref }()
 	e.run = device
 	for _, pair := range []struct {
 		req  Request
 		want []float32
-	}{{visual, expected}, {text, plain}} {
+	}{{still, stillLogits}, {video, videoLogits}, {text, plain}} {
 		got := run(pair.req)
 		for j, y := range pair.want {
 			if !(math.Abs(float64(got[j]-y)) < 1e-3) {

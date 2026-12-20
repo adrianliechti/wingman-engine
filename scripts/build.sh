@@ -11,7 +11,7 @@ case "$backend" in
     [ "$(uname -s)" = Darwin ] || { echo "Metal requires macOS" >&2; exit 1; }
     if [ "$target" = test ]; then
       mkdir -p .cache
-      clang -O3 -framework Foundation -framework Metal testdata/attention.m -o .cache/test-attention
+      clang -O3 -framework Foundation -framework Metal -framework MetalPerformanceShaders testdata/attention.m -o .cache/test-attention
       .cache/test-attention
     fi
     ;;

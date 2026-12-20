@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-typedef enum { PROJECT, SCORE, SOFTMAX, MIX, ADD, GATE, Q_EMBED4, Q_RMS, Q_SILU, Q_MIX_STREAMS, Q_INJECT, Q_PLE, Q_CONV, Q_DECAY, Q_L2, Q_DELTA, Q_GATED_RMS, Q_ROPE4, Q_GATE4, Q_ROUTE, Q_EXPERT_IN, Q_EXPERT_OUT, Q_SHARED, Q_POOL, Q_INDEX_SCORE, Q_SELECT_BLOCKS, M_READ, M_WRITE, M_QKV, M_GDP, M_SQRELU, M_ROUTE, PACK_KV, DFLASH_CONV, DFLASH_TOP, DFLASH_CODES, DFLASH_EDGES, TAP, HISTORY, M_NORM, M_INDEX, M_SELECT, IK_PUSH, IK_DEPTH, IK_JOIN, IK_CONTROL, IK_CONV, IK_CLIP, IK_SOFTMAX, DS_MIX, DS_MASK, DS_CONTEXT, DS_INPUT, DS_GATE, DS_ADD, DS_PICK, KERNEL_COUNT } wm_kernel;
+typedef enum { PROJECT, SCORE, SOFTMAX, MIX, ADD, GATE, Q_EMBED4, Q_RMS, Q_SILU, Q_MIX_STREAMS, Q_INJECT, Q_PLE, Q_CONV, Q_DECAY, Q_L2, Q_DELTA, Q_GATED_RMS, Q_ROPE4, Q_GATE4, Q_ROUTE, Q_EXPERT_IN, Q_EXPERT_OUT, Q_SHARED, Q_POOL, Q_INDEX_SCORE, Q_SELECT_BLOCKS, M_READ, M_WRITE, M_QKV, M_GDP, M_SQRELU, M_ROUTE, PACK_KV, DFLASH_CONV, DFLASH_TOP, DFLASH_CODES, DFLASH_EDGES, TAP, HISTORY, M_NORM, M_INDEX, M_SELECT, IK_PUSH, IK_DEPTH, IK_JOIN, IK_CONTROL, IK_CONV, IK_CLIP, IK_SOFTMAX, DS_MIX, DS_MASK, DS_CONTEXT, DS_INPUT, DS_GATE, DS_ADD, DS_PICK, IMAGE_ATTENTION, IMAGE_PATCH, IMAGE_NORM, IMAGE_GELU, IMAGE_MODULATE, IMAGE_QK, IMAGE_PACK, KERNEL_COUNT } wm_kernel;
 
 typedef struct {
     wm_kernel kind;
@@ -81,6 +81,8 @@ static inline wm_params wm_batch(const wm_op *op, int pos, int n) {
     return p;
 }
 static inline unsigned int wm_rows(const wm_op *op, wm_params p) {
+    // Image attention already tiles the entire grid over the X dimension.
+    if (op->kind == IMAGE_ATTENTION) return 1;
     return op->kind == Q_CONV || op->kind == IK_CONV || op->kind == Q_DELTA || op->kind == Q_POOL || op->kind == M_GDP ? 1 : p.batch;
 }
 static inline unsigned int wm_groups(const wm_op *op, unsigned int position) {
@@ -104,6 +106,8 @@ wm_metal_stats wm_metal_reset_stats(void *device);
 enum { WM_MULTIROW = 1, WM_ATTN = 2, WM_RESIDUAL = 4, WM_WIDE = 8 };
 void wm_metal_tune(void *device, unsigned int flags);
 #endif
+// Bytes available for caching repeated diffusion weights after workspace headroom.
+size_t wm_image_budget(void *device);
 void *wm_open(const char *source, char *error);
 void wm_close(void *device);
 void *wm_buffer(void *device, const void *data, size_t bytes);
@@ -112,6 +116,8 @@ void *wm_contents(void *buffer);
 void *wm_mapped(void *device, void *page, size_t bytes);
 void wm_release(void *buffer);
 int wm_write(void *buffer, const float *data, size_t bytes);
+// Image batches pass NULL for ids. Rows are pixels or patches and do not
+// need the token staging buffer used by the text kernels.
 int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
            float *logits, size_t bytes, char *error);
 int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,

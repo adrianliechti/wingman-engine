@@ -16,10 +16,11 @@ using namespace metal;
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) { \
     wm_params p = args; \
     uint t = p.first + group.y; \
-    p.position += p.bidirectional ? p.batch-1 : t; p.token = uint(ids[p.streams>1 ? t/p.streams : t]); \
+    p.position += p.bidirectional ? p.batch-1 : t; p.token = ids ? uint(ids[p.streams>1 ? t/p.streams : t]) : 0; \
     name##_body(out+t*p.outStep, x+t*p.xStep, y+t*p.yStep, w+t*p.wStep, p, group.x, lane); \
 } WM_BODY(name)
 inline float wm_float(uint bits) { return as_type<float>(bits); }
+inline uint wm_bits(float x) { return as_type<uint>(x); }
 inline float wm_half(uint bits) { return float(as_type<half>(ushort(bits))); }
 #define wm_sum simd_sum
 #define wm_max simd_max
@@ -36,6 +37,7 @@ inline float wm_half(uint bits) { return float(as_type<half>(ushort(bits))); }
     name##_body(out+t*p.outStep,x+t*p.xStep,y+t*p.yStep,w+t*p.wStep,p,blockIdx.x,threadIdx.x); \
 } WM_BODY(name)
 WM_INLINE float wm_float(uint bits) { return __uint_as_float(bits); }
+WM_INLINE uint wm_bits(float x) { return __float_as_uint(x); }
 WM_INLINE float wm_half(uint bits) { return __half2float(__ushort_as_half((unsigned short)bits)); }
 WM_INLINE float wm_sum(float v) {
     for (int s=16; s; s/=2) v += __shfl_xor_sync(0xffffffff, v, s);
@@ -343,4 +345,195 @@ WM_KERNEL(wm_add) {
 WM_KERNEL(wm_gate) {
     for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES)
         out[i] = x[i] * y[i] / (1.0f+exp(-x[i]));
+}
+
+// Qwen uses tanh GELU. For other vision towers approximate erf with
+// Abramowitz and Stegun 7.1.26, since Metal has no native erf.
+WM_KERNEL(wm_image_gelu) {
+    for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES) {
+        float a=x[i]+y[i], v;
+        if (p.state) {
+            float z=0.7978845608f*a*(1.0f+0.044715f*a*a);
+            v=tanh(fmax(-20.0f,fmin(20.0f,z)));
+        } else {
+            float z=fabs(a)*0.7071067812f;
+            float t=1.0f/(1.0f+0.3275911f*z);
+            float r=t*(0.254829592f+t*(-0.284496736f+t*(1.421413741f+t*(-1.453152027f+t*1.061405429f))));
+            v=copysign(1.0f-r*exp(-z*z),a);
+        }
+        out[i]=0.5f*a*(1.0f+v);
+    }
+}
+
+// Produce the same affine group layout as checkpoint.Weight, directly in
+// the diffusion cache. Each SIMD group owns a complete group of 32 or 64.
+WM_INLINE uint wm_image_bf16(float v) {
+    uint b=wm_bits(v);
+    return (b+0x7fffu+((b>>16)&1u))>>16;
+}
+WM_KERNEL(wm_image_pack) {
+    const uint bits=p.width, size=bits==4 ? 32 : 64, start=row*size;
+    float lo=3.4028234e38f, hi=-lo;
+    for (uint i=lane;i<size;i+=WM_LANES) {
+        float v=wm_read(w,start+i,p.format,p.elements);
+        lo=fmin(lo,v);
+        hi=fmax(hi,v);
+    }
+    lo=-wm_max(-lo);
+    hi=wm_max(hi);
+    float s=(hi-lo)/float((1u<<bits)-1), b=lo;
+    WM_DEVICE uint *dst=reinterpret_cast<WM_DEVICE uint *>(out);
+    if (bits==4) {
+        // Two least-squares updates, bounding the clipping at both ends.
+        for (uint pass=0;pass<2 && s>0.0f;pass++) {
+            float sum=0.0f, sq=0.0f, qsum=0.0f, q2=0.0f;
+            for (uint i=lane;i<size;i+=WM_LANES) {
+                float v=wm_read(w,start+i,p.format,p.elements);
+                float q=floor(fmin(15.0f,fmax(0.0f,(v-b)/s+0.5f)));
+                sum+=v; sq+=v*q; qsum+=q; q2+=q*q;
+            }
+            sum=wm_sum(sum); sq=wm_sum(sq); qsum=wm_sum(qsum); q2=wm_sum(q2);
+            float denom=32.0f*q2-qsum*qsum;
+            if (denom<=0.0f) break;
+            s=fmax((hi-lo)/16.0f,(32.0f*sq-sum*qsum)/denom);
+            b=fmax(hi-15.5f*s,fmin(lo+0.5f*s,(sum-s*qsum)/32.0f));
+        }
+        uint pair=wm_image_bf16(s)|(wm_image_bf16(b)<<16);
+        if (lane==0) dst[p.elements/8+row]=pair;
+        s=wm_float(pair<<16);
+        b=wm_float(pair&0xffff0000u);
+    } else if (lane==0) {
+        out[p.elements/4+row]=s;
+        out[p.elements/4+p.elements/64+row]=b;
+    }
+    const uint perWord=32/bits;
+    for (uint i=lane;i<size/perWord;i+=WM_LANES) {
+        uint word=0;
+        if (s>0.0f) for (uint j=0;j<perWord;j++) {
+            float v=wm_read(w,start+i*perWord+j,p.format,p.elements);
+            uint code=uint(fmin(float((1u<<bits)-1),fmax(0.0f,(v-b)/s+0.5f)));
+            word|=code<<(j*bits);
+        }
+        dst[start/perWord+i]=word;
+    }
+}
+
+// A timestep supplies four consecutive vectors. Even indices scale
+// mean-centered LayerNorm, odd indices gate a residual into the hidden row.
+WM_KERNEL(wm_image_modulate) {
+    uint h=p.width;
+    if (p.state&1) {
+        for (uint i=row*WM_LANES+lane;i<h;i+=p.groups*WM_LANES)
+            out[i]=x[i]+y[i]*wm_float(w[p.state*h+i]);
+        return;
+    }
+    float mean=0.0f, ss=0.0f;
+    for (uint i=lane;i<h;i+=WM_LANES) mean+=x[i];
+    mean=wm_sum(mean)/float(h);
+    for (uint i=lane;i<h;i+=WM_LANES) {
+        float a=x[i]-mean;
+        ss+=a*a;
+    }
+    float inv=1.0f/sqrt(wm_sum(ss)/float(h)+p.eps);
+    for (uint i=lane;i<h;i+=WM_LANES)
+        out[i]=(x[i]-mean)*inv*wm_float(w[p.state*h+i]);
+}
+
+// Per-head RMSNorm followed by the interleaved spatial rotation. The
+// query buffer starts with the clean prefix K/V, shared by all queries.
+WM_KERNEL(wm_image_qk) {
+    uint d=p.width, off=row*d;
+    float ss=0.0f;
+    for (uint i=lane;i<d;i+=WM_LANES) ss+=x[off+i]*x[off+i];
+    float inv=1.0f/sqrt(wm_sum(ss)/float(d)+p.eps);
+    for (uint i=2*lane;i<d;i+=2*WM_LANES) {
+        float a=x[off+i]*inv*wm_read(w,i,p.format,d);
+        float b=x[off+i+1]*inv*wm_read(w,i+1,p.format,d);
+        out[p.state+off+i]=a*y[i]-b*y[i+1];
+        out[p.state+off+i+1]=b*y[i]+a*y[i+1];
+    }
+}
+
+// Use ds4's register-resident online softmax. Reuse the same K/V lanes for
+// four neighboring queries per SIMD group. state is the number of visible
+// keys including any clean prefix, or zero for a causal text prompt.
+WM_KERNEL(wm_image_attention) {
+    const uint d=p.width, head=row%p.slots, first=4*(row/p.slots);
+    const uint count=p.state ? p.state : (first+4<p.elements ? first+4 : p.elements);
+    const uint base=head/p.headsPerKV*d, pitch=p.slots*d;
+    const uint prefix=p.window*p.stride;
+    float q[4][128/WM_LANES], acc[4][128/WM_LANES];
+    float peak[4], sum[4];
+    for (uint j=0;j<4;j++) {
+        uint off=(first+j)*pitch+head*d;
+        for (uint i=0;i<128/WM_LANES;i++) {
+            uint col=i*WM_LANES+lane;
+            q[j][i]=first+j<p.elements && col<d ? x[2*prefix+off+col] : 0.0f;
+            acc[j][i]=0.0f;
+        }
+        peak[j]=-3.4028234e38f;
+        sum[j]=0.0f;
+    }
+    for (uint t=0;t<count;t++) {
+        bool clean=t<p.window;
+        uint off=base+(clean ? t : t-p.window)*p.stride;
+        float k[128/WM_LANES], v[128/WM_LANES];
+        for (uint i=0;i<128/WM_LANES;i++) {
+            uint col=i*WM_LANES+lane;
+            k[i]=col<d ? (clean ? x[off+col] : y[off+col]) : 0.0f;
+            v[i]=col<d ? (clean ? x[prefix+off+col] : wm_float(w[off+col])) : 0.0f;
+        }
+        for (uint j=0;j<4;j++) {
+            if (!p.state && t>first+j) continue;
+            float score=0.0f;
+            for (uint i=0;i<128/WM_LANES;i++) score+=q[j][i]*k[i];
+            score=wm_sum(score)*p.queryScale;
+            float next=fmax(peak[j],score);
+            float rescale=exp(peak[j]-next), prob=exp(score-next);
+            sum[j]=sum[j]*rescale+prob;
+            peak[j]=next;
+            for (uint i=0;i<128/WM_LANES;i++)
+                acc[j][i]=acc[j][i]*rescale+prob*v[i];
+        }
+    }
+    for (uint j=0;j<4;j++) {
+        uint off=(first+j)*pitch+head*d;
+        for (uint i=0;i<128/WM_LANES;i++) {
+            uint col=i*WM_LANES+lane;
+            if (first+j<p.elements && col<d) out[off+col]=acc[j][i]/sum[j];
+        }
+    }
+}
+
+// Gather 3x3 patches in the checkpoint's native OIHW weight order. The
+// source is channels-last. state=2 folds nearest-neighbor upsampling into
+// the address calculation, including zero padding at the enlarged edge.
+WM_KERNEL(wm_image_patch) {
+    uint width=p.stride*p.state, height=p.window*p.state;
+    uint px=p.position%width, py=p.position/width;
+    for (uint c=row*WM_LANES+lane;c<p.width;c+=p.groups*WM_LANES) {
+        for (uint i=0;i<9;i++) {
+            uint x0=px+i%3-1, y0=py+i/3-1;
+            float v=0.0f;
+            if (x0<width && y0<height)
+                v=x[((y0/p.state)*p.stride+x0/p.state)*p.width+c];
+            out[c*9+i]=v;
+        }
+    }
+}
+
+// One group normalizes one channels-last VAE pixel in place. Its neighbors
+// consume the activated pixel in the following im2col dispatch.
+WM_KERNEL(wm_image_norm) {
+    uint start=row*p.width;
+    float ss=0.0f;
+    for (uint j=lane;j<p.width;j+=WM_LANES) {
+        float a=x[start+j];
+        ss+=a*a;
+    }
+    float scale=1.0f/sqrt(fmax(wm_sum(ss)/float(p.width),1e-30f));
+    for (uint j=lane;j<p.width;j+=WM_LANES) {
+        float a=x[start+j]*scale*y[j];
+        out[start+j]=a/(1.0f+exp(-a));
+    }
 }

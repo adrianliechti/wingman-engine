@@ -3,7 +3,7 @@
 package engine
 
 /*
-#cgo darwin,!kerneltest LDFLAGS: -framework Metal -framework Foundation
+#cgo darwin,!kerneltest LDFLAGS: -framework Metal -framework MetalPerformanceShaders -framework Foundation
 #cgo linux,cuda,!kerneltest LDFLAGS: ${SRCDIR}/.cache/libwingman_cuda.a -lcudart_static -lstdc++ -ldl -lpthread -lrt
 #include <stdlib.h>
 #include "native/gpu.h"
@@ -102,6 +102,17 @@ type nativeGPU struct {
 	ngramTime           time.Duration
 }
 
+func openNativeDevice() (buffer, error) {
+	src := C.CString(paramsSource + "\n" + kernelSource + "\n" + q4Source + "\n" + mistralSource + "\n" + inklingSource + "\n" + dflashSource + "\n" + prefillSource + "\n" + expertsSource + "\n" + decodeSource)
+	defer C.free(unsafe.Pointer(src))
+	var msg [C.WM_ERROR_SIZE]C.char
+	device := C.wm_open(src, &msg[0])
+	if device == nil {
+		return nil, errors.New(C.GoString(&msg[0]))
+	}
+	return device, nil
+}
+
 func newGPU(p *graph.Program, opt Options) (runner, error) {
 	c := p.Config
 	if opt.Backend != nativeBackend {
@@ -113,13 +124,11 @@ func newGPU(p *graph.Program, opt Options) (runner, error) {
 	if uint64(opt.Context)*uint64(max(c.KVHeads*c.Dim, c.Heads)) > math.MaxUint32 {
 		return nil, errors.New("context exceeds native GPU addressing limit")
 	}
-	src := C.CString(paramsSource + "\n" + kernelSource + "\n" + q4Source + "\n" + mistralSource + "\n" + inklingSource + "\n" + dflashSource + "\n" + prefillSource + "\n" + expertsSource + "\n" + decodeSource)
-	defer C.free(unsafe.Pointer(src))
-	var msg [C.WM_ERROR_SIZE]C.char
-	b := &nativeGPU{device: C.wm_open(src, &msg[0]), logits: make([]float32, c.Vocab), inkling: c.Type == "inkling2_loop"}
-	if b.device == nil {
-		return nil, errors.New(C.GoString(&msg[0]))
+	device, err := openNativeDevice()
+	if err != nil {
+		return nil, err
 	}
+	b := &nativeGPU{device: device, logits: make([]float32, c.Vocab), inkling: c.Type == "inkling2_loop"}
 	if err := b.bindProgram(p, opt); err != nil {
 		b.close()
 		return nil, err

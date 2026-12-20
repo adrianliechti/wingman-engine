@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <dispatch/dispatch.h>
 
 #include "native/gpu.h"
@@ -9,7 +10,7 @@
 #include <unistd.h>
 
 enum { GROUP_SLOTS = KERNEL_COUNT, GROUP_PROJECT, GROUP_REDUCE, PROJECT_MM, PROJECT_HALF, HALF_INPUT, PROJECT_FRACTIONAL, COMPACT_ROUTES, EXPERT_MM, SCORE_MM,
-       INDEX_TILE, SELECT_RADIX, RANK_BLOCKS, SCORE_BLOCKS, SOFTMAX_BLOCKS, PROJECT_FRAGMENT, MIX_GQA, CONV8,
+       INDEX_TILE, SELECT_RADIX, RANK_BLOCKS, SCORE_BLOCKS, SOFTMAX_BLOCKS, IMAGE_UNPACK, IMAGE_TILE, PROJECT_FRAGMENT, MIX_GQA, CONV8,
        PROJECT4, PROJECT_BLOCK2, PROJECT_BLOCK3, PROJECT_BLOCK4, EXPERT_IN4, PROJECT_MIX4, DELTA128, MIX_VALUES, SCORE_GQA, DECODE_GQA,
        MUSE_SCORES, MUSE_VALUES, TREE_ROPE, TREE_SOFTMAX, TREE_PACKED_MIX, RMS_WIDE, RESIDUAL_NORM, WIDE_BF16, METAL_COUNT };
 
@@ -17,7 +18,8 @@ typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[METAL_COUNT];
-    id<MTLBuffer> links, parts, halfInput;
+    id<MTLBuffer> links, parts, halfInput, imageWeight;
+    bool imageMM;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     id weights; // MTLResidencySet on macOS 15 and newer
     dispatch_queue_t prefetch;
@@ -95,6 +97,7 @@ void wm_close(void *device) {
     [m->links release];
     [m->parts release];
     [m->halfInput release];
+    [m->imageWeight release];
     [m->queue release];
     [m->device release];
     free(m);
@@ -121,6 +124,7 @@ void *wm_open(const char *source, char *error) {
             matrix = [m->device supportsFamily:MTLGPUFamilyApple7];
         }
         if (matrix) text = [@"#define WM_MATRIX 1\n" stringByAppendingString:text];
+        m->imageMM = matrix && MPSSupportsMTLDevice(m->device);
         const char *compare = getenv("WM_COMPARE");
         bool experiments = compare && strcmp(compare, "1") == 0;
         if (experiments) text = [@"#define WM_EXPERIMENTS 1\n" stringByAppendingString:text];
@@ -153,10 +157,13 @@ void *wm_open(const char *source, char *error) {
             @"wm_m_read", @"wm_m_write", @"wm_m_qkv", @"wm_m_gdp", @"wm_m_sqrelu", @"wm_m_route", @"wm_pack_kv", @"wm_dflash_conv", @"wm_dflash_top", @"wm_dflash_codes", @"wm_dflash_edges", @"wm_tap", @"wm_history", @"wm_m_norm", @"wm_m_index", @"wm_m_select",
             @"wm_ik_push", @"wm_ik_depth", @"wm_ik_join", @"wm_ik_control", @"wm_ik_conv", @"wm_ik_clip", @"wm_ik_softmax",
             @"wm_ds_mix", @"wm_ds_mask", @"wm_ds_context", @"wm_ds_input", @"wm_ds_gate", @"wm_ds_add", @"wm_ds_pick",
+            @"wm_image_attention", @"wm_image_patch", @"wm_image_norm", @"wm_image_gelu",
+            @"wm_image_modulate", @"wm_image_qk",
+            @"wm_image_pack",
             @"wm_group_slots", @"wm_group_project", @"wm_group_reduce", @"wm_project_mm", @"wm_project_half",
             @"wm_half_input", @"wm_project_fractional", @"wm_compact_routes", @"wm_expert_mm",
             @"wm_score_mm", @"wm_index_tile", @"wm_select_radix", @"wm_rank_blocks", @"wm_score_blocks",
-            @"wm_softmax_blocks", @"wm_project_fragment", @"wm_mix_gqa", @"wm_conv8",
+            @"wm_softmax_blocks", @"wm_image_unpack", @"wm_image_tile", @"wm_project_fragment", @"wm_mix_gqa", @"wm_conv8",
             @"wm_project4", @"wm_project_block2", @"wm_project_block3", @"wm_project_block4", @"wm_expert_in4", @"wm_project_mix4", @"wm_delta128", @"wm_mix_values", @"wm_score_gqa", @"wm_decode_gqa",
             @"wm_muse_scores", @"wm_muse_values", @"wm_tree_rope", @"wm_tree_softmax", @"wm_tree_packed_mix",
             @"wm_rms_wide", @"wm_residual_norm", @"wm_wide_bf16"
@@ -182,6 +189,12 @@ void *wm_open(const char *source, char *error) {
         m->flags = WM_MULTIROW | WM_ATTN;
         return m;
     }
+}
+
+size_t wm_image_budget(void *device) {
+    id<MTLDevice> gpu=((WMMetal *)device)->device;
+    size_t limit=gpu.recommendedMaxWorkingSetSize, used=gpu.currentAllocatedSize;
+    return limit>used ? (limit-used)*3/4 : 0;
 }
 
 void *wm_buffer(void *device, const void *data, size_t bytes) {
@@ -355,18 +368,68 @@ static bool wm_prepare_half(WMMetal *m, id<MTLComputeCommandEncoder> enc, const 
     return true;
 }
 
+static MPSMatrix *wm_matrix(id<MTLBuffer> buf, NSUInteger rows, NSUInteger cols, MPSDataType type) {
+    NSUInteger pitch = cols * (type == MPSDataTypeFloat32 ? 4 : 2);
+    MPSMatrixDescriptor *desc = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols
+        rowBytes:pitch dataType:type];
+    return [[[MPSMatrix alloc] initWithBuffer:buf descriptor:desc] autorelease];
+}
+
+// Keep the GPU work in the caller's command buffer. Small projections and
+// unsupported shapes use the same tiling and reduction paths as text.
+static bool wm_image_mm(WMMetal *m, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc,
+                        const wm_op *op, wm_params p) {
+    if (!m->imageMM || p.batch < 96 || p.width%32 || p.groups%32 ||
+        p.width < 128 || p.groups < 128 || p.xStep != p.width || p.outStep != p.groups || p.stride)
+        return false;
+    id<MTLBuffer> weights = op->weight;
+    if (p.format == 1 || p.format == 4 || p.format == 8) {
+        size_t bytes = (size_t)p.elements * 2;
+        if (m->imageWeight.length < bytes) {
+            id<MTLBuffer> next = [m->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            if (!next) return false;
+            [m->imageWeight release];
+            m->imageWeight = next;
+        }
+        [enc setComputePipelineState:m->pipeline[IMAGE_UNPACK]];
+        [enc setBuffer:m->imageWeight offset:0 atIndex:0];
+        [enc setBuffer:weights offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof p atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((p.elements+511)/512,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        weights = m->imageWeight;
+    } else if (p.format != 0 && p.format != 2) {
+        return false;
+    }
+    [enc endEncoding];
+    MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:m->device
+        transposeLeft:NO transposeRight:YES resultRows:p.batch resultColumns:p.groups
+        interiorColumns:p.width alpha:1 beta:0];
+    [mm encodeToCommandBuffer:cb
+        leftMatrix:wm_matrix(op->x,p.batch,p.width,MPSDataTypeFloat32)
+        rightMatrix:wm_matrix(weights,p.groups,p.width,p.format ? MPSDataTypeFloat16 : MPSDataTypeFloat32)
+        resultMatrix:wm_matrix(op->out,p.batch,p.groups,MPSDataTypeFloat32)];
+    [mm release];
+    return true;
+}
+
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
                        float *logits, size_t bytes, char *error) {
     @autoreleasepool {
         WMMetal *m = device;
         uint64_t start = m->profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+        // The vision encoder borrows the text device. Drop its unpack
+        // workspace when prefill resumes instead of retaining it for decode.
+        if (ids && m->imageWeight) {
+            [m->imageWeight release];
+            m->imageWeight = nil;
+        }
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) {
             snprintf(error, WM_ERROR_SIZE, "could not start Metal command buffer");
             return -1;
         }
-        [enc setBytes:ids length:n*sizeof(*ids) atIndex:5];
+        if (ids) [enc setBytes:ids length:n*sizeof(*ids) atIndex:5];
         static const wm_tree linear = {0};
         if (n <= WM_TREE_ROWS) [enc setBytes:tree ? tree : &linear length:sizeof(wm_tree) atIndex:8];
         unsigned int pitch = 0;
@@ -377,6 +440,11 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
             const wm_op *op = ops + j;
             if (op->output && !logits) break;
             wm_params p = wm_batch(op, pos, n);
+            if (!ids && op->kind == PROJECT && wm_image_mm(m,cb,enc,op,p)) {
+                if (m->profile) m->stats.tiled++;
+                enc = [cb computeCommandEncoder];
+                continue;
+            }
             if (slice < 0 && op->kind == SCORE && n >= WM_FUSED_MIN && j+2 < count &&
                 wm_sliceable_attention(m, op)) {
                 size_t space = [(id<MTLBuffer>)op->out length] / sizeof(float);
@@ -496,6 +564,11 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
                 kernel = RMS_WIDE;
                 threads = 512;
                 [enc setThreadgroupMemoryLength:(p.width+4)*sizeof(float) atIndex:0];
+            } else if (op->kind == IMAGE_ATTENTION && m->pipeline[IMAGE_TILE] &&
+                       p.state && p.width == 128 && p.headsPerKV == 1 && p.elements%8 == 0) {
+                kernel = IMAGE_TILE;
+                gx = p.elements/8;
+                gy = p.slots;
             } else if (op->kind == PROJECT && m->pipeline[PROJECT_FRAGMENT] &&
                        p.groups % 16 == 0 && p.width % 32 == 0 && p.xStep % 4 == 0 &&
                        p.batch <= 16 && ((p.format == WM_FRACTIONAL && (p.verify || p.batch >= 4)) ||

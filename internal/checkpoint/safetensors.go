@@ -30,13 +30,13 @@ type Snapshot struct {
 	Size    int64
 }
 
-// Open accepts single files and both Transformers and Mistral indexes.
+// Open accepts single files and Transformers, Mistral and Diffusers indexes.
 func Open(dir string) (*Snapshot, error) {
 	var index struct {
 		Weights map[string]string `json:"weight_map"`
 	}
 	var files []string
-	for _, base := range []string{"model", "consolidated"} {
+	for _, base := range []string{"model", "consolidated", "diffusion_pytorch_model"} {
 		name := base + ".safetensors"
 		buf, err := os.ReadFile(filepath.Join(dir, name+".index.json"))
 		if err == nil {

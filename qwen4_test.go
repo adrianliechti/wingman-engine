@@ -352,6 +352,10 @@ func TestPretrained(t *testing.T) {
 	}
 	opts := modelOptions(t, os.Getenv("WINGMAN_TEST_GPU"))
 	model, err := Open(dir, generationOptions(t, opts))
+	if err == ErrImageModel {
+		testImageModel(t, dir)
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

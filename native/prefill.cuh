@@ -21,9 +21,9 @@ __global__ void wm_cuda_mm(float *out,const float *x,const uint *w,wm_params p) 
                     b[col+2*j][r]=wm_float(pair<<16);
                     b[col+2*j+1][r]=wm_float(pair&0xffff0000u);
                 }
-            } else if (p.format==8) {
+            } else if (p.format==8 || p.format==0 || p.format==2) {
                 #pragma unroll
-                for (uint j=0;j<8;j++) b[col+j][r]=wm_read(w,base+j,8,p.elements);
+                for (uint j=0;j<8;j++) b[col+j][r]=wm_read(w,base+j,p.format,p.elements);
             } else {
                 uint bits=w[base/8];
                 wm_affine scale;

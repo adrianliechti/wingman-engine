@@ -10,6 +10,7 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
@@ -38,6 +39,9 @@ func configuredBatch(key string, fallback, limit int) (int, error) {
 	return n, nil
 }
 
+// ErrImageModel is returned by Open for diffusion snapshots.
+var ErrImageModel = errors.New("image generation snapshot: use GenerateImage or wingman image")
+
 func readConfig(dir string) (config, error) {
 	var c config
 	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
@@ -48,6 +52,9 @@ func readConfig(dir string) (config, error) {
 				c.Vision = c.M5.Vision
 			}
 			return c, err
+		}
+		if _, e := os.Stat(filepath.Join(dir, "model_index.json")); e == nil {
+			return c, ErrImageModel
 		}
 	}
 	if err != nil {
@@ -123,6 +130,7 @@ func (c config) validate() error {
 // Report describes a local snapshot without allocating weights. Estimates
 // cover eligible matrices only and exclude activations and device overhead.
 type Report struct {
+	ImageGeneration                                          bool `json:",omitempty"`
 	Architecture                                             string
 	Image, Video                                             bool
 	VisionReason                                             string `json:",omitempty"`
@@ -145,6 +153,16 @@ func Inspect(dir string) (Report, error) {
 		return Report{}, err
 	}
 	c, err := readConfig(dir)
+	if errors.Is(err, ErrImageModel) {
+		m, err := qwenimage.Open(dir)
+		if err != nil {
+			return Report{}, err
+		}
+		return Report{
+			Architecture: qwenimage.Architecture, Supported: true, ImageGeneration: true,
+			SourceBytes: m.SourceBytes, Shards: m.Shards, Tensors: m.Tensors,
+		}, nil
+	}
 	if err != nil {
 		return Report{}, err
 	}

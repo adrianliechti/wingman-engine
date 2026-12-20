@@ -227,7 +227,14 @@ func (e *Engine) bindMedia(ctx context.Context, m mediaPrompt, shared int) (func
 			spans = append(spans, s)
 		}
 	}
-	embeddings, err := e.vision.Encode(ctx, frames)
+	var device vision.Device
+	if gpu, ok := e.run.(interface {
+		visionDevice(context.Context) vision.Device
+	}); ok && len(frames) > 0 {
+		device = gpu.visionDevice(ctx)
+		defer device.Close()
+	}
+	embeddings, err := e.vision.EncodeWithDevice(ctx, frames, device)
 	if err != nil {
 		return nil, err
 	}
