@@ -15,7 +15,9 @@ Go text generation from raw Hugging Face safetensors. The core module has no thi
 | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c) | Original NVFP4 and MXFP8 experts, BF16 dense weights | 20.19 GB including DSpark | DGX Spark |
 | [Tiny Qwen4 fixture](internal/testmodel/write.go) | Deterministic chat reply of `OK` | Generated offline | `task demo` |
 
-The engine supports text generation. On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. The Qwen4, Mistral 5 and Inkling snapshots include a predictor. Each Muse variant has a separate DFlash-2 assistant. The CPU reference supports ordinary decoding. Vision and audio are unsupported.
+All checkpoints generate text. The [vision encoders](#images-and-video) let the models answer questions about images and, for Qwen4 and Muse, video. Image generation, video generation and audio are unsupported.
+
+On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. The Qwen4, Mistral 5 and Inkling snapshots include a predictor. Each Muse variant has a separate DFlash-2 assistant. The CPU reference supports ordinary decoding.
 
 ## Setup
 
@@ -28,6 +30,47 @@ task demo
 bin/wingman models-dir
 bin/wingman weights-dir
 ```
+
+### Images and video
+
+Run `bin/wingman inspect -model NAME` to check the `Image` and `Video` fields for a local snapshot. The encoder and projector are in the original safetensors. Text requests only read their headers.
+
+| Checkpoint | Image input | Video input |
+| --- | --- | --- |
+| Qwen4-35B-A3B | Yes, up to 1,024 visual tokens | Yes |
+| Muse Glimmer INT4 and NVFP4 | Yes, up to 4,096 visual tokens | Yes |
+| Mistral 5 Nano Preview | Yes, up to 1,540 pixels per side after resizing | No |
+| Inkling-2-Mini | Yes, padded to a 40-pixel grid | No |
+| Tiny demo | No | No |
+
+Pass local files in the order they should appear before the question. The CLI accepts PNG, JPEG and GIF (first frame) with `-image`. Only `-video` needs FFmpeg on the path. It samples at two frames per second and fits each frame into 672 × 672 pixels. Use chat mode for media.
+
+```sh
+bin/wingman run -backend metal -image screenshot.png -prompt 'Read the error message.'
+bin/wingman run -backend metal -image before.jpg -image after.jpg -prompt 'What changed?'
+bin/wingman run -backend metal -context 8192 -video clip.mp4 -prompt 'Describe what happens in order.'
+```
+
+In Go, use `Message.Parts` for ordered content in user messages or tool results. Leave `Message.Text` empty when supplying parts. In this example `photo` is an `image.Image` and `frames` is a slice of equally sized `image.Image` values already sampled in playback order.
+
+```go
+req := engine.Request{
+    Messages: []engine.Message{{Role: "user", Parts: []engine.Part{
+        {Image: photo},
+        {Text: "When does this object appear in the clip?"},
+        {Video: frames, FPS: 2},
+    }}},
+    MaxTokens: 128,
+}
+```
+
+`FPS` describes the supplied frames and defaults to 2. Qwen4 and Muse encode pairs of frames, repeat an odd final frame and insert timestamps. Each pair costs up to 256 visual tokens plus delimiters and time. A clip can have up to 600 sampled frames. The CLI limits all decoded attachments together to about 134 million pixels. Choose a context large enough for the visual tokens, text and reply. A prompt that fills the context fails before the encoder runs.
+
+The OpenAI server accepts still images via `image_url` in Chat Completions and `input_image` in Responses. Use a base64 data URL such as `data:image/png;base64,...` within the server's 4 MiB request limit. Use the CLI or Go API for video.
+
+The [encoder](internal/vision) runs on the CPU with Accelerate on macOS when cgo is enabled and portable Go elsewhere. Large images and long clips can be slow. The selected CPU, Metal or CUDA decoder receives the projected rows during prefill. A matching cached prompt skips encoding its cached frames. Changing pixels or their positions invalidates the saved prefix. For an explicit cache boundary inside a message with parts, use the one-based `CacheControl.ThroughPart` with `ThroughMessage`.
+
+The Qwen4 spatial positions and Mistral image row separators follow the layouts in [ds4](https://github.com/antirez/ds4/blob/main/ds4.c). The [Qwen4 processor](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/processing_qwen4.py) and [Muse processor](https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/processing_muse_glimmer.py) specify how to mark video frames and timestamps.
 
 ### Shared model directory
 
@@ -1090,4 +1133,4 @@ for chunk, err := range model.Generate(ctx, req) {
 }
 ```
 
-Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs synchronously. Breaking the loop releases the generation slot. Each engine serializes requests. It continues an exact extension of the cached sequence and replays a changed prefix to rebuild the recurrent state. Continuous batching, paged attention and multimodal inference are outside this implementation.
+Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs synchronously. Breaking the loop releases the generation slot. Each engine serializes requests. It continues an exact extension of the cached sequence and replays a changed prefix to rebuild the recurrent state. See [images and video](#images-and-video) for mixed content. Continuous batching and paged attention are outside this implementation.

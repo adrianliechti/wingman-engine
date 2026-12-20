@@ -16,6 +16,7 @@ import (
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
+	"github.com/adrianliechti/wingman-engine/internal/vision"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
@@ -38,6 +39,7 @@ type Options struct {
 }
 
 type Message = model.Message
+type Part = model.Part
 type Tool = model.Tool
 type ToolCall = model.ToolCall
 
@@ -90,6 +92,9 @@ type runner interface {
 }
 
 type Engine struct {
+	vision                     *vision.Encoder
+	visionErr                  error
+	mediaKey                   [32]byte
 	cacheKey                   string
 	expires                    time.Time
 	reuseLimit                 int
@@ -226,6 +231,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		}
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
+	e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
 	switch opts.Backend {
 	case "", "cpu":
 		e.run, err = newCPU(program, opts)
@@ -259,6 +265,10 @@ func (e *Engine) Close() {
 }
 
 func (e *Engine) encode(r Request) ([]int, error) {
+	return e.encodePrompt(r, nil)
+}
+
+func (e *Engine) encodePrompt(r Request, media *mediaPrompt) ([]int, error) {
 	if (r.Prompt == "") == (len(r.Messages) == 0) {
 		return nil, errors.New("provide either a prompt or chat messages")
 	}
@@ -293,7 +303,7 @@ func (e *Engine) encode(r Request) ([]int, error) {
 		}
 		return e.tok.Encode(r.Prompt), nil
 	}
-	return e.chat(r.Messages, r.Tools, r.effort(), true)
+	return e.chat(r.Messages, r.Tools, r.effort(), true, media)
 }
 
 func (r Request) effort() string {
@@ -310,8 +320,22 @@ func (r Request) effort() string {
 }
 
 // Use the same template for generation and explicit cache boundaries.
-func (e *Engine) chat(messages []Message, tools []Tool, effort string, generation bool) ([]int, error) {
+func (e *Engine) chat(messages []Message, tools []Tool, effort string, generation bool, media *mediaPrompt) ([]int, error) {
+	var visuals []Part
 	for _, m := range messages {
+		if len(m.Parts) > 0 {
+			if m.Text != "" || (m.Role != "user" && m.Role != "tool") {
+				return nil, errors.New("parts require a user or tool message without Text")
+			}
+			for _, part := range m.Parts {
+				if err := validatePart(part); err != nil {
+					return nil, err
+				}
+				if part.Text == "" {
+					visuals = append(visuals, part)
+				}
+			}
+		}
 		for _, c := range m.ToolCalls {
 			if m.Role != "assistant" || !c.Valid() {
 				return nil, errors.New("invalid assistant tool call")
@@ -327,7 +351,11 @@ func (e *Engine) chat(messages []Message, tools []Tool, effort string, generatio
 	case e.cfg.M5 != nil:
 		render = mistral.ChatWithTools
 	}
-	return render(e.tok, messages, tools, effort, generation)
+	ids, err := render(e.tok, messages, tools, effort, generation)
+	if err != nil || len(visuals) == 0 {
+		return ids, err
+	}
+	return e.expandMedia(ids, visuals, media)
 }
 
 // Process native control tokens before joining UTF-8 fragments. A model
@@ -376,7 +404,8 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			yield(Chunk{}, errors.New("engine closed"))
 			return
 		}
-		ids, err := e.encode(r)
+		var media mediaPrompt
+		ids, err := e.encodePrompt(r, &media)
 		if err == nil && len(ids) >= e.limit {
 			err = fmt.Errorf("prompt has %d tokens, context limit is %d", len(ids), e.limit)
 		}
@@ -397,10 +426,16 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
 			return
 		}
-		if r.Cache.Key != e.cacheKey || (!e.expires.IsZero() && !time.Now().Before(e.expires)) || mark == 0 {
+		key, err := media.key(ctx)
+		if err != nil {
+			yield(Chunk{}, err)
+			return
+		}
+		if key != e.mediaKey || r.Cache.Key != e.cacheKey || (!e.expires.IsZero() && !time.Now().Before(e.expires)) || mark == 0 {
 			e.resetPrefix()
 		}
 		e.cacheKey = r.Cache.Key
+		e.mediaKey = key
 		defer func() {
 			if mark == 0 {
 				e.resetPrefix()
@@ -417,6 +452,15 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			e.resetPrefix()
 			yield(Chunk{}, err)
 			return
+		}
+		if len(media.spans) > 0 {
+			clear, err := e.bindMedia(ctx, media, shared)
+			if err != nil {
+				e.resetPrefix()
+				yield(Chunk{}, err)
+				return
+			}
+			defer clear()
 		}
 		e.reuseLimit = 0
 		if r.Cache.Explicit {

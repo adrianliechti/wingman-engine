@@ -73,6 +73,9 @@ func run(command string, args []string) error {
 	f.IntVar(&opt.ExpertGroupSize, "expert-group-size", 0, "Qwen4 INT4 routed expert group size (32 or 64, default 32)")
 	f.StringVar(&opt.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	prompt := f.String("prompt", "", "user prompt")
+	var files []attachment
+	f.Func("image", "local PNG, JPEG or GIF before the prompt (repeatable)", func(s string) error { files = append(files, attachment{path: s}); return nil })
+	f.Func("video", "local video, sampled at 2 fps by ffmpeg (repeatable)", func(s string) error { files = append(files, attachment{path: s, video: true}); return nil })
 	raw := f.Bool("raw", false, "skip chat formatting")
 	f.IntVar(&req.MaxTokens, "max-tokens", 0, "maximum generated tokens (default 256, Mistral and high-effort Inkling 1024)")
 	f.Float64Var(&req.Temperature, "temperature", 0, "sampling temperature, zero for greedy")
@@ -89,13 +92,28 @@ func run(command string, args []string) error {
 	if *prompt == "" || f.NArg() != 0 {
 		return fmt.Errorf("expected [-model NAME_OR_DIR] -prompt TEXT")
 	}
-	if *raw {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	if len(files) > 0 {
+		if *raw {
+			return fmt.Errorf("media requires chat formatting")
+		}
+		budget := 128 << 20
+		msg := engine.Message{Role: "user"}
+		for _, file := range files {
+			part, err := file.read(ctx, &budget)
+			if err != nil {
+				return fmt.Errorf("%s: %w", file.path, err)
+			}
+			msg.Parts = append(msg.Parts, part)
+		}
+		msg.Parts = append(msg.Parts, engine.Part{Text: *prompt})
+		req.Messages = []engine.Message{msg}
+	} else if *raw {
 		req.Prompt = *prompt
 	} else {
 		req.Messages = []engine.Message{{Role: "user", Text: *prompt}}
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
 	start := time.Now()
 	model, err := engine.Open(*dir, opt)
 	if err != nil {

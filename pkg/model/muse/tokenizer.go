@@ -107,13 +107,18 @@ func ChatWithTools(t *tokenizer.BPE, messages []model.Message, tools []model.Too
 				}
 				sendPart("assistant to="+call.Name, body, end)
 			}
-		case "tool":
-			if !validName(msg.Name) {
-				return nil, fmt.Errorf("expected a named Muse tool result")
+		case "tool", "user", "system", "developer":
+			role, prefix, suffix := msg.Role, "", ""
+			if role == "tool" {
+				if !validName(msg.Name) {
+					return nil, fmt.Errorf("expected a named Muse tool result")
+				}
+				role, prefix, suffix = "tool "+msg.Name, "<tool_output name=\""+msg.Name+"\">\n", "\n</tool_output>"
 			}
-			send("tool "+msg.Name, "<tool_output name=\""+msg.Name+"\">\n"+msg.Text+"\n</tool_output>")
-		case "user", "system", "developer":
-			send(msg.Role, msg.Text)
+			header(role)
+			ids = append(ids, t.Added["<|message|>"])
+			ids = msg.AppendContent(ids, prefix, suffix, func(s string) []int { return t.Encode(escape.Replace(s)) })
+			ids = append(ids, t.Added["<|eot|>"])
 		default:
 			return nil, fmt.Errorf("unsupported role %q", msg.Role)
 		}

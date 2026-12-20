@@ -13,11 +13,17 @@ import (
 )
 
 type cpuRunner struct {
+	media     mediaInput
 	snapshots map[*graph.Buffer][]float32
 	p         *graph.Program
 	values    map[*graph.Buffer][]float32
 	weights   map[*graph.Buffer]*checkpoint.Weight
 	rows      [][]float32
+}
+
+func (b *cpuRunner) bindMedia(m mediaInput) (func(), error) {
+	b.media = m
+	return func() { b.media = mediaInput{} }, nil
 }
 
 func loadBuffer(b *graph.Buffer, o Options) (*checkpoint.Weight, []float32, error) {
@@ -111,7 +117,19 @@ func (b *cpuRunner) forward(ctx context.Context, ids []int, pos int) ([]float32,
 		if i+1 < len(ids) {
 			end = p.Output
 		}
-		for _, op := range p.Steps[:end] {
+		start := 0
+		if row := b.media.rows[pos+i]; row != nil {
+			op := p.Steps[0]
+			for j := range op.Groups {
+				copy(b.values[op.Dst][j*op.Width:], row)
+			}
+			start = 1
+			// Inkling replaces already normalized text embeddings.
+			if p.Config.Type == "inkling2_loop" {
+				start++
+			}
+		}
+		for _, op := range p.Steps[start:end] {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -203,7 +221,11 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 					continue
 				}
 				for j := range half {
-					sn, cs := math.Sincos(float64(anglePos) * math.Pow(b.p.Config.Theta, -float64(j)/float64(half)))
+					coordinate := anglePos
+					if b.media.positions != nil {
+						coordinate = int(b.media.positions[anglePos][j%3])
+					}
+					sn, cs := math.Sincos(float64(coordinate) * math.Pow(b.p.Config.Theta, -float64(j)/float64(half)))
 					u, v := out[j], out[j+half]
 					out[j], out[j+half] = u*float32(cs)-v*float32(sn), u*float32(sn)+v*float32(cs)
 				}

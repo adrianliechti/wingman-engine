@@ -10,6 +10,7 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/vision"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
 	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
@@ -18,10 +19,11 @@ import (
 
 type config struct {
 	graph.Config
-	Ink  *inkling.Config `json:"-"`
-	M5   *mistral.Config `json:"-"`
-	Muse *muse.Config    `json:"-"`
-	Q4   *qwen.Config    `json:"-"`
+	Vision json.RawMessage `json:"vision_config"`
+	Ink    *inkling.Config `json:"-"`
+	M5     *mistral.Config `json:"-"`
+	Muse   *muse.Config    `json:"-"`
+	Q4     *qwen.Config    `json:"-"`
 }
 
 func configuredBatch(key string, fallback, limit int) (int, error) {
@@ -42,6 +44,9 @@ func readConfig(dir string) (config, error) {
 	if os.IsNotExist(err) {
 		if data, e := os.ReadFile(filepath.Join(dir, "params.json")); e == nil {
 			c.Config, c.M5, err = mistral.Parse(data)
+			if c.M5 != nil {
+				c.Vision = c.M5.Vision
+			}
 			return c, err
 		}
 	}
@@ -119,6 +124,8 @@ func (c config) validate() error {
 // cover eligible matrices only and exclude activations and device overhead.
 type Report struct {
 	Architecture                                             string
+	Image, Video                                             bool
+	VisionReason                                             string `json:",omitempty"`
 	KVBytesAt4096, KVBytesAt4096Int8, KVBytesAt4096Int4      int64
 	Supported                                                bool
 	Reason                                                   string `json:",omitempty"`
@@ -153,6 +160,11 @@ func Inspect(dir string) (Report, error) {
 			report(plan, &r)
 			r.Supported = true
 			r.ContextLimit = c.MaxLen
+			encoder, problem := vision.New(c.Type, c.Hidden, c.Vision, s)
+			r.Image, r.Video = encoder != nil, encoder.Video()
+			if problem != nil {
+				r.VisionReason = problem.Error()
+			}
 			return r, nil
 		}
 	}

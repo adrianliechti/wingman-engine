@@ -101,8 +101,14 @@ func ChatWithTools(t *tokenizer.BPE, messages []model.Message, tools []model.Too
 		switch m.Role {
 		case "system", "developer":
 			send("[SYSTEM_PROMPT]", m.Text, "[/SYSTEM_PROMPT]")
-		case "user":
-			send("[INST]", m.Text, "[/INST]")
+		case "user", "tool":
+			tag := "INST"
+			if m.Role == "tool" {
+				tag = "TOOL_RESULTS"
+			}
+			ids = append(ids, t.Added["["+tag+"]"])
+			ids = m.AppendContent(ids, "", "", t.Encode)
+			ids = append(ids, t.Added["[/"+tag+"]"])
 		case "assistant":
 			ids = append(ids, t.Encode(m.Text)...)
 			for _, call := range m.ToolCalls {
@@ -112,8 +118,6 @@ func ChatWithTools(t *tokenizer.BPE, messages []model.Message, tools []model.Too
 				ids = append(ids, t.Encode(string(call.Arguments))...)
 			}
 			ids = append(ids, t.Added["</s>"])
-		case "tool":
-			send("[TOOL_RESULTS]", m.Text, "[/TOOL_RESULTS]")
 		default:
 			return nil, fmt.Errorf("unsupported role %q", m.Role)
 		}

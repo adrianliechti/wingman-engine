@@ -14,17 +14,20 @@ import (
 
 // Write builds a deterministic chat demo. Random uses an unrestricted
 // output head for numerical comparisons across all token logits.
-func Write(dir string) error  { return build(dir, true, 32, 16, false) }
-func Random(dir string) error { return build(dir, false, 32, 16, false) }
+func Write(dir string) error  { return build(dir, true, 32, 16, false, false) }
+func Random(dir string) error { return build(dir, false, 32, 16, false, false) }
+
+// Vision adds a single Qwen vision block and a temporal patch projector.
+func Vision(dir string) error { return build(dir, false, 32, 16, false, true) }
 
 // Wide exercises the 128-channel recurrent state, vector attention and
 // 4-bit mixer projections while keeping the checkpoint small.
-func Wide(dir string) error { return build(dir, false, 128, 64, false) }
+func Wide(dir string) error { return build(dir, false, 128, 64, false, false) }
 
 // MTP adds one independent predictor layer with the shared token embedding and head.
-func MTP(dir string) error { return build(dir, false, 128, 64, true) }
+func MTP(dir string) error { return build(dir, false, 128, 64, true, false) }
 
-func build(dir string, demo bool, dim, rank int, mtp bool) error {
+func build(dir string, demo bool, dim, rank int, mtp, vision bool) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
@@ -35,7 +38,15 @@ func build(dir string, demo bool, dim, rank int, mtp bool) error {
 		}
 		return os.WriteFile(filepath.Join(dir, name), data, 0644)
 	}
-	if err := writeTokenizer(write, []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}); err != nil {
+	tokens := []string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}
+	vocab := 268
+	visual := ""
+	if vision {
+		tokens = append(tokens, "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>")
+		vocab += 4
+		visual = `"vision_config":{"depth":1,"hidden_size":8,"intermediate_size":16,"num_heads":2,"patch_size":2,"spatial_merge_size":2,"temporal_patch_size":2,"num_position_embeddings":16},`
+	}
+	if err := writeTokenizer(write, tokens); err != nil {
 		return err
 	}
 	// The wide fixture exercises four query heads sharing one KV
@@ -48,14 +59,14 @@ func build(dir string, demo bool, dim, rank int, mtp bool) error {
 	if mtp {
 		predictor = `"mtp_num_hidden_layers":1,"mtp":{"layer_types":["full_attention"],"rope_theta":10000000},`
 	}
-	cfg := fmt.Sprintf(`{"model_type":"qwen4_moe","text_config":{
+	cfg := fmt.Sprintf(`{"model_type":"qwen4_moe",%[6]s"text_config":{
  "model_type":"qwen4_moe_text","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":%[5]d,"num_key_value_heads":1,"head_dim":%[1]d,
- "eos_token_id":257,"vocab_size":268,"rms_norm_eps":0.000001,"max_position_embeddings":512,"indexer_budget":4,"indexer_head_dim":%[2]d,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_compress_ratio":4,
+ "eos_token_id":257,"vocab_size":%[7]d,"rms_norm_eps":0.000001,"max_position_embeddings":512,"indexer_budget":4,"indexer_head_dim":%[2]d,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_compress_ratio":4,
  "layer_types":["linear_attention","full_attention"],"moe_intermediate_size":64,"shared_expert_intermediate_size":64,
  "num_experts":4,"num_experts_per_tok":2,"output_gate_type":"sigmoid","hc_count":4,"hc_lowrank":%[3]d,
  "linear_conv_kernel_dim":4,"linear_key_head_dim":%[1]d,"linear_value_head_dim":%[1]d,"linear_num_key_heads":1,"linear_num_value_heads":2,
  "ple_layer_ids":[1],"ple_conv_kernel_size":4,"ple_embed_dim":64,"ngram_size":3,"heads_per_ngram":1,"split_ngram_parts":2,
- %[4]s"rope_parameters":{"partial_rotary_factor":0.25,"rope_type":"default","rope_theta":10000000}}}`, dim, dim/2, rank, predictor, heads)
+ %[4]s"rope_parameters":{"partial_rotary_factor":0.25,"rope_type":"default","rope_theta":10000000}}}`, dim, dim/2, rank, predictor, heads, visual, vocab)
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0600); err != nil {
 		return err
 	}
@@ -114,8 +125,25 @@ func build(dir string, demo bool, dim, rank int, mtp bool) error {
 		record(name, "BF16", shape, start)
 	}
 	const base = "model.language_model."
-	add(base+"embed_tokens.weight", 268, 64)
-	add("lm_head.weight", 268, 64)
+	add(base+"embed_tokens.weight", vocab, 64)
+	add("lm_head.weight", vocab, 64)
+	if vision {
+		affine := func(name string, shape ...int) {
+			add("model.visual."+name+".weight", shape...)
+			add("model.visual."+name+".bias", shape[0])
+		}
+		affine("patch_embed.proj", 8, 3, 2, 2, 2)
+		add("model.visual.pos_embed.weight", 16, 8)
+		affine("blocks.0.norm1", 8)
+		affine("blocks.0.norm2", 8)
+		affine("blocks.0.attn.qkv", 24, 8)
+		affine("blocks.0.attn.proj", 8, 8)
+		affine("blocks.0.mlp.linear_fc1", 16, 8)
+		affine("blocks.0.mlp.linear_fc2", 8, 16)
+		affine("merger.norm", 8)
+		affine("merger.linear_fc1", 32, 32)
+		affine("merger.linear_fc2", 64, 32)
+	}
 	hc := func(p string, final bool) {
 		add(p+"hc_norm.weight", 256)
 		add(p+"input_mix_weight_down.weight", rank, 256)

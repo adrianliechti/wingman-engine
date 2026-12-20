@@ -71,9 +71,9 @@ func ChatWithTools(tok *tokenizer.BPE, messages []model.Message, tools []model.T
 				ids = append(ids, tok.Chat("</tool_call>")...)
 			}
 		} else if m.Role == "tool" {
-			ids = append(ids, tok.Encode("tool\n"+m.Text+"\n")...)
+			ids = m.AppendContent(ids, "tool\n", "\n", tok.Encode)
 		} else {
-			ids = append(ids, tok.Encode(m.Role+"\n"+m.Text)...)
+			ids = m.AppendContent(ids, m.Role+"\n", "", tok.Encode)
 		}
 		ids = append(ids, end)
 		ids = append(ids, tok.Encode("\n")...)

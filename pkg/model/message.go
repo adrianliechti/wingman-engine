@@ -4,14 +4,48 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"image"
 	"strings"
 )
 
 // Message uses ToolCalls for assistant invocations and Name for tool results.
 type Message struct {
 	Role, Text string
+	Parts      []Part // ordered user or tool content, mutually exclusive with Text
 	Name       string
 	ToolCalls  []ToolCall
+}
+
+// Part carries exactly one of Text, Image or Video. Video holds sampled
+// frames in presentation order. FPS is their sampling rate (default 2).
+type Part struct {
+	Text  string
+	Image image.Image
+	Video []image.Image
+	FPS   float64
+}
+
+// MediaMarker is an intermediate template slot outside every vocabulary.
+// Ordinary text, including literal control strings, cannot create one.
+const MediaMarker = -1
+
+func (m Message) AppendContent(ids []int, prefix, suffix string, encode func(string) []int) []int {
+	if len(m.Parts) == 0 {
+		return append(ids, encode(prefix+m.Text+suffix)...)
+	}
+	var text strings.Builder
+	text.WriteString(prefix)
+	for _, p := range m.Parts {
+		if p.Text != "" {
+			text.WriteString(p.Text)
+			continue
+		}
+		ids = append(ids, encode(text.String())...)
+		ids = append(ids, MediaMarker)
+		text.Reset()
+	}
+	text.WriteString(suffix)
+	return append(ids, encode(text.String())...)
 }
 
 type Tool struct {

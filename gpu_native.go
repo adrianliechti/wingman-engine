@@ -73,6 +73,8 @@ type kvStorage struct {
 const kvPageRows = 4096
 
 type nativeGPU struct {
+	media               mediaInput
+	inkling             bool
 	draft               *graph.Draft
 	draftOps, verifyOps []C.wm_op
 	draftReady          int
@@ -114,7 +116,7 @@ func newGPU(p *graph.Program, opt Options) (runner, error) {
 	src := C.CString(paramsSource + "\n" + kernelSource + "\n" + q4Source + "\n" + mistralSource + "\n" + inklingSource + "\n" + dflashSource + "\n" + prefillSource + "\n" + expertsSource + "\n" + decodeSource)
 	defer C.free(unsafe.Pointer(src))
 	var msg [C.WM_ERROR_SIZE]C.char
-	b := &nativeGPU{device: C.wm_open(src, &msg[0]), logits: make([]float32, c.Vocab)}
+	b := &nativeGPU{device: C.wm_open(src, &msg[0]), logits: make([]float32, c.Vocab), inkling: c.Type == "inkling2_loop"}
 	if b.device == nil {
 		return nil, errors.New(C.GoString(&msg[0]))
 	}
@@ -123,6 +125,37 @@ func newGPU(p *graph.Program, opt Options) (runner, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+func (b *nativeGPU) bindMedia(m mediaInput) (func(), error) {
+	var positions buffer
+	// RoPE has no weight. Bind the three-axis positions in that slot for
+	// the duration of this request, including target verification.
+	set := func(ptr buffer, enabled C.uint) {
+		for _, ops := range [][]C.wm_op{b.commands, b.verifyOps, b.draftOps} {
+			for i := range ops {
+				if ops[i].kind == C.Q_ROPE4 {
+					ops[i].weight = ptr
+					ops[i].params.mrope = enabled
+				}
+			}
+		}
+	}
+	if len(m.positions) > 0 {
+		positions = C.wm_buffer(b.device, unsafe.Pointer(&m.positions[0]), C.size_t(12*len(m.positions)))
+		if positions == nil {
+			return nil, errors.New("cannot upload Qwen vision positions")
+		}
+		set(positions, 1)
+	}
+	b.media = m
+	return func() {
+		b.media = mediaInput{}
+		if positions != nil {
+			set(b.ple, 0)
+			C.wm_release(positions)
+		}
+	}, nil
 }
 func (b *nativeGPU) close() {
 	if b.table != nil {
@@ -220,6 +253,15 @@ func (b *nativeGPU) planAttention(steps []graph.Step, workspace int) map[*graph.
 // use the same pitch, even though fewer keys are visible to them.
 func (b *nativeGPU) batchSize(pos, remaining int, prompt bool) int {
 	n := min(b.chunk, remaining)
+	if prompt && len(b.media.rows) > 0 {
+		visual := b.media.rows[pos] != nil
+		for i := 1; i < n; i++ {
+			if (b.media.rows[pos+i] != nil) != visual {
+				n = i
+				break
+			}
+		}
+	}
 	if n == 0 || b.scoreWidth == 0 {
 		return n
 	}
@@ -259,6 +301,25 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 		for j, id := range ids[i : i+n] {
 			b.tokens[j] = C.int(id)
 		}
+		ops := commands
+		if prompt && b.media.rows[pos+i] != nil {
+			// Replace the lookup while keeping the actual placeholder IDs
+			// for Qwen's n-gram history. Every residual stream starts alike.
+			first := commands[0]
+			rows := make([]float32, 0, n*int(first.groups)*int(first.params.width))
+			for j := range n {
+				for range int(first.groups) {
+					rows = append(rows, b.media.rows[pos+i+j]...)
+				}
+			}
+			if C.wm_write(first.out, (*C.float)(&rows[0]), C.size_t(4*len(rows))) != 0 {
+				return nil, errors.New("vision embedding upload failed")
+			}
+			ops = commands[1:]
+			if b.inkling {
+				ops = ops[1:]
+			}
+		}
 		if target && b.table != nil {
 			if i == 0 {
 				var start time.Time
@@ -292,7 +353,7 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 			next := ids[first : first+nextSize]
 			go func() { reads <- b.table.Fetch(b.lexical[:len(next)*width], next, pos+first) }()
 		}
-		rc := C.wm_run(b.device, &commands[0], C.int(len(commands)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
+		rc := C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
 		// Join even on cancellation or a GPU error. The next request
 		// and Close must have exclusive access to the table's history.
 		if prefetch {

@@ -21,6 +21,7 @@ typedef struct {
     unsigned int outStep, xStep, yStep, wStep, state;
     unsigned int batch, first, groups, window, slots, kvBits, calibrated, undo, origin, bidirectional, verify, streams, iteration;
     unsigned int q4Group64; // one BF16 scale and offset per 64 INT4 values when set
+    unsigned int mrope; // Qwen temporal, height and width positions in the weight slot
     float eps, theta, queryScale;
 } wm_params;
 

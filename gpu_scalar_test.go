@@ -13,6 +13,7 @@ import (
 )
 
 func TestKernels(t *testing.T) {
+	t.Run("vision", func(t *testing.T) { checkVisionDevice(t, nativeBackend) })
 	checkPredictors(t, nativeBackend)
 	checkMistralDevice(t, nativeBackend)
 	t.Run("inkling", func(t *testing.T) { checkFixture(t, inklingFixture(t), nativeBackend, 1e-4, []int{4}) })

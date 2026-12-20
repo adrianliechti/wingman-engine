@@ -2,6 +2,7 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	engine "github.com/adrianliechti/wingman-engine"
+	"github.com/adrianliechti/wingman-engine/internal/media"
 	"github.com/adrianliechti/wingman/pkg/provider"
 	"github.com/adrianliechti/wingman/pkg/provider/adapter"
 	"github.com/adrianliechti/wingman/pkg/provider/tools"
@@ -149,14 +151,37 @@ func request(messages []provider.Message, o *provider.CompleteOptions) (engine.R
 			}
 		}
 	}
+	pixels := 64 << 20
+	imagePart := func(f *provider.File) (engine.Part, error) {
+		if f.URI() != "" || (f.ContentType != "" && !strings.HasPrefix(f.ContentType, "image/")) {
+			return engine.Part{}, errors.New("expected an inline image")
+		}
+		img, err := media.Decode(bytes.NewReader(f.Content), &pixels)
+		return engine.Part{Image: img}, err
+	}
 	names := map[string]string{}
 	for _, m := range messages {
 		start := len(r.Messages)
-		var parts []string
+		var parts []engine.Part
+		var hasImage bool
 		var calls []engine.ToolCall
 		flush := func() {
-			r.Messages = append(r.Messages, engine.Message{Role: string(m.Role), Text: strings.Join(parts, "\n\n"), ToolCalls: calls})
-			parts, calls = nil, nil
+			msg := engine.Message{Role: string(m.Role), ToolCalls: calls}
+			if hasImage {
+				msg.Parts = parts
+			} else {
+				var text []string
+				for _, part := range parts {
+					text = append(text, part.Text)
+				}
+				msg.Text = strings.Join(text, "\n\n")
+				if r.Cache.ThroughMessage == len(r.Messages)+1 && r.Cache.ThroughPart > 0 {
+					r.Cache.ThroughByte = len(strings.Join(text[:r.Cache.ThroughPart], "\n\n"))
+					r.Cache.ThroughPart = 0
+				}
+			}
+			r.Messages = append(r.Messages, msg)
+			parts, calls, hasImage = nil, nil, false
 		}
 		for _, p := range m.Content {
 			// Text following an invocation belongs after it in the template.
@@ -165,7 +190,15 @@ func request(messages []provider.Message, o *provider.CompleteOptions) (engine.R
 			}
 			switch {
 			case p.File != nil:
-				return r, errors.New("this engine only accepts text")
+				if m.Role != provider.MessageRoleUser {
+					return r, errors.New("images require user or tool content")
+				}
+				part, err := imagePart(p.File)
+				if err != nil {
+					return r, err
+				}
+				hasImage = true
+				parts = append(parts, part)
 			case p.AdditionalTools != nil || p.CompactionTrigger:
 				return r, errors.New("unsupported positional tools or compaction trigger")
 			case p.ToolCall != nil:
@@ -174,12 +207,25 @@ func request(messages []provider.Message, o *provider.CompleteOptions) (engine.R
 				names[call.ID] = name
 				calls = append(calls, engine.ToolCall{Name: name, Arguments: json.RawMessage(call.Arguments)})
 			case p.ToolResult != nil:
-				var result strings.Builder
+				var result []engine.Part
+				var text strings.Builder
+				multimodal := false
 				for _, item := range p.ToolResult.Parts {
-					if item.File != nil || item.ToolReference != "" {
-						return r, errors.New("expected text tool result")
+					if item.ToolReference != "" {
+						return r, errors.New("unexpected tool reference")
 					}
-					result.WriteString(item.Text)
+					if item.Text != "" {
+						text.WriteString(item.Text)
+						result = append(result, engine.Part{Text: item.Text})
+					}
+					if item.File != nil {
+						part, err := imagePart(item.File)
+						if err != nil {
+							return r, err
+						}
+						result = append(result, part)
+						multimodal = true
+					}
 				}
 				if len(parts)+len(calls) > 0 {
 					flush()
@@ -188,13 +234,17 @@ func request(messages []provider.Message, o *provider.CompleteOptions) (engine.R
 				if name == "" {
 					name = provider.FlattenToolName(provider.ToolCall{Name: p.ToolResult.Name, Namespace: p.ToolResult.Namespace})
 				}
-				r.Messages = append(r.Messages, engine.Message{Role: "tool", Name: name, Text: result.String()})
+				msg := engine.Message{Role: "tool", Name: name, Text: text.String()}
+				if multimodal {
+					msg.Text, msg.Parts = "", result
+				}
+				r.Messages = append(r.Messages, msg)
 			case p.Text != "":
-				parts = append(parts, p.Text)
+				parts = append(parts, engine.Part{Text: p.Text})
 			case p.Refusal != "":
-				parts = append(parts, p.Refusal)
+				parts = append(parts, engine.Part{Text: p.Refusal})
 			case p.JSON != "":
-				parts = append(parts, p.JSON)
+				parts = append(parts, engine.Part{Text: p.JSON})
 			}
 			if p.CacheControl != nil && r.Cache.Explicit {
 				if p.ToolCall != nil {
@@ -202,10 +252,10 @@ func request(messages []provider.Message, o *provider.CompleteOptions) (engine.R
 				}
 				if p.ToolResult != nil || p.ToolCall != nil {
 					r.Cache.ThroughMessage = len(r.Messages)
-					r.Cache.ThroughByte = 0
+					r.Cache.ThroughByte, r.Cache.ThroughPart = 0, 0
 				} else {
 					r.Cache.ThroughMessage = len(r.Messages) + 1
-					r.Cache.ThroughByte = len(strings.Join(parts, "\n\n"))
+					r.Cache.ThroughByte, r.Cache.ThroughPart = 0, len(parts)
 				}
 				r.Cache.TTL = defaultTTL
 				if ttl := cacheTTL(p.CacheControl.Retention); ttl != 0 {

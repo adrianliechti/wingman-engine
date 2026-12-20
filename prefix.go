@@ -12,6 +12,7 @@ import (
 // at the end of the last prompt lets an agent retry or rewrite the response
 // (for example, after serializing tool arguments) without replaying the prompt.
 func (e *Engine) resetPrefix() {
+	e.mediaKey = [32]byte{}
 	e.prefix = nil
 	e.reuseLimit = 0
 	e.promptLogits = nil
@@ -99,6 +100,7 @@ type CacheControl struct {
 	TTL                         time.Duration
 	Explicit                    bool
 	ThroughMessage, ThroughByte int
+	ThroughPart                 int // one-based boundary for a message with Parts
 }
 
 func (e *Engine) breakpoint(r Request, ids []int) (int, error) {
@@ -109,7 +111,7 @@ func (e *Engine) breakpoint(r Request, ids []int) (int, error) {
 	if !c.Explicit {
 		return len(ids), nil
 	}
-	if c.ThroughMessage == 0 && c.ThroughByte == 0 {
+	if c.ThroughMessage == 0 && c.ThroughByte == 0 && c.ThroughPart == 0 {
 		return 0, nil
 	}
 	if c.ThroughMessage < 1 || c.ThroughMessage > len(r.Messages) {
@@ -117,6 +119,12 @@ func (e *Engine) breakpoint(r Request, ids []int) (int, error) {
 	}
 	msgs := slices.Clone(r.Messages[:c.ThroughMessage])
 	last := &msgs[len(msgs)-1]
+	if c.ThroughPart != 0 {
+		if c.ThroughPart < 1 || c.ThroughPart > len(last.Parts) || c.ThroughByte != 0 {
+			return 0, errors.New("invalid cache part boundary")
+		}
+		last.Parts = last.Parts[:c.ThroughPart]
+	}
 	if c.ThroughByte != 0 {
 		if c.ThroughByte < 0 || c.ThroughByte > len(last.Text) || !utf8.ValidString(last.Text[:c.ThroughByte]) {
 			return 0, errors.New("invalid cache text boundary")
@@ -126,7 +134,7 @@ func (e *Engine) breakpoint(r Request, ids []int) (int, error) {
 		// must not extend reuse to calls that follow it in the same message.
 		last.ToolCalls = nil
 	}
-	prefix, err := e.chat(msgs, r.Tools, r.effort(), false)
+	prefix, err := e.chat(msgs, r.Tools, r.effort(), false, nil)
 	if err != nil {
 		return 0, err
 	}

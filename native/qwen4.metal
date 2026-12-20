@@ -132,9 +132,9 @@ WM_KERNEL(wm_gated_rms) {
 }
 
 // Q and its sigmoid gate are interleaved by head. Only the first quarter
-// of each Q/K head is rotary for the text-only Qwen4 checkpoint.
+// of each Q/K head is rotary for Qwen4.
 WM_INLINE void wm_rope_at(WM_DEVICE float *out, WM_DEVICE const float *x, WM_DEVICE const float *y,
-                          wm_params p, uint row, uint lane, uint position) {
+                          wm_params p, uint row, uint lane, uint position, WM_DEVICE const uint *coords = nullptr) {
     // Layouts 1 and 2 are regular K and interleaved Q. The index
     // query (3) and pooled key (4) have half the regular head width.
     // Only completed blocks are queried. A partial block would race the
@@ -159,7 +159,8 @@ WM_INLINE void wm_rope_at(WM_DEVICE float *out, WM_DEVICE const float *x, WM_DEV
     for (uint i=lane;i<pairs;i+=WM_LANES) {
         float a=x[src+i]*scale*(p.headsPerKV==7 ? y[i] : p.headsPerKV==5 ? 1.0f : 1.0f+y[i]);
         float b=x[src+i+pairs]*scale*(p.headsPerKV==7 ? y[i+pairs] : p.headsPerKV==5 ? 1.0f : 1.0f+y[i+pairs]);
-        float angle=float(anglePos)*pow(p.theta,-float(i)/float(pairs));
+        uint coordinate=p.mrope ? coords[3*anglePos+i%3] : anglePos;
+        float angle=float(coordinate)*pow(p.theta,-float(i)/float(pairs));
         float cs=cos(angle),sn=sin(angle);
         out[dst+i]=a*cs-b*sn;
         out[dst+i+pairs]=a*sn+b*cs;
@@ -168,7 +169,7 @@ WM_INLINE void wm_rope_at(WM_DEVICE float *out, WM_DEVICE const float *x, WM_DEV
 }
 
 WM_KERNEL(wm_rope4) {
-    wm_rope_at(out,x,y,p,row,lane,p.position);
+    wm_rope_at(out,x,y,p,row,lane,p.position,w);
 }
 
 WM_KERNEL(wm_gate4) {

@@ -100,7 +100,25 @@ func ChatWithTools(t *tokenizer.BPE, messages []model.Message, tools []model.Too
 			sendEffort()
 			emitted = true
 		}
-		if role == tool {
+		if len(m.Parts) > 0 {
+			for _, p := range m.Parts {
+				ids = append(ids, t.Added[role])
+				if role == tool {
+					ids = append(ids, t.Encode(m.Name)...)
+				}
+				if p.Text != "" {
+					ids = append(ids, t.Added[text])
+					ids = append(ids, t.Encode(p.Text)...)
+				} else {
+					marker, ok := t.Added["<|content_image|>"]
+					if !ok {
+						return nil, fmt.Errorf("missing Inkling image marker")
+					}
+					ids = append(ids, marker, model.MediaMarker)
+				}
+				ids = append(ids, t.Added[end])
+			}
+		} else if role == tool {
 			ids = append(ids, t.Added[tool])
 			ids = append(ids, t.Encode(m.Name)...)
 			ids = append(ids, t.Added[text])

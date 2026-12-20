@@ -28,7 +28,8 @@ func (d Indexer) supported() bool {
 }
 
 type Config struct {
-	MTP struct {
+	Vision json.RawMessage `json:"vision_encoder"`
+	MTP    struct {
 		Layers     int     `json:"n_layers"`
 		Activation string  `json:"target_activation_layers"`
 		Norm       string  `json:"norm_strategy"`
