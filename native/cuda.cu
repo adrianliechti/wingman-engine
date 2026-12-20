@@ -264,7 +264,7 @@ unsigned int wm_fused_prompt_limit(void *device,const wm_op *ops,int count) {
 }
 
 unsigned int wm_prompt_pitch(void *device,const wm_op *ops,int count) {
-    return ((Device *)device)->attention ? wm_qwen_pitch(ops,count,0) : 0;
+    return ((Device *)device)->attention ? wm_qwen_pitch(ops,count,1) : 0;
 }
 
 int wm_write(void *buffer, const float *data, size_t bytes) {
@@ -300,6 +300,26 @@ static void wm_grouped_attention(cudaStream_t stream,const wm_op &op,wm_params p
         dim3 blocks(p.groups/512,p.batch-start);
         wm_cuda_gqa_values<Tree><<<blocks,dim3(32,8),0,stream>>>(out+start*p.outStep,x+start*p.xStep,y,p,tree);
     }
+}
+
+// The block list and softmax ranks are independent of KV storage.
+// Specialize the two cache reads so the FP32 path keeps vector loads.
+template<uint Bits>
+static void wm_qwen_compact(cudaStream_t stream,const wm_op *ops,wm_params p) {
+    const wm_op &op=*ops;
+    const wm_op &norm=ops[1], &mix=ops[2];
+    wm_params softmax=wm_batch(&norm,p.position,p.batch), values=wm_batch(&mix,p.position,p.batch);
+    p.outStep=p.groups*WM_QWEN_COMPACT;
+    softmax.outStep=softmax.xStep=values.xStep=p.outStep;
+    float *list=(float *)ops[-1].x;
+    uint pitch=ops[-1].params.xStep;
+    wm_cuda_rank<<<p.batch,32,0,stream>>>((float *)op.weight,p.wStep,list,pitch,p);
+    wm_cuda_selected_scores<false,Bits><<<dim3(WM_QWEN_BUDGET/64+1,p.groups/8,p.batch),dim3(32,2),0,stream>>>(
+        (float *)op.out,(const float *)op.x,(const float *)op.y,list,pitch,p);
+    wm_cuda_softmax<9,true><<<dim3(p.groups,p.batch),256,0,stream>>>((float *)norm.out,(const float *)norm.x,
+        softmax,(const float *)op.weight,p.wStep);
+    wm_cuda_indexed_values<true,false,Bits><<<dim3(p.groups/8,p.batch),dim3(32,4),0,stream>>>(
+        (float *)mix.out,(const float *)mix.x,(const float *)mix.y,list,pitch,values);
 }
 
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
@@ -442,20 +462,10 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
             wm_cuda_decode_values<true><<<dim3(p.groups/32,p.batch),dim3(32,8),0,stream>>>(
                 (float *)op.out,(const float *)op.x,(const float *)op.y,p,(const float *)op.weight);
         } else if (d->attention && op.kind==SCORE && !p.verify && p.batch>=16 &&
-                   p.position>=WM_QWEN_BUDGET && j>0 && j+2<count && wm_qwen_triplet(&op,0)) {
-            const wm_op &norm=ops[j+1], &mix=ops[j+2];
-            wm_params softmax=wm_batch(&norm,pos,n), values=wm_batch(&mix,pos,n);
-            p.outStep=p.groups*WM_QWEN_COMPACT;
-            softmax.outStep=softmax.xStep=values.xStep=p.outStep;
-            float *list=(float *)ops[j-1].x;
-            uint pitch=ops[j-1].params.xStep;
-            wm_cuda_rank<<<p.batch,32,0,stream>>>((float *)op.weight,p.wStep,list,pitch,p);
-            wm_cuda_selected_scores<<<dim3(WM_QWEN_BUDGET/64+1,p.groups/8,p.batch),dim3(32,2),0,stream>>>(
-                (float *)op.out,(const float *)op.x,(const float *)op.y,list,pitch,p);
-            wm_cuda_softmax<9,true><<<dim3(p.groups,p.batch),256,0,stream>>>((float *)norm.out,(const float *)norm.x,
-                softmax,(const float *)op.weight,p.wStep);
-            wm_cuda_indexed_values<true><<<dim3(p.groups/8,p.batch),dim3(32,4),0,stream>>>(
-                (float *)mix.out,(const float *)mix.x,(const float *)mix.y,list,pitch,values);
+                   p.position>=WM_QWEN_BUDGET && j>0 && j+2<count && wm_qwen_triplet(&op,1)) {
+            if (p.kvBits==8) wm_qwen_compact<8>(stream,&op,p);
+            else if (p.kvBits==4) wm_qwen_compact<4>(stream,&op,p);
+            else wm_qwen_compact<0>(stream,&op,p);
             j+=2;
         } else if (d->attention && !p.verify && !p.bidirectional && op.kind==SOFTMAX && p.batch>=8 && p.position+p.batch>768 &&
                    (p.position+p.batch<=8192 || (p.window && p.window<=8192))) {

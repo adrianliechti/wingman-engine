@@ -78,7 +78,7 @@ __global__ void wm_cuda_rank(float *mask,uint pitch,float *blocks,uint stride,wm
 // in order so each dot product agrees with the dense prefill kernel.
 // Qwen lists four-key blocks. Mistral lists individual absolute keys,
 // with two tiles of eight query heads reading the same KV head.
-template<bool Individual=false>
+template<bool Individual=false,uint Bits=0>
 __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *keys,
                                          const float *blocks,uint pitch,wm_params p) {
     __shared__ float data[64][33], query[8][32];
@@ -88,7 +88,9 @@ __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *k
     if (first>=count) return;
     blocks+=t*pitch;
     q+=t*p.xStep+kv*8*256;
-    if (!Individual) keys+=kv*256;
+    // Keep offsets in logical channels until wm_kv locates the scale
+    // and packed word. Mistral's individual keys share one KV head.
+    uint head=Individual ? 0 : kv*256;
     uint indices[8];
     __shared__ uint picks[64];
     if (Individual) {
@@ -110,7 +112,7 @@ __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *k
             for (uint r=0;r<4;r++) {
                 uint j=8*i+warp*4+r;
                 uint base=Individual ? picks[j] : indices[i]+p.stride*r;
-                data[j][lane]=first+j<count ? keys[base+d+lane] : 0.f;
+                data[j][lane]=first+j<count ? wm_kv(keys,base+head+d+lane,Bits) : 0.f;
             }
         }
         #pragma unroll
@@ -143,7 +145,7 @@ __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *k
 // Qwen4 selects groups of four consecutive keys. Read a value once
 // for four adjacent query heads and skip whole groups without changing
 // the order in which the surviving probabilities are accumulated.
-template<bool Compact=false, bool Individual=false>
+template<bool Compact=false, bool Individual=false, uint Bits=0>
 __global__ void wm_cuda_indexed_values(float *out,const float *prob,const float *values,
                                         const float *mask,uint pitch,wm_params p) {
     uint t=blockIdx.y, firstHead=blockIdx.x*8+(threadIdx.y/2)*4;
@@ -155,7 +157,6 @@ __global__ void wm_cuda_indexed_values(float *out,const float *prob,const float 
     float4 acc[4]={};
     mask+=t*pitch;
     prob+=t*p.xStep+firstHead*count;
-    values+=kv*256+channel;
     #pragma unroll 1
     for (uint i=0;i<count;i+=4) {
         if (!Individual && !Compact && !mask[i/4]) continue;
@@ -164,7 +165,11 @@ __global__ void wm_cuda_indexed_values(float *out,const float *prob,const float 
         for (uint j=0;j<4;j++) {
             if (i+j>=count) break;
             uint pos=Individual && count<end ? uint(mask[i+j]) : key+j;
-            float4 v=*reinterpret_cast<const float4 *>(values+pos*p.stride);
+            uint base=pos*p.stride+kv*256+channel;
+            float4 v;
+            if (!Bits) v=*reinterpret_cast<const float4 *>(values+base);
+            else v=make_float4(wm_kv(values,base,Bits),wm_kv(values,base+1,Bits),
+                               wm_kv(values,base+2,Bits),wm_kv(values,base+3,Bits));
             #pragma unroll
             for (uint h=0;h<4;h++) {
                 float a=prob[h*count+i+j];

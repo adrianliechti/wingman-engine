@@ -414,17 +414,30 @@ static void selectedBlocks() {
     std::printf("Qwen block selection passes\n");
 }
 
-int main() {
-    museAttention();
-    museLongPrompt();
-    museTree();
-    selectedBlocks();
-    selectedKeys();
-    groupedScores();
-    inklingAttention();
+// Pack the same layout used by the model. Split the launches to stay
+// below the grid.y limit and exercise nonzero cache positions.
+template<uint Bits>
+static float *blockCache(uint rows,uint stride) {
+    auto data=alloc(rows*stride,true);
+    if (!Bits) return data;
+    auto packed=alloc(rows*(stride/32)*(Bits+1));
+    wm_params p={};
+    p.stride=p.xStep=stride;
+    p.kvBits=Bits;
+    for (uint pos=0;pos<rows;pos+=32768) {
+        p.position=pos;
+        p.batch=std::min(rows-pos,32768u);
+        wm_pack_kv<<<dim3(stride/32,p.batch),32>>>(packed,data+pos*stride,nullptr,nullptr,p,nullptr);
+    }
+    check(cudaFree(data));
+    return packed;
+}
+
+template<uint Bits>
+static int compactAttention() {
     constexpr uint batch=35,heads=16,width=256,kv=512;
     constexpr uint maxKeys=WM_FUSED_LIMIT, groups=maxKeys/4+1;
-    auto q=alloc(batch*heads*width,true), k=alloc(maxKeys*kv,true), v=alloc(maxKeys*kv,true);
+    auto q=alloc(batch*heads*width,true), k=blockCache<Bits>(maxKeys,kv), v=blockCache<Bits>(maxKeys,kv);
     auto x=alloc(batch*heads*maxKeys), mask=alloc(batch*groups), list=alloc(batch*groups);
     auto dense=alloc(batch*heads*width), sparse=alloc(batch*heads*width);
     const uint compactWidth=heads*WM_QWEN_COMPACT;
@@ -443,7 +456,7 @@ int main() {
         wm_params s={};
         s.position=pos; s.batch=batch; s.width=width; s.groups=heads;
         s.xStep=heads*width; s.outStep=heads*maxKeys; s.wStep=groups;
-        s.stride=kv; s.headsPerKV=8; s.indexed=1;
+        s.stride=kv; s.headsPerKV=8; s.indexed=WM_BLOCK_MASK; s.kvBits=Bits;
         wm_op score={};
         score.kind=SCORE;
         score.groups=heads;
@@ -466,18 +479,30 @@ int main() {
         wm_cuda_values<<<dim3(mix.groups/128,(batch+7)/8),32>>>(dense,x,v,mix);
         s.outStep=norm.xStep=norm.outStep=mix.xStep=compactWidth;
         wm_cuda_rank<<<batch,32>>>(mask,groups,list,groups,s);
-        wm_cuda_selected_scores<<<dim3(33,heads/8,batch),dim3(32,2)>>>(compact,q,k,list,groups,s);
+        wm_cuda_selected_scores<false,Bits><<<dim3(33,heads/8,batch),dim3(32,2)>>>(compact,q,k,list,groups,s);
         wm_cuda_softmax<9,true><<<rows,256>>>(compact,compact,norm,mask,groups);
-        wm_cuda_indexed_values<true><<<tiles,dim3(32,4)>>>(sparse,compact,v,list,groups,mix);
+        wm_cuda_indexed_values<true,false,Bits><<<tiles,dim3(32,4)>>>(sparse,compact,v,list,groups,mix);
         check(cudaDeviceSynchronize());
         for (uint i=0;i<batch*heads*width;i++) {
             if (sparse[i]!=dense[i]) {
-                std::fprintf(stderr,"attention pos=%u index=%u got=%g want=%g\n",pos,i,sparse[i],dense[i]);
+                std::fprintf(stderr,"attention KV%u pos=%u index=%u got=%g want=%g\n",Bits,pos,i,sparse[i],dense[i]);
                 return 1;
             }
         }
-        checkFlash<256,WM_BLOCK_MASK>(dense,q,k,v,list,s);
-        std::printf("compact attention pos=%u passes\n",pos);
+        if (!Bits) checkFlash<256,WM_BLOCK_MASK>(dense,q,k,v,list,s);
+        std::printf("compact attention KV%u pos=%u passes\n",Bits ? Bits : 32,pos);
     }
     for (auto b : {q,k,v,x,mask,list,dense,sparse,compact}) check(cudaFree(b));
+    return 0;
+}
+
+int main() {
+    museAttention();
+    museLongPrompt();
+    museTree();
+    selectedBlocks();
+    selectedKeys();
+    groupedScores();
+    inklingAttention();
+    return compactAttention<0>() || compactAttention<8>() || compactAttention<4>();
 }
