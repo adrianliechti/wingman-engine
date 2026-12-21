@@ -118,17 +118,19 @@ inline void wm_projection_word(threadgroup vec<T,4> *dst, device const uint *w,
     }
 }
 
-template<uint Tokens, uint Rows, typename T=float, typename Matrix=simdgroup_float8x8>
+template<uint Tokens, uint Rows, bool Mix=false, typename T=float, typename Matrix=simdgroup_float8x8>
 inline void wm_dense_tile(
     device float *out, device const float *x, device const uint *w,
     constant wm_params &p, uint2 tile, ushort tid, ushort sg,
-    threadgroup float4 *buf) {
+    threadgroup float4 *buf, device const float4 *norm=nullptr) {
     using Vec=vec<T,4>;
     auto mem=reinterpret_cast<threadgroup Vec *>(buf);
     threadgroup Vec *weights=mem+Tokens*8;
     threadgroup T *a=reinterpret_cast<threadgroup T *>(mem);
     threadgroup T *b=reinterpret_cast<threadgroup T *>(weights);
-    const uint firstRow=tile.x*Rows, firstToken=tile.y*Tokens;
+    // A mixer tile projects the same eight channels of all four
+    // streams, keeping the gate values local to this threadgroup.
+    const uint firstRow=tile.x*(Mix ? 8 : Rows), firstToken=tile.y*Tokens;
     const uint local=tid/4, col=(tid%4)*8;
     const uint tm=(sg/2)*(Tokens/2), tn=(sg%2)*(Rows/2);
     constexpr uint M=Tokens/16, N=Rows/16;
@@ -144,7 +146,8 @@ inline void wm_dense_tile(
             mem[t*8+2*tid+1]=Vec(v[1]);
         }
         for (uint r=0;r<Rows;r+=32) {
-            uint base=(firstRow+r+local)*p.width+k+col;
+            uint row=Mix ? (local/8)*2048+local%8 : r+local;
+            uint base=(firstRow+row)*p.width+k+col;
             wm_projection_word(weights+r*8+2*tid,w,base,p);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -158,7 +161,7 @@ inline void wm_dense_tile(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     // A complete tile has a contiguous destination for each token.
-    if (!p.stride && firstToken+Tokens<=p.batch) {
+    if (!Mix && !p.stride && firstToken+Tokens<=p.batch) {
         for (uint i=0;i<M;i++) for (uint j=0;j<N;j++)
             simdgroup_store(acc[i][j],out+(firstToken+tm+8*i)*p.outStep+firstRow+tn+8*j,p.outStep,0,false);
         return;
@@ -169,6 +172,17 @@ inline void wm_dense_tile(
     for (uint i=0;i<M;i++) for (uint j=0;j<N;j++)
         simdgroup_store(acc[i][j],scratch+(tm+8*i)*Rows+tn+8*j,Rows,0,false);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (Mix) {
+        uint t=firstToken+tid/2, c=firstRow/4+tid%2;
+        if (t>=p.batch) return;
+        float4 v=0;
+        for (uint j=0;j<4;j++) {
+            float4 gate=buf[(tid/2)*8+2*j+tid%2];
+            v+=norm[t*2048+j*512+c]*(1.f/(1.f+exp(-gate)));
+        }
+        reinterpret_cast<device float4 *>(out)[t*512+c]=v*0.25f;
+        return;
+    }
     for (uint t=0;t<Tokens;t+=32) {
         uint token=firstToken+t+local;
         if (token>=p.batch) continue;
@@ -194,6 +208,15 @@ kernel void wm_project_mm(
     wm_dense_tile<64,32>(out,x,w,p,tile,tid,sg,mem);
 }
 
+kernel void wm_project_streams(
+    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const float4 *norm [[buffer(2)]], device const uint *w [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 mem[768];
+    wm_dense_tile<64,32,true>(out,x,w,p,tile,tid,sg,mem,norm);
+}
+
 // Smaller tiles double the available workgroups for Qwen's narrow
 // BF16 projections and use 8 KiB of staging memory per group.
 kernel void wm_project_small(
@@ -205,16 +228,16 @@ kernel void wm_project_small(
     wm_dense_tile<32,32>(out,x,w,p,tile,tid,sg,mem);
 }
 
-// A full fractional INT4 tile advances 64 columns per pair of barriers.
+// A full Muse tile advances 64 columns per pair of barriers.
 // In the 128-token tile eight SIMD groups reuse the same 64 weight rows.
-template<uint Tokens, typename T>
-inline void wm_fractional_tile(
+template<uint Tokens, typename T, uint Format, bool Gate=false>
+inline void wm_muse_tile(
     device float *out, device const vec<T,4> *x, device const uint *w,
     constant wm_params &p, uint2 tile, ushort tid, ushort sg,
-    threadgroup half4 *mem) {
+    threadgroup half4 *mem, device const uint *up=nullptr) {
     constexpr uint Step=Tokens/4, Rows=64/Step;
-    uint t=tile.y*Tokens, r=tile.x*64, row=tid/8, col=(tid%8)*8;
-    uint tm=(sg/2)*32, tn=(sg%2)*32;
+    uint t=tile.y*Tokens, r=tile.x*(Gate ? 32 : 64), row=tid/8, col=(tid%8)*8;
+    uint tm=(sg/2)*32, tn=(sg%2)*(Gate ? 16 : 32);
     threadgroup half *a=reinterpret_cast<threadgroup half *>(mem);
     threadgroup half *b=a+Tokens*64;
     simdgroup_float8x8 acc[4][4];
@@ -223,12 +246,21 @@ inline void wm_fractional_tile(
     for (uint k=0;k<p.width;k+=64) {
         half4 inputs[8], weights[2*Rows];
         for (uint i=0;i<Rows;i++) {
-            uint at=((r+row+Step*i)*p.width+k+col)/8;
-            uint word=w[at];
-            half2 meta=as_type<half2>(w[p.elements/8+at/32]);
-            float scale=meta.x, bias=float(meta.y)*scale;
-            weights[2*i]=half4(wm_unpack4(word,scale,bias));
-            weights[2*i+1]=half4(wm_unpack4(word>>16,scale,bias));
+            // A paired tile holds 32 gate rows and the corresponding
+            // 32 up rows. The two weights share one input tile.
+            device const uint *matrix=Gate && i ? up : w;
+            uint at=((r+row+(Gate ? 0 : Step*i))*p.width+k+col)/8;
+            uint word=matrix[at];
+            if (Format==WM_NVFP4) {
+                float scale=wm_nv_scale(matrix,8*at,p.elements);
+                weights[2*i]=half4(wm_e2m1x4(word,scale));
+                weights[2*i+1]=half4(wm_e2m1x4(word>>16,scale));
+            } else {
+                half2 meta=as_type<half2>(matrix[p.elements/8+at/32]);
+                float scale=meta.x, bias=float(meta.y)*scale;
+                weights[2*i]=half4(wm_unpack4(word,scale,bias));
+                weights[2*i+1]=half4(wm_unpack4(word>>16,scale,bias));
+            }
         }
         for (uint i=0;i<4;i++) {
             uint at=((t+row+Step*i)*p.xStep+k+col)/4;
@@ -250,12 +282,27 @@ inline void wm_fractional_tile(
         for (uint s=0;s<64;s+=8) {
             simdgroup_half8x8 u[4],v[4];
             for (uint i=0;i<4;i++) simdgroup_load(u[i],a+(tm+8*i)*64+s,64,0,false);
-            for (uint j=0;j<4;j++) simdgroup_load(v[j],b+(tn+8*j)*64+s,64,0,true);
+            for (uint j=0;j<4;j++) {
+                uint at=tn+8*j+(Gate && j>=2 ? 16 : 0);
+                simdgroup_load(v[j],b+at*64+s,64,0,true);
+            }
             for (uint i=0;i<4;i++) for (uint j=0;j<4;j++)
                 simdgroup_multiply_accumulate(acc[i][j],u[i],v[j],acc[i][j]);
         }
     }
-    for (uint i=0;i<4;i++) for (uint j=0;j<4;j++)
+    if (Gate) {
+        // The only consumer is another FP16 tile. Round after the
+        // full FP32 gate expression, exactly where wm_half_input would.
+        device half *hidden=reinterpret_cast<device half *>(out);
+        for (uint i=0;i<4;i++) for (uint j=0;j<2;j++) {
+            simdgroup_half8x8 y;
+            for (uint k=0;k<2;k++) {
+                float a=acc[i][j].thread_elements()[k], b=acc[i][j+2].thread_elements()[k];
+                y.thread_elements()[k]=half(wm_gate_value(a,b));
+            }
+            simdgroup_store(y,hidden+(t+tm+8*i)*p.outStep+r+tn+8*j,p.outStep,0,false);
+        }
+    } else for (uint i=0;i<4;i++) for (uint j=0;j<4;j++)
         simdgroup_store(acc[i][j],out+(t+tm+8*i)*p.outStep+r+tn+8*j,p.outStep,0,false);
 }
 
@@ -271,7 +318,36 @@ kernel void wm_project_fractional(
     uint2 tile [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half4 mem[(128+64)*16];
-    wm_fractional_tile<128,half>(out,x,w,p,tile,tid,sg,mem);
+    wm_muse_tile<128,half,WM_FRACTIONAL>(out,x,w,p,tile,tid,sg,mem);
+}
+
+kernel void wm_project_nvfp4(
+    device float *out [[buffer(0)]], device const half4 *x [[buffer(1)]],
+    device const uint *w [[buffer(3)]], constant wm_params &p [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half4 mem[(128+64)*16];
+    wm_muse_tile<128,half,WM_NVFP4>(out,x,w,p,tile,tid,sg,mem);
+}
+
+kernel void wm_gate_fractional(
+    device float *out [[buffer(0)]], device const half4 *x [[buffer(1)]],
+    device const uint *up [[buffer(2)]], device const uint *w [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half4 mem[(128+64)*16];
+    wm_muse_tile<128,half,WM_FRACTIONAL,true>(out,x,w,p,tile,tid,sg,mem,up);
+}
+
+kernel void wm_gate_nvfp4(
+    device float *out [[buffer(0)]], device const half4 *x [[buffer(1)]],
+    device const uint *up [[buffer(2)]], device const uint *w [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half4 mem[(128+64)*16];
+    wm_muse_tile<128,half,WM_NVFP4,true>(out,x,w,p,tile,tid,sg,mem,up);
 }
 
 // Muse prompt projections use half operands with FP32 accumulation.
@@ -286,11 +362,11 @@ kernel void wm_project_half(
     ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 mem[1024];
     if (p.format==WM_FRACTIONAL && !p.stride && p.width%64==0 && (tile.y+1)*64<=p.batch) {
-        wm_fractional_tile<64,float>(out,reinterpret_cast<device const float4 *>(x),w,p,tile,tid,sg,
-                                    reinterpret_cast<threadgroup half4 *>(mem));
+        wm_muse_tile<64,float,WM_FRACTIONAL>(out,reinterpret_cast<device const float4 *>(x),w,p,tile,tid,sg,
+                                            reinterpret_cast<threadgroup half4 *>(mem));
         return;
     }
-    wm_dense_tile<64,64,half,simdgroup_half8x8>(out,x,w,p,tile,tid,sg,mem);
+    wm_dense_tile<64,64,false,half,simdgroup_half8x8>(out,x,w,p,tile,tid,sg,mem);
 }
 
 // A score tile covers 32 queries and 32 consecutive keys from one head.
@@ -349,8 +425,33 @@ kernel void wm_score_mm(
     }
 }
 
-// Multiply 32 selected keys by eight transposed query heads. Each lane
-// reads adjacent channels from one key, sharing the packed word and scale.
+// Each packed group has one scale followed by 32 codes. Load four
+// query fragments together so each lane reuses the scale across all
+// four products. Even channel pairs never straddle a packed word.
+template<uint Bits>
+inline void wm_packed_scores(device const float *q, device const float *keys,
+                             thread const uint *offset, uint c, thread simdgroup_float8x8 *acc) {
+    constexpr uint mask=(1u<<Bits)-1;
+    for (uint k=0;k<256;k+=32) {
+        simdgroup_float8x8 a[4];
+        for (uint i=0;i<4;i++) simdgroup_load(a[i],q+k+i*8,256,0,true);
+        for (uint j=0;j<4;j++) {
+            uint base=((offset[j]+k)/32)*(Bits+1);
+            float scale=keys[base];
+            for (uint i=0;i<4;i++) {
+                uint bit=(8*i+c)*Bits;
+                uint word=as_type<uint>(keys[base+1+bit/32])>>(bit%32);
+                float2 v=(float2(uint2(word,word>>Bits)&mask)-float(mask/2))*scale;
+                simdgroup_float8x8 b;
+                b.thread_elements()[0]=v.x;
+                b.thread_elements()[1]=v.y;
+                simdgroup_multiply_accumulate(acc[j],b,a[i],acc[j]);
+            }
+        }
+    }
+}
+
+// Multiply 32 selected keys by eight transposed query heads.
 kernel void wm_score_blocks(
     device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
     device const float *keys [[buffer(2)]], device const float *list [[buffer(3)]],
@@ -369,15 +470,17 @@ kernel void wm_score_blocks(
         offset[j]=k<count ? (uint(list[k/4])+k%4)*p.stride+channel : 0;
         acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     }
-    for (uint k=0;k<256;k+=8) {
+    if (p.kvBits==8) wm_packed_scores<8>(q,keys,offset,c,acc);
+    else if (p.kvBits==4) wm_packed_scores<4>(q,keys,offset,c,acc);
+    else for (uint k=0;k<256;k+=8) {
         simdgroup_float8x8 a;
         simdgroup_load(a,q+k,256,0,true);
         #pragma unroll
         for (uint j=0;j<4;j++) {
             simdgroup_float8x8 b;
             uint at=offset[j]+k;
-            b.thread_elements()[0]=wm_kv(keys,at,p.kvBits);
-            b.thread_elements()[1]=wm_kv(keys,at+1,p.kvBits);
+            b.thread_elements()[0]=keys[at];
+            b.thread_elements()[1]=keys[at+1];
             simdgroup_multiply_accumulate(acc[j],b,a,acc[j]);
         }
     }
@@ -436,11 +539,12 @@ inline float4 wm_kv_vector(device const float *values, uint i, uint bits) {
 
 // Qwen's compact list is chronological. Load each vector once for all
 // eight heads, leaving the unfinished block out of the full-block loop.
-kernel void wm_mix_blocks(
-    device float *out [[buffer(0)]], device const float *probs [[buffer(1)]],
-    device const float *values [[buffer(2)]], device const float *list [[buffer(3)]],
-    constant wm_params &p [[buffer(4)]],
-    uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+template<uint Bits>
+inline void wm_mix_selected(device float *out, device const float *probs, device const float *values,
+                            device const float *list, constant wm_params &p, uint2 group, ushort lane) {
+    // Round the dequantized vector before the fused probability update.
+    // Folding the scale into the probability changes the FP32 result.
+    #pragma clang fp contract(off) reassociate(off)
     uint t=group.y, count=WM_QWEN_BUDGET+(p.position+t+1)%4;
     uint h=(group.x/2)*8, channel=(group.x%2)*128+4*lane;
     uint kv=(h/8)*256+channel;
@@ -451,18 +555,28 @@ kernel void wm_mix_blocks(
         uint key=uint(list[base/4]);
         #pragma unroll
         for (uint i=0;i<4;i++) {
-            float4 v=wm_kv_vector(values,(key+i)*p.stride+kv,p.kvBits);
+            float4 v=wm_kv_vector(values,(key+i)*p.stride+kv,Bits);
             #pragma unroll
-            for (uint j=0;j<8;j++) result[j]+=probs[j*count+base+i]*v;
+            for (uint j=0;j<8;j++) result[j]=fma(probs[j*count+base+i],v,result[j]);
         }
     }
     for (uint i=WM_QWEN_BUDGET;i<count;i++) {
         uint key=uint(list[WM_QWEN_BUDGET/4])+i%4;
-        float4 v=wm_kv_vector(values,key*p.stride+kv,p.kvBits);
-        for (uint j=0;j<8;j++) result[j]+=probs[j*count+i]*v;
+        float4 v=wm_kv_vector(values,key*p.stride+kv,Bits);
+        for (uint j=0;j<8;j++) result[j]=fma(probs[j*count+i],v,result[j]);
     }
     for (uint j=0;j<8;j++)
         *reinterpret_cast<device float4 *>(out+t*p.outStep+(h+j)*256+channel)=result[j];
+}
+
+kernel void wm_mix_blocks(
+    device float *out [[buffer(0)]], device const float *probs [[buffer(1)]],
+    device const float *values [[buffer(2)]], device const float *list [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (p.kvBits==8) wm_mix_selected<8>(out,probs,values,list,p,group,lane);
+    else if (p.kvBits==4) wm_mix_selected<4>(out,probs,values,list,p,group,lane);
+    else wm_mix_selected<0>(out,probs,values,list,p,group,lane);
 }
 
 // Reuse each value vector across four query heads sharing the same KV
@@ -519,14 +633,73 @@ kernel void wm_mix_gqa(
         *reinterpret_cast<device float4 *>(out+t*p.outStep+(h+j)*p.width+channel)=result[j];
 }
 
-// Only the first eight-token tile reads history from the previous chunk.
-// Later tiles read their three preceding rows from the unmodified input.
+// A half SIMD group consumes 64 channels for four query heads. Both
+// halves share value rows, and adjacent groups cover the other channels.
+kernel void wm_muse_mix_prompt(device float *out [[buffer(0)]], device const float *probs [[buffer(1)]],
+                               device const float4 *values [[buffer(2)]], constant wm_params &p [[buffer(4)]],
+                               uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint t=group.y, end=p.position+t+1;
+    uint count=p.window ? min(end,p.window) : end;
+    uint h=(group.x/2)*8+(lane/16)*4, channel=(group.x%2)*16+lane%16;
+    uint kv=h/16*32+channel;
+    device const float *a=probs+t*p.xStep+h*count;
+    float4 result[4]={};
+    uint slot=wm_slot(end-count,p);
+    #pragma unroll 4
+    for (uint i=0;i<count;i++) {
+        float4 v=values[slot*(p.stride/4)+kv];
+        for (uint j=0;j<4;j++) result[j]+=a[j*count+i]*v;
+        if (++slot==p.slots) slot=0;
+    }
+    for (uint j=0;j<4;j++)
+        *reinterpret_cast<device float4 *>(out+t*p.outStep+(h+j)*128+channel*4)=result[j];
+}
+
+// Distribute the exponentials across 16 SIMD groups. The first group
+// sums them in the same lane order as the single-group softmax.
+kernel void wm_softmax_wide(device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+                            constant wm_params &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    uint n=p.position+group.y+1;
+    if (p.window) n=min(n,p.window);
+    x+=group.y*p.xStep+group.x*n;
+    out+=group.y*p.outStep+group.x*n;
+    threadgroup float data[513];
+    float peak=-3.4028234e38f;
+    for (uint i=tid;i<n;i+=512) peak=max(peak,x[i]);
+    peak=simd_max(peak);
+    if (!(tid%32)) data[tid/32]=peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak=simd_max(data[tid%16]);
+    float sum=0;
+    for (uint base=0;base<n;base+=512) {
+        uint i=base+tid;
+        float v=i<n ? exp(x[i]-peak) : 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        data[tid]=v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid<32) for (uint j=0;j<512;j+=32) sum+=data[j+tid];
+        if (i<n) out[i]=v;
+    }
+    if (tid<32) {
+        sum=simd_sum(sum);
+        if (!tid) data[512]=sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum=data[512];
+    for (uint i=tid;i<n;i+=512) out[i]/=sum;
+}
+
 kernel void wm_conv8(
     device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
     device const float4 *weights [[buffer(2)]], constant wm_params &p [[buffer(4)]],
     uint2 coord [[thread_position_in_grid]]) {
     uint i=coord.x, start=coord.y*8;
     if (i>=p.width) return;
+    if (p.stride==3) {
+        wm_conv_strip<3>(out,x,weights[i],p,i,coord.y);
+        return;
+    }
     float4 taps=weights[i];
     device float *ring=out+p.state+i;
     float3 prev;

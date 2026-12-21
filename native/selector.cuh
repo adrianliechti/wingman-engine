@@ -89,7 +89,7 @@ __device__ __forceinline__ uint2 wm_cuda_cutoff(const float *scores,uint count,u
 // The same prefix counts give the stable position of each selected
 // block. Emit its first key directly when attention consumes a list.
 template<bool Blocks,bool List=false>
-__global__ void wm_cuda_select(float *out,const float *scores,wm_params p) {
+__global__ void wm_cuda_select(float *out,const float *scores,wm_params p,const uint2 *cutoffs=nullptr) {
     const uint t=blockIdx.x, count=(p.position+t+1)/(Blocks ? 4 : 1);
     out+=t*p.outStep;
     if (count<=p.stride) {
@@ -102,7 +102,8 @@ __global__ void wm_cuda_select(float *out,const float *scores,wm_params p) {
         else out[count]=1.f;
     }
     scores+=t*p.xStep;
-    uint2 cutoff=wm_cuda_cutoff<0>(scores,count,p.stride);
+    uint2 cutoff=cutoffs ? cutoffs[t] : make_uint2(0,0);
+    if (!cutoff.y) cutoff=wm_cuda_cutoff<0>(scores,count,p.stride);
     uint prefix=cutoff.x, need=cutoff.y;
     __shared__ uint bins[16];
     uint tid=threadIdx.x, warp=tid/32, lane=tid%32;

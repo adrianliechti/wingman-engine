@@ -9,14 +9,19 @@ using namespace metal;
 #define WM_BODY(name) inline void name##_body( \
     device float *out, device const float *x, device const float *y, device const uint *w, \
     wm_params p, uint row, uint lane)
-#define WM_KERNEL(name) WM_BODY(name); kernel void name( \
+// Image batches have no token buffer. Keep the load out of every
+// kernel that does not consume an ID, even under shader validation.
+#define WM_KERNEL(name) WM_METAL_KERNEL(name,false)
+#define WM_TOKEN_KERNEL(name) WM_METAL_KERNEL(name,true)
+#define WM_METAL_KERNEL(name,use_ids) WM_BODY(name); kernel void name( \
     device float *out [[buffer(0)]], device const float *x [[buffer(1)]], \
     device const float *y [[buffer(2)]], device const uint *w [[buffer(3)]], \
     constant wm_params &args [[buffer(4)]], constant int *ids [[buffer(5)]], \
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) { \
     wm_params p = args; \
     uint t = p.first + group.y; \
-    p.position += p.bidirectional ? p.batch-1 : t; p.token = ids ? uint(ids[p.streams>1 ? t/p.streams : t]) : 0; \
+    p.position += p.bidirectional ? p.batch-1 : t; \
+    if (use_ids) p.token = ids ? uint(ids[p.streams>1 ? t/p.streams : t]) : 0; \
     name##_body(out+t*p.outStep, x+t*p.xStep, y+t*p.yStep, w+t*p.wStep, p, group.x, lane); \
 } WM_BODY(name)
 inline float wm_float(uint bits) { return as_type<float>(bits); }
@@ -50,6 +55,10 @@ WM_INLINE float wm_max(float v) {
 #else
 // The scalar test harness defines the same primitives on machines without a GPU.
 #include "scalar.h"
+#endif
+
+#ifndef WM_TOKEN_KERNEL
+#define WM_TOKEN_KERNEL(name) WM_KERNEL(name)
 #endif
 
 // Elementwise rows without SIMD reductions can span a larger CUDA block.
@@ -342,9 +351,13 @@ WM_KERNEL(wm_add) {
     for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES) out[i] = x[i]+y[p.stride ? i%p.stride : i];
 }
 
+WM_INLINE float wm_gate_value(float gate,float up) {
+    return gate*up/(1.0f+exp(-gate));
+}
+
 WM_KERNEL(wm_gate) {
     for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES)
-        out[i] = x[i] * y[i] / (1.0f+exp(-x[i]));
+        out[i] = wm_gate_value(x[i],y[i]);
 }
 
 // Qwen uses tanh GELU. For other vision towers approximate erf with

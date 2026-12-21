@@ -288,6 +288,9 @@ func TestMistralIndexHistory(t *testing.T) {
 		for _, op := range steps {
 			if op.Kind == "m_index" {
 				found = true
+				if op.MinPosition != op.Stride {
+					t.Fatal("wrong dense prefix length")
+				}
 				if pitch[op.Y] != 0 || pitch[op.W] != 4 || pitch[op.Dst] != 512 {
 					t.Fatal("wrong index cache lifetime")
 				}
@@ -298,7 +301,7 @@ func TestMistralIndexHistory(t *testing.T) {
 		}
 	}
 	last := p.Draft.Steps[p.Draft.Cache-1]
-	if last.Kind != "m_norm" || last.Stride != 128 {
+	if last.Kind != "m_norm" || last.Stride != 128 || last.MinPosition != 0 {
 		t.Fatal("MTP cache must include normalized index keys")
 	}
 }

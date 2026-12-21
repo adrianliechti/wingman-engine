@@ -3,12 +3,52 @@
 package checkpoint
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestMapCached(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "experts")
+	tensor := Tensor{File: file, DType: "BF16", Shape: []int{8, 256, 1024}, Size: 4 << 20, Q4Group64: true}
+	if err := os.WriteFile(file, make([]byte, tensor.Size), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := tensor.cachePath(dir, 4, file)
+	if tensor.MapCached(4, dir) != nil || tensor.MapCached(0, dir) != nil {
+		t.Fatal("read-ahead loaded an uncached tensor")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("read-ahead created a pack")
+	}
+	want := Weight{Data: bytes.Repeat([]byte{0x37}, int(tensor.Bytes(4)))}
+	if err := want.writeCache(path); err != nil {
+		t.Fatal(err)
+	}
+	w := tensor.MapCached(4, dir)
+	if w == nil {
+		t.Fatal("valid cache miss")
+	}
+	defer w.Close()
+	if !w.Mapped() || !w.Q4Group64 || w.Bits != 4 || w.Cols != 1024 || w.Rows != 2048 || !bytes.Equal(w.Data, want.Data) {
+		t.Fatal("wrong mapping or weight layout")
+	}
+	// Replace the pack while the earlier reader still owns its mapping.
+	path2 := path + ".new"
+	if err := os.WriteFile(path2, append(want.Data, 0, 0, 0, 0), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path2, path); err != nil {
+		t.Fatal(err)
+	}
+	if tensor.MapCached(4, dir) != nil || !bytes.Equal(w.Data, want.Data) {
+		t.Fatal("corrupt replacement was used")
+	}
+}
 
 func TestMappedCacheChecksum(t *testing.T) {
 	// An exact MiB of packed values followed by scales and biases, so

@@ -149,17 +149,17 @@ static void wm_qwen_compact(cudaStream_t stream,const wm_op *ops,wm_params p) {
 // Selection owns the list and all three consumers. Only flash attention
 // can cross the budget within a batch. Other crossing batches and a
 // stand-alone selection operation still need the dense mask.
-static Launch wm_qwen_blocks(Device *d,const wm_op *ops,int j,int count,wm_params p) {
+static Launch wm_qwen_blocks(Device *d,const wm_op *ops,int count,wm_params p,const uint2 *cutoffs=nullptr) {
     if (p.position+p.batch<=p.stride*4) return {};
-    const wm_op &select=ops[j];
+    const wm_op &select=ops[0];
     float *out=(float *)select.out;
     const float *scores=(const float *)select.x;
-    if (j+3<count && wm_qwen_triplet(ops+j+1,1)) {
-        const wm_op *score=ops+j+1;
+    if (count>=4 && wm_qwen_triplet(ops+1,1)) {
+        const wm_op *score=ops+1;
         wm_params s=wm_batch(score,p.position,p.batch);
-        bool fused=canFuseAttention(d,ops,j+1,count,s);
+        bool fused=canFuseAttention(d,ops,1,count,s);
         if (fused || p.position>=WM_QWEN_BUDGET) {
-            wm_cuda_select<true,true><<<p.batch,256,0,d->stream>>>(out,scores,p);
+            wm_cuda_select<true,true><<<p.batch,256,0,d->stream>>>(out,scores,p,cutoffs);
             if (fused) return {4,flash<256>(d,score,s)};
             switch (s.kvBits) {
             case 4: wm_qwen_compact<4>(d->stream,score,s); break;
@@ -169,7 +169,7 @@ static Launch wm_qwen_blocks(Device *d,const wm_op *ops,int j,int count,wm_param
             return {4};
         }
     }
-    wm_cuda_select<true><<<p.batch,256,0,d->stream>>>(out,scores,p);
+    wm_cuda_select<true><<<p.batch,256,0,d->stream>>>(out,scores,p,cutoffs);
     return {1};
 }
 
@@ -184,16 +184,22 @@ static Launch wm_launch_index(Device *d,const wm_op *ops,int remaining,wm_params
     // Only the ordering around the selected boundary is refined. Keep
     // standalone score requests on the original FP32 reduction.
     if (d->tensor && !p.verify && !p.first && !p.yStep && p.xStep==512 && p.batch>=64 && p.batch%8==0 &&
-        remaining>=2 && !op.output && ops[1].kind==(Blocks ? Q_SELECT_BLOCKS : M_SELECT) &&
+        remaining>=2 && !op.output && !ops[1].output && ops[1].kind==(Blocks ? Q_SELECT_BLOCKS : M_SELECT) &&
         ops[1].x==op.out && ops[1].params.stride==p.stride && ops[1].params.xStep==p.outStep) {
         size_t words=size_t(p.batch*4+keys)*128+256;
         cudaError_t rc=reserve(d,words*sizeof(uint));
         if (rc!=cudaSuccess) return {1,rc};
-        wm_index_prompt<Blocks>(d->stream,out,q,k,w,p,keys,d->packed,d->l2);
-    } else {
-        dim3 grid((keys+7)/8,(p.batch+3)/4);
-        wm_cuda_index<Blocks><<<grid,dim3(32,8),0,d->stream>>>(out,q,k,w,p);
+        const uint2 *cutoffs=wm_index_prompt<Blocks>(d->stream,out,q,k,w,p,keys,d->packed,d->l2);
+        wm_params select=wm_batch(ops+1,p.position,p.batch);
+        if (Blocks) {
+            Launch next=wm_qwen_blocks(d,ops+1,remaining-1,select,cutoffs);
+            return {1+next.consumed,next.status};
+        }
+        wm_cuda_select<false><<<p.batch,256,0,d->stream>>>((float *)ops[1].out,out,select,cutoffs);
+        return {2};
     }
+    dim3 grid((keys+7)/8,(p.batch+3)/4);
+    wm_cuda_index<Blocks><<<grid,dim3(32,8),0,d->stream>>>(out,q,k,w,p);
     return {1};
 }
 

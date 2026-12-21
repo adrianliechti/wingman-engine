@@ -148,10 +148,11 @@ func (m *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 	}
 	h, f, g, e := c.Hidden, c.Intermediate, m.GDP, m.MoE
 	const streams = 3
-	residual, tmp, x, shortcut, out := alloc(streams*h), alloc(h), alloc(h), alloc(h), alloc(h)
+	residual, x, shortcut, out := alloc(streams*h), alloc(h), alloc(h), alloc(h)
 	read := func(dst *graph.Buffer, reader, weight string) {
-		op("m_read", tmp, residual, get(reader+".read_logit", true, streams), nil, 1, h, streams, 0)
-		norm(dst, tmp, weight, 1, h)
+		// Normalize in place so the GPU can omit the unnormalized store.
+		op("m_read", dst, residual, get(reader+".read_logit", true, streams), nil, 1, h, streams, 0)
+		norm(dst, dst, weight, 1, h)
 	}
 	write := func(prefix string) {
 		op("m_write", residual, out, get(prefix+".write_logit", true, streams), get(prefix+".discount.retention_logit", true, streams), streams, h, 0, 0)
@@ -215,11 +216,17 @@ func (m *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 			p.Draft.Cache = len(p.Steps)
 		}
 		if selected != nil {
+			// Until the first sparse row, attention reads all keys. Keep
+			// building the key history above, including for the predictor.
+			start := len(p.Steps)
 			layerNorm(normed, x, pre+"q_input_norm", h, 0)
 			project(iq, normed, pre+"wq_b", idx.Heads*idx.Dim, h)
 			project(weights, x, pre+"weights_proj", idx.Heads, h)
 			op("m_index", ranks, iq, indexKeys, weights, 1, idx.Dim, idx.Top, idx.Heads)
 			op("m_select", selected, ranks, nil, nil, 1, limit, idx.Top, 0)
+			for i := start; i < len(p.Steps); i++ {
+				p.Steps[i].MinPosition = idx.Top
+			}
 		}
 		project(query, x, a+"wq", q, h)
 		attend := func(step *graph.Step) {
@@ -311,7 +318,7 @@ func (m *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 		p.Steps = nil
 		p.Draft = &graph.Draft{Block: 2, Shortlist: 98304, SpecialStart: c.Vocab}
 		const pre = "mtp_layers.0."
-		cat, hidden := alloc(2*h), alloc(h)
+		cat, hidden, tmp := alloc(2*h), alloc(h), alloc(h)
 		op("embed4", x, nil, nil, embedding, 1, h, 0, 0)
 		norm(tmp, x, "mtp_norm_e", 1, h)
 		op("tap", cat, tmp, nil, nil, 1, h, 0, 0)

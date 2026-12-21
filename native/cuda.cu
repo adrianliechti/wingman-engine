@@ -171,6 +171,8 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
     switch (op.kind) {
     case PROJECT:
         return wm_launch_projection(d,&op,count-j,p,n);
+    case GATE:
+        return wm_muse_gate(d,&op,count-j,p);
     case Q_EXPERT_IN:
     case Q_EXPERT_OUT:
         return wm_launch_experts(d,&op,count-j,p);
@@ -179,7 +181,7 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
         return wm_launch_index<true>(d,&op,count-j,p);
     case Q_SELECT_BLOCKS:
         if (!d->attention || tree) return {};
-        return wm_qwen_blocks(d,ops,j,count,p);
+        return wm_qwen_blocks(d,&op,count-j,p);
     case M_INDEX:
         if (!d->attention) return {};
         return wm_launch_index<false>(d,&op,count-j,p);
@@ -198,16 +200,31 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
         if (!tree) return {};
         wm_tree_rope<<<dim3(p.groups,p.batch),32,0,stream>>>(out,x,y,p,tree);
         break;
+    case M_READ:
+    case M_WRITE: {
+        if (p.verify || p.batch<32) return {};
+        int steps=wm_mistral_residual(&op,count-j);
+        if (!steps) return {};
+        const wm_op &read=ops[j+steps-2], &norm=ops[j+steps-1];
+        auto kernel=steps==3 ? wm_mistral_residual_norm<true> : wm_mistral_residual_norm<false>;
+        kernel<<<p.batch,256,0,stream>>>((float *)read.x,x,y,weight,(const float *)read.y,
+            (float *)norm.out,(const float *)norm.y,norm.params.eps);
+        return {steps};
+    }
     case Q_INJECT: {
-        if (p.width!=2048 || p.groups!=4 || p.stride!=4 || j+1>=count) return {};
+        if (p.width!=2048 || !wm_inject_norm(&op,count-j)) return {};
         const wm_op &norm=ops[j+1];
-        if (norm.kind!=Q_RMS || norm.output || norm.x!=op.out || norm.groups!=4 ||
-            norm.params.width!=2048 || norm.params.headsPerKV || norm.params.outStep!=p.outStep) return {};
         p.eps=norm.params.eps;
+        if (p.batch>=512 && !p.verify && wm_next_gate(&op,count-j)) {
+            const wm_op &gate=ops[j+2];
+            wm_cuda_inject_rms<true><<<p.batch,dim3(32,4),0,stream>>>(out,x,y,(float *)norm.out,
+                (const float *)norm.y,p,(const uint *)gate.weight,(float *)gate.out);
+            return {3};
+        }
         if (p.batch<16)
             wm_cuda_inject_decode<<<dim3(p.batch,4),256,0,stream>>>(out,x,y,(float *)norm.out,(const float *)norm.y,p);
         else
-            wm_cuda_inject_rms<<<p.batch,dim3(32,4),0,stream>>>(out,x,y,(float *)norm.out,(const float *)norm.y,p);
+            wm_cuda_inject_rms<false><<<p.batch,dim3(32,4),0,stream>>>(out,x,y,(float *)norm.out,(const float *)norm.y,p);
         return {2};
     }
     case Q_RMS:
@@ -217,10 +234,14 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
         else if (p.width==3072) wm_cuda_rms<3072><<<p.batch,256,0,stream>>>(out,x,y,p);
         else return {};
         break;
-    case Q_CONV:
-        if (p.stride!=1 || p.batch<8) return {};
-        wm_cuda_conv<8><<<dim3((p.width+127)/128,(p.batch+7)/8),128,0,stream>>>(out,x,y,p);
+    case Q_CONV: {
+        uint tiles=wm_conv_tiles(&op,p);
+        if (!tiles) return {};
+        dim3 grid((p.width+127)/128,tiles);
+        if (p.stride==1) wm_cuda_conv<1><<<grid,128,0,stream>>>(out,x,y,p);
+        else wm_cuda_conv<3><<<grid,128,0,stream>>>(out,x,y,p);
         break;
+    }
     case Q_DELTA:
         if (p.width!=128 || p.batch<8) return {};
         wm_cuda_scan<1,2><<<dim3(16,p.groups/128),dim3(32,4),0,stream>>>(out,x,y,weight,p);
@@ -275,6 +296,7 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
     for (int j=0; j<count && rc==cudaSuccess; j++) {
         const wm_op &op=ops[j];
         if (op.output && !logits) break;
+        if (uint(pos+n)<=op.minPosition) continue;
         wm_params p=wm_batch(&op,pos,n);
         p.token=ids ? ids[0] : 0;
         Launch launch=wm_launch((Device *)device,ops,j,count,p,n,tree);
@@ -285,7 +307,7 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
         if (launch.consumed) {
             j+=launch.consumed-1;
         } else {
-            dim3 grid(wm_groups(&op,pos+n-1),wm_rows(&op,p));
+            dim3 grid(wm_groups(&op,p),wm_rows(&op,p));
             dim3 threads(32);
             if (op.kind==Q_INJECT || op.kind==M_READ || op.kind==M_WRITE || op.kind==M_QKV)
                 threads.x=256;

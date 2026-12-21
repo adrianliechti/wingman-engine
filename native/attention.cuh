@@ -535,6 +535,8 @@ template<int Items,bool Compact=false>
 __global__ void wm_cuda_softmax(float *out,const float *x,wm_params p,
                                 const float *blocks=nullptr,uint pitch=0) {
     __shared__ float values[Items*256], peaks[8], sum;
+    constexpr uint Stripes=WM_QWEN_BUDGET/(32*4);
+    __shared__ uint masks[Compact ? Stripes*8 : 1];
     uint tid=threadIdx.x, lane=tid%32, t=blockIdx.y;
     p.position+=t;
     uint count=wm_visible(p);
@@ -547,6 +549,20 @@ __global__ void wm_cuda_softmax(float *out,const float *x,wm_params p,
         uint k=tid+256*i;
         local[i]=k<count ? x[k] : -3.4028234e38f;
         best=fmaxf(best,local[i]);
+    }
+    if (Compact) {
+        // The original position determines which four lanes add a
+        // selected block. Build 32-block masks in parallel with the
+        // first pass so the final warp only visits its own values.
+        #pragma unroll
+        for (uint s=tid/32;s<Stripes;s+=8) {
+            uint group=uint(blocks[t*pitch+s*32+lane])/4%8;
+            #pragma unroll
+            for (uint j=0;j<8;j++) {
+                uint mask=__ballot_sync(0xffffffff,group==j);
+                if (!lane) masks[s*8+j]=mask;
+            }
+        }
     }
     best=wm_max(best);
     if (!lane) peaks[tid/32]=best;
@@ -561,11 +577,17 @@ __global__ void wm_cuda_softmax(float *out,const float *x,wm_params p,
     if (tid<32) {
         float v=0;
         if (Compact) {
-            // Only a block's original lane quartet adds its values.
-            #pragma unroll 8
-            for (uint k=tid%4;k<count;k+=4) {
-                if (uint(blocks[t*pitch+k/4])%32==tid/4*4) v+=values[k];
+            // Increasing stripe and bit order preserve the dense sum.
+            for (uint s=0;s<Stripes;s++) {
+                uint mask=masks[s*8+tid/4];
+                while (mask) {
+                    uint block=s*32+__ffs(mask)-1;
+                    v+=values[block*4+tid%4];
+                    mask&=mask-1;
+                }
             }
+            uint k=WM_QWEN_BUDGET+tid%4;
+            if (k<count && uint(blocks[t*pitch+k/4])%32==tid/4*4) v+=values[k];
         } else {
             #pragma unroll 8
             for (uint k=tid;k<count;k+=32) v+=values[k];

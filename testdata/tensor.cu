@@ -4,6 +4,7 @@
 #include "../native/gpu.h"
 #include "../native/kernels.metal"
 #include "../native/qwen4.metal"
+#include "../native/mistral.metal"
 #include "../native/prefill.cuh"
 #include "../native/muse_int24.cuh"
 #include "../native/scan.cuh"
@@ -63,6 +64,20 @@ static void bf16Projections() {
             }
         }
     }
+    p.width=2048; p.batch=batch; p.first=0;
+    for (uint n : {1u,32u}) {
+        p.groups=n;
+        wm_project<<<dim3(n,batch),32>>>(ref,x,nullptr,w,p,nullptr);
+        if (n==1) wm_cuda_bf_narrow<1,8><<<dim3(1,(batch+7)/8),32>>>(out,x,w,p);
+        else wm_cuda_bf_narrow<8,2><<<dim3(4,(batch+7)/8),dim3(32,4)>>>(out,x,w,p);
+        check(cudaDeviceSynchronize());
+        for (uint t=0;t<batch;t++) for (uint r=0;r<n;r++) {
+            if (out[t*pitch+r]!=ref[t*pitch+r]) {
+                std::fprintf(stderr,"BF16 narrow gate token=%u row=%u differs\n",t,r);
+                std::exit(1);
+            }
+        }
+    }
     check(cudaFree(scratch)); check(cudaFree(w)); check(cudaFree(x)); check(cudaFree(out)); check(cudaFree(ref));
     std::printf("BF16 dense and gate projections pass\n");
 }
@@ -115,6 +130,28 @@ static void packedRows() {
             std::exit(1);
         }
     }
+    // Compare the fused gate against the original FP32 expression
+    // followed by a separate FP16 packing pass, including the tail.
+    float *up,*ff;
+    uint4 *ref;
+    size_t bytes=batch*width*sizeof(__half);
+    check(cudaMallocManaged(&up,batch*pitch*sizeof(float)));
+    check(cudaMalloc(&ff,batch*pitch*sizeof(float)));
+    check(cudaMallocManaged(&ref,bytes));
+    for (uint i=0;i<batch*pitch;i++) up[i]=float(int(i%997)-498)/131.f;
+    p.groups=width/32; p.yStep=p.outStep=pitch;
+    wm_gate<<<dim3(p.groups,batch),32>>>(ff,x,up,nullptr,p,nullptr);
+    dim3 grid((width+2047)/2048,batch);
+    wm_prepare_half<<<grid,256>>>(ref,ff,p);
+    wm_prepare_half<true><<<grid,256>>>(reinterpret_cast<uint4 *>(packed),x,p,up);
+    check(cudaDeviceSynchronize());
+    if (std::memcmp(packed,ref,bytes)) {
+        std::fprintf(stderr,"Muse gated FP16 packing differs\n");
+        std::exit(1);
+    }
+    check(cudaFree(up));
+    check(cudaFree(ff));
+    check(cudaFree(ref));
     check(cudaFree(x));
     check(cudaFree(packed));
 }
@@ -183,12 +220,12 @@ static void project() {
         p.slots=ring ? slots : 0;
         p.position=ring ? offset : 0;
         for (uint i=0;i<slots*pitch;i++) out[i]=guard;
+        auto packed=reinterpret_cast<uint4 *>(scratch);
+        wm_prepare_half<<<dim3((width+2047)/2048,batch),256>>>(packed,x,p);
         if (mode==2) {
-            auto packed=reinterpret_cast<uint4 *>(scratch);
-            wm_prepare_half<<<dim3(1,batch),256>>>(packed,x,p);
             wm_projection_tile<Format><<<dim3((batch+63)/64,rows/64),32>>>(out,packed,w,p);
         } else {
-            wm_run_half(nullptr,out,x,w,p,ring ? 1 : count,scratch);
+            wm_run_half(nullptr,out,packed,w,p,ring ? 1 : count);
         }
         check(cudaDeviceSynchronize());
         for (uint slot=0;slot<slots;slot++) for (uint r=0;r<pitch;r++) {
@@ -248,17 +285,20 @@ static void mixer() {
     }
     wm_params p={};
     p.format=Format; p.elements=n; p.width=p.xStep=width; p.batch=batch; p.groups=p.outStep=rows;
-    wm_run_tensor<Format>(nullptr,high,low,w,p,0);
-    wm_params m={};
-    m.width=m.outStep=hidden; m.stride=4; m.xStep=m.yStep=rows; m.groups=hidden/32; m.batch=batch;
-    wm_mix_streams<<<dim3(m.groups,batch),32>>>(ref,norm,high,nullptr,m,nullptr);
-    wm_cuda_tensor<Format,2,false,true><<<dim3(hidden/32,(batch+63)/64),256>>>(out,low,w,p,false,norm);
-    check(cudaDeviceSynchronize());
-    for (uint i=0;i<batch*hidden;i++) {
-        if (out[i]!=ref[i] || !std::isfinite(ref[i])) {
-            std::fprintf(stderr,"mixer format=%d token=%u channel=%u got=%g want=%g\n",
-                         Format,i/hidden,i%hidden,out[i],ref[i]);
-            std::exit(1);
+    for (uint bits : {8u,4u}) {
+        p.kvBits=bits;
+        wm_run_tensor<Format>(nullptr,high,low,w,p,0);
+        wm_params m={};
+        m.width=m.outStep=hidden; m.stride=4; m.xStep=m.yStep=rows; m.groups=hidden/32; m.batch=batch;
+        wm_mix_streams<<<dim3(m.groups,batch),32>>>(ref,norm,high,nullptr,m,nullptr);
+        wm_tensor_product<Format,2,false,true>(nullptr,dim3(hidden/32,(batch+63)/64),out,low,w,p,false,norm);
+        check(cudaDeviceSynchronize());
+        for (uint i=0;i<batch*hidden;i++) {
+            if (out[i]!=ref[i] || !std::isfinite(ref[i])) {
+                std::fprintf(stderr,"mixer format=%d KV%u token=%u channel=%u got=%g want=%g\n",
+                             Format,bits,i/hidden,i%hidden,out[i],ref[i]);
+                std::exit(1);
+            }
         }
     }
     std::printf("Qwen mixer format=%d passes\n",Format);
@@ -325,7 +365,8 @@ static void experts() {
         uint nt=(n+15)/16;
         wm_route_tiles<<<1,32>>>(used,list,y,n);
         wm_pack_expert_inputs<<<dim3((width+511)/512,n),128>>>(packed,x,p);
-        wm_expert_bf<true,Format><<<dim3(width/(Format==WM_MXFP4 ? 64 : 32),nt),dim3(32,4)>>>(
+        constexpr uint Warps=wm_up_warps<Format>, Rows=Warps*(Format==WM_MXFP4 ? 16 : 8);
+        wm_expert_bf<true,Format><<<dim3(width/Rows,nt),dim3(32,Warps)>>>(
             (float *)hidden,packed,w,p,used,list);
         wm_expert_in<<<dim3(width,n),32>>>(ref,x,y,w,p,nullptr);
         check(cudaDeviceSynchronize());
@@ -421,39 +462,136 @@ static void museInt24() {
     for (auto b : {x,out,ref}) check(cudaFree(b));
 }
 
-// Qwen4 uses a different block layout for a short batch. Both the
-// recurrent residual and the normalized output must agree exactly.
+// Exercise both convolution strides across tile boundaries, including
+// all three possible offsets into the nine-slot lexical history.
+template<uint Stride>
+static void convolution() {
+    constexpr uint width=131, rows=47, state=rows*width, count=state+3*Stride*width;
+    auto buffer=[](uint n) {
+        float *data;
+        check(cudaMallocManaged(&data,n*sizeof(float)));
+        for (uint i=0;i<n;i++) data[i]=float(rand()%16381-8190)/8191;
+        return data;
+    };
+    auto x=buffer(state), taps=buffer(4*width), ref=buffer(count), out=buffer(count);
+    std::memcpy(ref,out,count*sizeof(float));
+    wm_params p={};
+    p.groups=32; p.width=p.xStep=p.outStep=width; p.stride=Stride; p.state=state;
+    wm_op op={};
+    op.out=out; op.x=x;
+    for (uint n : {24u,25u,25u,26u,rows}) {
+        p.batch=n;
+        wm_conv<<<32,32>>>(ref,x,taps,nullptr,p,nullptr);
+        dim3 grid((width+127)/128,wm_conv_tiles(&op,p));
+        wm_cuda_conv<Stride><<<grid,128>>>(out,x,taps,p);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(out,ref,count*sizeof(float))) {
+            std::fprintf(stderr,"convolution stride %u differs at position %u batch %u\n",Stride,p.position,n);
+            std::exit(1);
+        }
+        p.position+=n;
+    }
+    for (auto v : {x,taps,ref,out}) check(cudaFree(v));
+}
+
+static float *buffer(uint n) {
+    float *data;
+    check(cudaMallocManaged(&data,n*sizeof(float)));
+    for (uint i=0;i<n;i++) data[i]=float(rand()%4095-2047)/2048;
+    return data;
+}
+
+// The second reader must see the updated residual, with its own gains.
+static void mistralResidual() {
+    constexpr uint width=3072, streams=3, pitch=streams*width, n=33;
+    auto x=buffer(n*width), gain=buffer(width), read=buffer(2*streams);
+    auto write=buffer(streams), retain=buffer(streams);
+    auto ref=buffer(n*pitch), residual=buffer(n*pitch);
+    auto want=buffer(n*width), out=buffer(n*width);
+    std::memcpy(residual,ref,n*pitch*sizeof(float));
+    wm_op ops[3]={};
+    auto &w=ops[0], &r=ops[1], &norm=ops[2];
+    w.kind=M_WRITE; w.groups=streams; w.out=residual; w.x=x;
+    w.params.xStep=w.params.width=width; w.params.outStep=pitch;
+    r.kind=M_READ; r.groups=1; r.out=out; r.x=residual;
+    r.params.outStep=r.params.width=width; r.params.xStep=pitch; r.params.stride=streams;
+    norm.kind=Q_RMS; norm.groups=1; norm.x=norm.out=out;
+    norm.params.width=norm.params.xStep=norm.params.outStep=width;
+    norm.params.eps=1.e-5f; norm.params.headsPerKV=2;
+    if (wm_mistral_residual(ops,3)!=3 || wm_mistral_residual(ops+1,2)!=2 ||
+        wm_mistral_residual(ops,2)) std::exit(1);
+    norm.out=want;
+    if (wm_mistral_residual(ops,3)) std::exit(1);
+    norm.out=out;
+    norm.output=1;
+    if (wm_mistral_residual(ops+1,2)) std::exit(1);
+    norm.output=0;
+    wm_m_write<<<dim3(streams,n),256>>>(ref,x,write,(const uint *)retain,w.params,nullptr);
+    for (uint j=0;j<2;j++) {
+        auto g=read+j*streams;
+        wm_m_read<<<dim3(1,n),256>>>(want,ref,g,nullptr,r.params,nullptr);
+        wm_cuda_rms<width><<<n,256>>>(want,want,gain,norm.params);
+        if (!j)
+            wm_mistral_residual_norm<true><<<n,256>>>(residual,x,write,retain,g,out,gain,norm.params.eps);
+        else
+            wm_mistral_residual_norm<false><<<n,256>>>(residual,nullptr,nullptr,nullptr,g,out,gain,norm.params.eps);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref,residual,n*pitch*sizeof(float)) || std::memcmp(want,out,n*width*sizeof(float))) {
+            std::fprintf(stderr,"Mistral residual or normalized reader %u differs\n",j);
+            std::exit(1);
+        }
+    }
+    for (auto v : {x,gain,read,write,retain,ref,residual,want,out}) check(cudaFree(v));
+    std::printf("Mistral residual update and both normalized readers pass\n");
+}
+
+// Check both block layouts and the fused projection back into the same
+// gate buffer. All three outputs must agree exactly.
 static void injectDecode() {
     constexpr uint width=2048, streams=4, rows=15, pitch=streams*width;
     wm_params p={};
     p.outStep=pitch; p.xStep=width; p.yStep=streams; p.eps=1.e-6f;
-    auto buffer=[](uint n) {
-        float *data;
-        check(cudaMallocManaged(&data,n*sizeof(float)));
-        for (uint i=0;i<n;i++) data[i]=float(rand()%4095-2047)/2048;
-        return data;
-    };
     auto x=buffer(rows*width), gates=buffer(rows*streams), gain=buffer(pitch);
     auto residual=buffer(rows*pitch), reference=buffer(rows*pitch);
     auto norm=buffer(rows*pitch), expected=buffer(rows*pitch);
+    auto next=buffer(rows*streams), fused=buffer(rows*pitch);
+    uint *weights;
+    check(cudaMallocManaged(&weights,pitch*streams*sizeof(__nv_bfloat16)));
+    for (uint i=0;i<pitch*streams;i++)
+        reinterpret_cast<__nv_bfloat16 *>(weights)[i]=__float2bfloat16_rn(float(rand()%4095-2047)/2048);
+    wm_params q={};
+    q.format=1; q.width=q.xStep=pitch; q.outStep=q.groups=streams; q.elements=pitch*streams;
     for (uint n : {1u,3u,rows}) {
-        p.batch=n;
+        p.batch=q.batch=n;
         size_t bytes=n*pitch*sizeof(float);
         std::memcpy(reference,residual,bytes);
-        wm_cuda_inject_rms<<<n,dim3(32,4)>>>(reference,x,gates,expected,gain,p);
+        std::memcpy(fused,residual,bytes);
+        wm_cuda_inject_rms<false><<<n,dim3(32,4)>>>(reference,x,gates,expected,gain,p);
+        wm_project<<<dim3(streams,n),32>>>(next,expected,nullptr,weights,q,nullptr);
         wm_cuda_inject_decode<<<dim3(n,4),256>>>(residual,x,gates,norm,gain,p);
         check(cudaDeviceSynchronize());
         if (std::memcmp(reference,residual,bytes) || std::memcmp(expected,norm,bytes)) {
             std::fprintf(stderr,"residual or normalization differs for batch %u\n",n);
             std::exit(1);
         }
+        wm_cuda_inject_rms<true><<<n,dim3(32,4)>>>(fused,x,gates,norm,gain,p,weights,gates);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(reference,fused,bytes) || std::memcmp(expected,norm,bytes) ||
+            std::memcmp(next,gates,n*streams*sizeof(float))) {
+            std::fprintf(stderr,"fused gate differs for batch %u\n",n);
+            std::exit(1);
+        }
     }
-    for (auto v : {x,gates,gain,residual,reference,norm,expected}) check(cudaFree(v));
+    check(cudaFree(weights));
+    for (auto v : {x,gates,gain,residual,reference,norm,expected,next,fused}) check(cudaFree(v));
     std::printf("Qwen residual update and normalization pass\n");
 }
 
 int main() {
+    convolution<1>();
+    convolution<3>();
     injectDecode();
+    mistralResidual();
     normalization<3072>();
     normalization<6656>();
     cudaFuncAttributes attr={};

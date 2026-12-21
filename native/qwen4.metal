@@ -3,7 +3,7 @@
 WM_INLINE float wm_sigmoid(float v) { return 1.0f/(1.0f+exp(-v)); }
 WM_INLINE float wm_silu_f(float v) { return v*wm_sigmoid(v); }
 
-WM_KERNEL(wm_embed4) {
+WM_TOKEN_KERNEL(wm_embed4) {
     for (uint i=lane; i<p.width; i+=WM_LANES)
         out[row*p.width+i]=wm_read(w,p.token*p.width+i,p.format,p.elements);
 }
@@ -73,6 +73,58 @@ WM_KERNEL(wm_conv) {
     }
 }
 
+#if defined(__CUDACC__) || defined(__METAL_VERSION__)
+// Qwen's lexical convolution skips two rows between taps. Each of the
+// three interleaved sequences owns disjoint ring slots. Only its first
+// tile reads the old history and writes the final three samples. Later
+// tiles can read all their inputs directly from x.
+template<uint Stride>
+WM_INLINE void wm_conv_strip(WM_DEVICE float *out, WM_DEVICE const float *x, float4 taps,
+                             wm_params p, uint i, uint tile) {
+    uint start=tile/Stride*(8*Stride)+tile%Stride;
+    if (start>=p.batch) return;
+    WM_DEVICE float *ring=out+p.state+i;
+    float prev[3];
+    #pragma unroll
+    for (uint j=0;j<3;j++) {
+        uint lag=(j+1)*Stride;
+        prev[j]=tile>=Stride ? x[(start-lag)*p.xStep+i] : p.position+start>=lag ?
+            ring[((p.position+start-lag)%(3*Stride))*p.width] : 0.0f;
+    }
+    #pragma unroll
+    for (uint j=0;j<8;j++) {
+#ifdef __METAL_VERSION__
+        // Preserve the serial kernel's rounding after each tap.
+        #pragma clang fp contract(off) reassociate(off)
+#endif
+        uint t=start+j*Stride;
+        if (t>=p.batch) break;
+        float raw=x[t*p.xStep+i];
+#ifdef __CUDACC__
+        float v=__fmul_rn(raw,taps.w);
+        v=fmaf(prev[0],taps.z,v);
+        v=fmaf(prev[1],taps.y,v);
+        v=fmaf(prev[2],taps.x,v);
+#else
+        float v=raw*taps.w;
+        v=fma(prev[0],taps.z,v);
+        v=fma(prev[1],taps.y,v);
+        v=fma(prev[2],taps.x,v);
+#endif
+        out[t*p.outStep+i]=wm_silu_f(v);
+        prev[2]=prev[1]; prev[1]=prev[0]; prev[0]=raw;
+    }
+    if (tile<Stride) {
+        uint last=start+(p.batch-1-start)/Stride*Stride;
+        #pragma unroll
+        for (uint j=0;j<3;j++) {
+            uint t=last-j*Stride;
+            ring[((p.position+t)%(3*Stride))*p.width]=x[t*p.xStep+i];
+        }
+    }
+}
+#endif
+
 WM_KERNEL(wm_decay) {
     for (uint i=lane;i<p.width;i+=WM_LANES) {
         float t=x[i]+wm_float(w[i]);
@@ -91,6 +143,75 @@ WM_KERNEL(wm_l2) {
     float scale=1.0f/sqrt(wm_sum(ss)+1e-6f);
     for (uint i=lane;i<p.width;i+=WM_LANES) out[start+i]=x[start+i]*scale;
 }
+
+#if defined(__CUDACC__) || defined(__METAL_VERSION__)
+// Both scans have 128 key channels. Keep four FP32 lanes per output
+// column in registers, sharing the same key and query across columns.
+// The one-step Qwen scan shares Q/K heads and the three-step Mistral
+// scan has separate keys, values and gates for each update.
+template<int Steps,int Columns>
+WM_INLINE void wm_scan128(WM_DEVICE float *out, WM_DEVICE const float *x,
+                          WM_DEVICE const float *decays, WM_DEVICE const float *gates, wm_params p,
+                          uint head, uint col, uint qdim, uint lane) {
+    const uint dim=Steps==1 ? 128 : 64;
+    const uint row=head*dim+col;
+    const uint q=Steps==1 ? (head/p.headsPerKV)*128 : head*128;
+    WM_DEVICE float *history=out+p.state+row*128+lane;
+    float state[Columns][4];
+    #pragma unroll
+    for (int r=0;r<Columns;r++)
+        #pragma unroll
+        for (int j=0;j<4;j++)
+            state[r][j]=p.position ? history[r*128+j*32] : 0.0f;
+    // Expose the next token's independent loads while the current
+    // column is reducing. The state updates still run in token order.
+#ifdef __CUDACC__
+    #pragma unroll 2
+#endif
+    for (uint t=0;t<p.batch;t++) {
+        WM_DEVICE const float *input=x+t*p.xStep;
+        float decay=decays[t*p.yStep+head];
+        #pragma unroll
+        for (int u=0;u<Steps;u++) {
+            uint part=head*Steps+u;
+            uint key=qdim+(Steps==1 ? q : part*128);
+            uint target=qdim*(Steps+1)+part*dim+col;
+            float beta=wm_sigmoid(gates[t*p.wStep+part]);
+            float k[4];
+            #pragma unroll
+            for (int j=0;j<4;j++) k[j]=input[key+lane+j*32];
+            #pragma unroll
+            for (int r=0;r<Columns;r++) {
+                float pred=0;
+                #pragma unroll
+                for (int j=0;j<4;j++) {
+                    if (!u) state[r][j]*=decay;
+                    pred+=state[r][j]*k[j];
+                }
+                float delta=(input[target+r]-wm_sum(pred))*beta;
+                #pragma unroll
+                for (int j=0;j<4;j++) state[r][j]+=delta*k[j];
+            }
+        }
+        #pragma unroll
+        for (int r=0;r<Columns;r++) {
+            float v=0;
+            #pragma unroll
+            for (int j=0;j<4;j++) v+=state[r][j]*input[q+lane+j*32];
+            v=wm_sum(v);
+#ifdef __CUDACC__
+            if (!lane) out[t*p.outStep+row+r]=v/sqrtf(128.f);
+#else
+            if (!lane) out[t*p.outStep+row+r]=v/sqrt(float(p.width));
+#endif
+        }
+    }
+    #pragma unroll
+    for (int r=0;r<Columns;r++)
+        #pragma unroll
+        for (int j=0;j<4;j++) history[r*128+j*32]=state[r][j];
+}
+#endif
 
 // One SIMD group advances one recurrent column across the whole chunk.
 // The state fits in four floats per lane for Qwen4 (head dimension 128).
@@ -255,15 +376,17 @@ WM_KERNEL(wm_pool) {
         src+=(p.position%4)*p.width;
         dst+=((p.position+p.batch)%4)*p.width;
     }
+    // The last group also owns the state used by the next batch.
+    uint first=row*4, end=row+1==p.groups ? p.batch : first+4;
     for (uint i=lane;i<p.width;i+=WM_LANES) {
         float v=p.position%4==0 ? 0.0f : out[src+i];
-        for (uint t=0;t<p.batch;t++) {
+        for (uint t=first;t<end;t++) {
             if ((p.position+t)%4==0) v=0;
             v+=x[t*p.xStep+p.stride+i]*0.25f;
             if (p.undo && t+1<p.batch) out[p.state+(t+1)*p.undo+i]=v;
             out[t*p.outStep+i]=v;
         }
-        out[dst+i]=v;
+        if (end==p.batch) out[dst+i]=v;
     }
 }
 

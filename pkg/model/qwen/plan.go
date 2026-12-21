@@ -211,8 +211,10 @@ func (q *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 			op("rope4", rot, query, get(aName+"q_norm.weight", d), nil, heads, d, 0, 2)
 			if mask != nil {
 				ranks := alloc(groups)
-				op("rope4", iq, qk, get(idx+"q_layernorm.weight", dim), nil, nh, dim, 0, 3)
-				op("index_score", ranks, iq, ik, nil, groups, dim, q.Budget/4, nh)
+				// The mask stays dense until one more full block is available.
+				firstSparse := (q.Budget/4+1)*4 - 1
+				op("rope4", iq, qk, get(idx+"q_layernorm.weight", dim), nil, nh, dim, 0, 3).MinPosition = firstSparse
+				op("index_score", ranks, iq, ik, nil, groups, dim, q.Budget/4, nh).MinPosition = firstSparse
 				op("select_blocks", mask, ranks, nil, nil, 1, groups, q.Budget/4, 0)
 			}
 			op("score", score, rot, keys, mask, heads, d, kv, heads/c.KVHeads)

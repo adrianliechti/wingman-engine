@@ -26,16 +26,21 @@ func (b *cpuRunner) bindMedia(m mediaInput) (func(), error) {
 	return func() { b.media = mediaInput{} }, nil
 }
 
-func loadBuffer(b *graph.Buffer, o Options) (*checkpoint.Weight, []float32, error) {
-	if b.Packed != nil {
-		w, err := b.Packed.Load()
-		return w, nil, err
-	}
+func weightTensor(b *graph.Buffer, o Options) checkpoint.Tensor {
 	t := b.Tensor
 	t.Q4Group64 = b.Expert && o.ExpertGroupSize == 64
 	if b.Vector {
 		t.Shape = []int{b.N}
 	}
+	return t
+}
+
+func loadBuffer(b *graph.Buffer, o Options) (*checkpoint.Weight, []float32, error) {
+	if b.Packed != nil {
+		w, err := b.Packed.Load()
+		return w, nil, err
+	}
+	t := weightTensor(b, o)
 	w, err := t.LoadMapped(b.Bits(o.Bits, o.ExpertBits), o.CacheDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", b.Name, err)
@@ -139,6 +144,9 @@ func (b *cpuRunner) forward(ctx context.Context, ids []int, pos int) ([]float32,
 	return b.values[p.Steps[len(p.Steps)-1].Dst], nil
 }
 func (b *cpuRunner) step(op graph.Step, id, pos int) {
+	if pos < op.MinPosition {
+		return
+	}
 	values := b.values
 	dst, x, y, vec := values[op.Dst], values[op.X], values[op.Y], values[op.W]
 	w := b.weights[op.W]

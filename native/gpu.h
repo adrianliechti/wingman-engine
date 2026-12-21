@@ -10,10 +10,48 @@ typedef enum { PROJECT, SCORE, SOFTMAX, MIX, ADD, GATE, Q_EMBED4, Q_RMS, Q_SILU,
 
 typedef struct {
     wm_kernel kind;
-    unsigned int groups, output;
+    unsigned int groups, output, minPosition;
     void *out, *x, *y, *weight;
     wm_params params;
 } wm_op;
+
+// The projected gates are consumed immediately by the four-stream
+// mixer. The fused write must not overwrite either of its inputs.
+static inline int wm_project_streams(const wm_op *op, int remaining) {
+    if (remaining < 2 || op->params.width != 256 || op->groups != 8192 || op->params.stride) return 0;
+    const wm_op *mix = op+1;
+    return mix->kind == Q_MIX_STREAMS && mix->y == op->out && mix->params.stride == 4 &&
+           mix->params.width == 2048 && mix->params.xStep == 8192 && mix->params.outStep == 2048 &&
+           mix->out != op->x && mix->out != mix->x;
+}
+
+// A Qwen residual update followed by the next four-stream RMS norm.
+// Keep both outputs alive and use the normalization's own epsilon.
+static inline int wm_inject_norm(const wm_op *op, int remaining) {
+    if (remaining < 2 || op->output || op->groups != 4 || op->params.stride != 4) return 0;
+    const wm_op *norm = op+1;
+    return norm->kind == Q_RMS && !norm->output && norm->x == op->out && norm->groups == 4 &&
+           norm->params.width == op->params.width && !norm->params.headsPerKV && !norm->params.yStep &&
+           norm->params.xStep == op->params.outStep && norm->params.outStep == op->params.outStep;
+}
+
+// After a matched normalization, the next mixer may project back into
+// the four gate slots that the residual update just consumed.
+static inline int wm_next_gate(const wm_op *op, int remaining) {
+    if (remaining < 3) return 0;
+    const wm_op *gate = op+2;
+    return gate->kind == PROJECT && !gate->output && gate->groups == 4 &&
+           gate->params.format == 1 && !gate->params.stride && gate->params.width == op->params.width*4 &&
+           gate->x == op[1].out && gate->params.xStep == op[1].params.outStep &&
+           gate->out == op->y && gate->params.outStep == op->params.yStep;
+}
+
+// Schedule eight consecutive samples of each independent convolution
+// sequence. Verification still needs a snapshot after each row.
+static inline unsigned int wm_conv_tiles(const wm_op *op, wm_params p) {
+    if ((p.stride != 1 && p.stride != 3) || p.batch < 8*p.stride || p.undo || op->out == op->x) return 0;
+    return ((p.batch+8*p.stride-1)/(8*p.stride))*p.stride;
+}
 
 // All three passes must agree on the pitch when reusing a bounded
 // score buffer. Only the validated Qwen4 block selection can do this.
@@ -62,6 +100,10 @@ static inline wm_params wm_batch(const wm_op *op, int pos, int n) {
     p.first = op->output ? n-1 : 0;
     p.batch = p.iteration ? 1 : n-p.first;
     p.groups = op->groups;
+    // Aligned target pools start from zero. An unaligned first group
+    // must read the saved partial sum before the last one replaces it.
+    if (op->kind == Q_POOL && !(pos%4) && !p.headsPerKV && !p.verify && !p.undo)
+        p.groups = (p.batch+3)/4;
     // Match nativeGPU.batchSize. Score, softmax and mix share one
     // activation buffer with room for the keys visible in this chunk.
     if (op->kind == SCORE || op->kind == SOFTMAX || op->kind == IK_SOFTMAX || op->kind == MIX) {
@@ -85,15 +127,15 @@ static inline unsigned int wm_rows(const wm_op *op, wm_params p) {
     if (op->kind == IMAGE_ATTENTION) return 1;
     return op->kind == Q_CONV || op->kind == IK_CONV || op->kind == Q_DELTA || op->kind == Q_POOL || op->kind == M_GDP ? 1 : p.batch;
 }
-static inline unsigned int wm_groups(const wm_op *op, unsigned int position) {
-    if (op->kind == M_INDEX) return position+1 > op->params.stride ? position+1 : 1;
+static inline unsigned int wm_groups(const wm_op *op, wm_params p) {
+    unsigned int count = p.position+p.first+p.batch;
+    if (op->kind == M_INDEX) return count > p.stride ? count : 1;
     if (op->kind == Q_INDEX_SCORE) {
-        unsigned int complete = (position + 1) / 4;
-        return complete > op->params.stride ? complete : 1;
+        unsigned int complete = count/4;
+        return complete > p.stride ? complete : 1;
     }
-    unsigned int count = position+1;
-    if (op->params.window && count>op->params.window) count=op->params.window;
-    return op->groups * (op->kind == SCORE ? count : 1);
+    if (p.window && count>p.window) count=p.window;
+    return p.groups * (op->kind == SCORE ? count : 1);
 }
 
 enum { WM_ERROR_SIZE = 1024 };

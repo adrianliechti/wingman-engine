@@ -44,8 +44,16 @@ func (m *MXFP4) LoadInto(data []byte) error {
 			f.Close()
 		}
 	}()
-	for _, group := range [][]Tensor{m.codes, m.scales} {
-		for _, t := range group {
+	// The file usually stores a matrix next to its scales. Read the
+	// pair together while preserving the two planes in expert order.
+	type part struct {
+		file   *os.File
+		offset int64
+		dst    []byte
+	}
+	parts := make([]part, 2*len(m.codes))
+	for plane, group := range [][]Tensor{m.codes, m.scales} {
+		for i, t := range group {
 			f := files[t.File]
 			if f == nil {
 				var err error
@@ -55,13 +63,19 @@ func (m *MXFP4) LoadInto(data []byte) error {
 				}
 				files[t.File] = f
 			}
-			if _, err := f.ReadAt(data[:t.Size], t.Offset); err != nil {
-				return err
-			}
+			parts[2*i+plane] = part{f, t.Offset, data[:t.Size]}
 			data = data[t.Size:]
 		}
 	}
-	return nil
+	workers := min(8, 1+len(m.codes)/64)
+	return parallelRanges(len(m.codes), workers, func(start, end int) error {
+		for _, p := range parts[2*start : 2*end] {
+			if _, err := p.file.ReadAt(p.dst, p.offset); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 func (m *MXFP4) Load() (*Weight, error) {
 	w := &Weight{Rows: m.rows, Cols: m.cols, DType: MXFP4Type, Data: make([]byte, m.Size())}

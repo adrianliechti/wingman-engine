@@ -9,11 +9,12 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { GROUP_SLOTS = KERNEL_COUNT, GROUP_PROJECT, GROUP_REDUCE, PROJECT_MM, PROJECT_SMALL, PROJECT_HALF, HALF_INPUT, PROJECT_FRACTIONAL,
+enum { GROUP_SLOTS = KERNEL_COUNT, GROUP_PROJECT, GROUP_REDUCE, PROJECT_MM, PROJECT_STREAMS, PROJECT_SMALL, PROJECT_HALF,
+       HALF_INPUT, PROJECT_FRACTIONAL, PROJECT_NVFP4, GATE_FRACTIONAL, GATE_NVFP4,
        COMPACT_ROUTES, EXPERT_GATE, EXPERT_MM, EXPERT_Q4_GATE, EXPERT_Q4_DOWN, SCORE_MM,
        INDEX_TILE, INDEX_MATRIX, INDEX_NORMS, REFINE_INDEX, SELECT_RADIX, RANK_BLOCKS, SCORE_BLOCKS, SOFTMAX_BLOCKS, MIX_BLOCKS, IMAGE_UNPACK, IMAGE_TILE, PROJECT_FRAGMENT, MIX_GQA, CONV8,
-       PROJECT4, PROJECT_BLOCK2, PROJECT_BLOCK3, PROJECT_BLOCK4, EXPERT_IN4, PROJECT_MIX4, DELTA128, MIX_VALUES, SCORE_GQA, DECODE_GQA, M_SCORES, M_VALUES,
-       MUSE_SCORES, MUSE_VALUES, TREE_ROPE, TREE_SOFTMAX, TREE_PACKED_MIX, RMS_WIDE, RESIDUAL_NORM, WIDE_BF16, METAL_COUNT };
+       PROJECT4, PROJECT_BLOCK2, PROJECT_BLOCK3, PROJECT_BLOCK4, EXPERT_IN4, PROJECT_MIX4, DELTA128, DELTA_PAIR, M_GDP_PAIR, MIX_VALUES, SCORE_GQA, DECODE_GQA, M_SCORES, M_VALUES,
+       MUSE_SCORES, MUSE_VALUES, TREE_ROPE, TREE_SOFTMAX, TREE_PACKED_MIX, MUSE_MIX_PROMPT, SOFTMAX_WIDE, RMS_WIDE, INJECT_RMS, RESIDUAL_NORM, WIDE_BF16, METAL_COUNT };
 
 typedef struct {
     id<MTLDevice> device;
@@ -162,14 +163,15 @@ void *wm_open(const char *source, char *error) {
             @"wm_image_attention", @"wm_image_patch", @"wm_image_norm", @"wm_image_gelu",
             @"wm_image_modulate", @"wm_image_qk",
             @"wm_image_pack",
-            @"wm_group_slots", @"wm_group_project", @"wm_group_reduce", @"wm_project_mm", @"wm_project_small", @"wm_project_half",
-            @"wm_half_input", @"wm_project_fractional", @"wm_compact_routes",
+            @"wm_group_slots", @"wm_group_project", @"wm_group_reduce", @"wm_project_mm", @"wm_project_streams", @"wm_project_small", @"wm_project_half",
+            @"wm_half_input", @"wm_project_fractional", @"wm_project_nvfp4",
+            @"wm_gate_fractional", @"wm_gate_nvfp4", @"wm_compact_routes",
             @"wm_expert_gate", @"wm_expert_mm", @"wm_expert_q4_gate", @"wm_expert_q4_down",
             @"wm_score_mm", @"wm_index_tile", @"wm_index_matrix", @"wm_index_norms", @"wm_refine_index", @"wm_select_radix", @"wm_rank_blocks", @"wm_score_blocks",
             @"wm_softmax_blocks", @"wm_mix_blocks", @"wm_image_unpack", @"wm_image_tile", @"wm_project_fragment", @"wm_mix_gqa", @"wm_conv8",
-            @"wm_project4", @"wm_project_block2", @"wm_project_block3", @"wm_project_block4", @"wm_expert_in4", @"wm_project_mix4", @"wm_delta128", @"wm_mix_values", @"wm_score_gqa", @"wm_decode_gqa", @"wm_m_scores", @"wm_m_values",
-            @"wm_muse_scores", @"wm_muse_values", @"wm_tree_rope", @"wm_tree_softmax", @"wm_tree_packed_mix",
-            @"wm_rms_wide", @"wm_residual_norm", @"wm_wide_bf16"
+            @"wm_project4", @"wm_project_block2", @"wm_project_block3", @"wm_project_block4", @"wm_expert_in4", @"wm_project_mix4", @"wm_delta128", @"wm_delta_pair", @"wm_m_gdp_pair", @"wm_mix_values", @"wm_score_gqa", @"wm_decode_gqa", @"wm_m_scores", @"wm_m_values",
+            @"wm_muse_scores", @"wm_muse_values", @"wm_tree_rope", @"wm_tree_softmax", @"wm_tree_packed_mix", @"wm_muse_mix_prompt", @"wm_softmax_wide",
+            @"wm_rms_wide", @"wm_inject_rms", @"wm_residual_norm", @"wm_wide_bf16"
         };
         for (int i = 0; i < METAL_COUNT; i++) {
             if (i >= PROJECT_MM && i <= PROJECT_FRAGMENT && !matrix) continue;
@@ -298,17 +300,6 @@ static bool wm_grouped_experts(WMMetal *m, id<MTLComputeCommandEncoder> enc,
     return true;
 }
 
-// Match only a residual update followed immediately by normalization
-// and a four-row projection back into the same gate buffer.
-static bool wm_can_fuse_residual(const wm_op *op) {
-    const wm_op *norm = op+1, *gate = op+2;
-    return op->groups == 4 && op->params.width % 4 == 0 && op->params.width <= 2048 &&
-           norm->kind == Q_RMS && norm->x == op->out && norm->groups == 4 &&
-           norm->params.width == op->params.width && gate->kind == PROJECT &&
-           gate->params.format == 1 && gate->params.width == op->params.width*4 &&
-           gate->groups == 4 && gate->x == norm->out && gate->out == op->y;
-}
-
 // Packed Qwen prompts can share the unpacked keys and values even before
 // compaction starts. Keep ring caches, verification and indirect keys on
 // their existing paths.
@@ -425,27 +416,6 @@ static bool wm_encode_selector(WMMetal *m, id<MTLComputeCommandEncoder> enc, con
     return true;
 }
 
-// The wider kernel shares rounded input rows across many 64-row tiles.
-// Fall back to in-tile conversion if the device can't fit the workspace.
-static bool wm_prepare_half(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, wm_params p) {
-    if (p.format != WM_FRACTIONAL || p.stride || p.groups < 4096 || p.batch%128 ||
-        p.width%64 || p.xStep != p.width ||
-        m->pipeline[PROJECT_FRACTIONAL].maxTotalThreadsPerThreadgroup < 256) return false;
-    size_t elements = (size_t)p.batch*p.width;
-    if (m->halfInput.length < elements*2) {
-        id<MTLBuffer> next = [m->device newBufferWithLength:elements*2 options:MTLResourceStorageModePrivate];
-        if (!next) return false;
-        [m->halfInput release];
-        m->halfInput = next;
-    }
-    [enc setComputePipelineState:m->pipeline[HALF_INPUT]];
-    [enc setBuffer:m->halfInput offset:0 atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)op->x offset:0 atIndex:1];
-    [enc dispatchThreadgroups:MTLSizeMake(elements/(4*128),1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-    if (m->profile) m->stats.dispatches++;
-    return true;
-}
-
 static MPSMatrix *wm_matrix(id<MTLBuffer> buf, NSUInteger rows, NSUInteger cols, MPSDataType type) {
     NSUInteger pitch = cols * (type == MPSDataTypeFloat32 ? 4 : 2);
     MPSMatrixDescriptor *desc = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols
@@ -500,7 +470,7 @@ typedef struct {
 
 static WMGrid wm_grid(const wm_op *op, wm_params p) {
     return (WMGrid){.kernel = op->kind,
-                    .gx = wm_groups(op, p.position + p.first + p.batch - 1),
+                    .gx = wm_groups(op, p),
                     .gy = wm_rows(op, p),
                     .gz = 1,
                     .threads = 32,
@@ -571,6 +541,19 @@ static void wm_encode_blocks(WMMetal *m, id<MTLComputeCommandEncoder> enc, const
     wm_encode(m, enc, mix, v);
 }
 
+// Both whole batches and score-buffer slices use the same prompt layout.
+static void wm_prompt_grid(WMMetal *m, WMGrid *g, wm_params p) {
+    if (p.width != 128 || p.batch < 16 || p.verify || p.bidirectional || p.first) return;
+    if (g->kernel == SOFTMAX && p.groups%16 == 0 && p.position+p.batch >= 512 &&
+        m->pipeline[SOFTMAX_WIDE].maxTotalThreadsPerThreadgroup >= 512) {
+        g->kernel = SOFTMAX_WIDE;
+        g->threads = 512;
+    } else if (g->kernel == MIX_GQA && p.headsPerKV == 16 && p.groups%2048 == 0 &&
+               !p.kvBits && !p.indexed && p.stride%4 == 0) {
+        g->kernel = MUSE_MIX_PROMPT;
+    }
+}
+
 static void wm_score_tile(WMGrid *g, wm_params p) {
     unsigned int keys = p.position + p.batch;
     if (p.window) keys = MIN(keys, p.window + 31);
@@ -609,6 +592,7 @@ static int wm_encode_slices(WMMetal *m, id<MTLComputeCommandEncoder> enc, const 
                 g.kernel = MIX_GQA;
                 g.gx /= 512;
             }
+            wm_prompt_grid(m, &g, q);
             wm_encode(m, enc, g, q);
         }
     }
@@ -687,6 +671,7 @@ static int wm_encode_attention(WMMetal *m, id<MTLComputeCommandEncoder> enc, con
     } else if (!wm_muse_gqa(&g, p, score, tree)) {
         if (!score) {
             wm_mix_grid(&g, op, j, &p);
+            wm_prompt_grid(m, &g, p);
         } else if (wm_packed_gqa(p) && p.groups % 8 == 0) {
             g.kernel = SCORE_GQA;
             g.gx /= 8;
@@ -697,6 +682,79 @@ static int wm_encode_attention(WMMetal *m, id<MTLComputeCommandEncoder> enc, con
     }
     wm_encode(m, enc, g, p);
     return 1;
+}
+
+// Shader validation can increase the compiled tile's storage.
+static bool wm_wide_tile(WMMetal *m, int kernel) {
+    id<MTLComputePipelineState> tile = m->pipeline[kernel];
+    return tile.maxTotalThreadsPerThreadgroup >= 256 &&
+           tile.staticThreadgroupMemoryLength <= m->device.maxThreadgroupMemoryLength;
+}
+
+// The wider kernel shares rounded input rows across many 64-row tiles.
+// Fall back to in-tile conversion if the device can't fit the workspace.
+static void wm_prepare_half(WMMetal *m, id<MTLComputeCommandEncoder> enc, WMGrid *g, wm_params p) {
+    int kernel = p.format == WM_NVFP4 ? PROJECT_NVFP4 : PROJECT_FRACTIONAL;
+    if (p.stride || p.groups < 4096 || p.batch%128 ||
+        p.width%64 || p.xStep != p.width || !wm_wide_tile(m, kernel)) return;
+    size_t elements = (size_t)p.batch*p.width;
+    if (m->halfInput.length < elements*2) {
+        id<MTLBuffer> next = [m->device newBufferWithLength:elements*2 options:MTLResourceStorageModePrivate];
+        if (!next) return;
+        [m->halfInput release];
+        m->halfInput = next;
+    }
+    [enc setComputePipelineState:m->pipeline[HALF_INPUT]];
+    [enc setBuffer:m->halfInput offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)g->x offset:g->xOffset atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(elements/(4*128),1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    if (m->profile) m->stats.dispatches++;
+    g->kernel = kernel;
+    g->x = m->halfInput;
+    g->gy = p.batch / 128;
+    g->threads = 256;
+}
+
+static bool wm_muse_projection(const wm_op *op, wm_params p, unsigned int width, unsigned int rows) {
+    return op->kind == PROJECT && op->groups == rows && op->params.width == width &&
+           op->params.xStep == width && op->params.outStep == rows && op->params.format == p.format &&
+           op->params.kvBits == p.kvBits && op->params.elements == p.elements;
+}
+
+// In the Muse MLP only the down projection consumes the gated rows.
+// Keep its FP16 input in the gate scratch until that projection runs.
+static bool wm_muse_mlp(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op,
+                        int remaining, WMGrid g, wm_params p) {
+    if (remaining < 4 || (g.kernel != PROJECT_FRACTIONAL && g.kernel != PROJECT_NVFP4) ||
+        p.width < 4096 || p.outStep != p.groups || op->out == op->x) return false;
+    const wm_op *up = op+1, *gate = op+2, *down = op+3;
+    if (!wm_muse_projection(up, p, p.width, p.groups) || up->x != op->x || up->out == op->out ||
+        gate->kind != GATE || gate->x != op->out || gate->y != up->out || gate->out != op->out ||
+        gate->params.width != p.groups || gate->params.xStep != p.groups ||
+        gate->params.yStep != p.groups || gate->params.outStep != p.groups ||
+        !wm_muse_projection(down, p, p.groups, p.width) || down->x != gate->out || down->out == gate->out)
+        return false;
+    for (int j = 0; j < 4; j++) {
+        wm_params q = op[j].params;
+        if (op[j].output || op[j].minPosition || q.verify || q.stride || q.streams > 1 || q.iteration) return false;
+    }
+    int kernel = p.format == WM_NVFP4 ? GATE_NVFP4 : GATE_FRACTIONAL;
+    if (!wm_wide_tile(m, kernel)) return false;
+    wm_params q = wm_batch(down, p.position, p.batch);
+    WMGrid next = wm_grid(down, q);
+    next.kernel = g.kernel;
+    next.x = g.out;
+    next.gx = q.groups / 64;
+    next.gy = g.gy;
+    next.threads = g.threads;
+
+    g.kernel = kernel;
+    g.gx *= 2;
+    g.y = up->weight;
+    wm_encode(m, enc, g, p);
+    wm_encode(m, enc, next, q);
+    if (m->profile) m->stats.tiled += 2;
+    return true;
 }
 
 static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, int remaining,
@@ -721,11 +779,14 @@ static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, co
         g.gx = p.groups / (half ? 64 : 32);
         g.gy = small ? (p.batch + 31) / 32 : (p.batch + 63) / 64;
         g.threads = 128;
-        if (half && wm_prepare_half(m, enc, op, p)) {
-            g.kernel = PROJECT_FRACTIONAL;
-            g.x = m->halfInput;
-            g.gy = p.batch / 128;
-            g.threads = 256;
+        if (p.format == 4 && !p.verify && p.batch >= 64 && wm_project_streams(op, remaining)) {
+            g.kernel = PROJECT_STREAMS;
+            g.y = op[1].x;
+            g.out = op[1].out;
+            consumed = 2;
+        } else if (half) {
+            wm_prepare_half(m, enc, &g, p);
+            if (wm_muse_mlp(m, enc, op, remaining, g, p)) return 4;
         }
         if (m->profile) m->stats.tiled++;
     } else if ((m->flags & WM_WIDE) && p.format == 1 && p.width % 4 == 0 && !p.stride && p.batch < 8 &&
@@ -770,6 +831,7 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
         break;
     case SOFTMAX:
         if (tree) g.kernel = TREE_SOFTMAX;
+        else wm_prompt_grid(m, &g, p);
         break;
     case Q_ROPE4:
         if (tree) g.kernel = TREE_ROPE;
@@ -787,8 +849,10 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
         }
         break;
     case Q_INJECT:
-        if ((m->flags & WM_RESIDUAL) && remaining >= 3 &&
-            m->pipeline[RESIDUAL_NORM].maxTotalThreadsPerThreadgroup >= 256 && wm_can_fuse_residual(op)) {
+        if (!wm_inject_norm(op, remaining)) break;
+        p.eps = op[1].params.eps;
+        if ((m->flags & WM_RESIDUAL) && p.width % 4 == 0 && p.width <= 2048 &&
+            m->pipeline[RESIDUAL_NORM].maxTotalThreadsPerThreadgroup >= 256 && wm_next_gate(op, remaining)) {
             g.kernel = RESIDUAL_NORM;
             g.gx = p.batch;
             g.gy = 1;
@@ -797,6 +861,13 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
             [enc setBuffer:(id<MTLBuffer>)op[1].out offset:0 atIndex:6];
             [enc setBuffer:(id<MTLBuffer>)op[2].weight offset:0 atIndex:7];
             consumed = 3;
+        } else if (p.width == 2048 && p.batch >= 8 && !p.verify &&
+                   m->pipeline[INJECT_RMS].maxTotalThreadsPerThreadgroup >= 512) {
+            g.kernel = INJECT_RMS;
+            g.threads = 512;
+            g.weight = op[1].y;
+            [enc setBuffer:(id<MTLBuffer>)op[1].out offset:0 atIndex:6];
+            consumed = 2;
         }
         break;
     case Q_RMS:
@@ -815,16 +886,29 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
             g.gy = p.slots;
         }
         break;
-    case Q_CONV:
-        if ((m->flags & WM_ATTN) && p.stride == 1 && p.batch >= 8) {
+    case Q_CONV: {
+        unsigned int tiles = wm_conv_tiles(op, p);
+        if ((m->flags & WM_ATTN) && tiles) {
             g.kernel = CONV8;
             g.gx = (p.width + 127) / 128;
-            g.gy = (p.batch + 7) / 8;
+            g.gy = tiles;
             g.threads = 128;
         }
         break;
+    }
+    case M_GDP:
+        if ((m->flags & WM_ATTN) && !p.undo && !p.verify && p.batch >= 32 && p.width == 128 &&
+            p.stride == 64 && p.headsPerKV == 3 && p.groups % 64 == 0) {
+            g.kernel = M_GDP_PAIR;
+            g.gx /= 2;
+        }
+        break;
     case Q_DELTA:
-        if ((m->flags & WM_ATTN) && p.width == 128) g.kernel = DELTA128;
+        if ((m->flags & WM_ATTN) && p.width == 128) {
+            bool pair = p.batch >= 32 && p.groups % 128 == 0;
+            g.kernel = pair ? DELTA_PAIR : DELTA128;
+            if (pair) g.gx /= 2;
+        }
         break;
     default:
         break;
@@ -856,6 +940,10 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
         for (int j = 0; j < count;) {
             const wm_op *op = ops+j;
             if (op->output && !logits) break;
+            if ((unsigned int)(pos+n) <= op->minPosition) {
+                j++;
+                continue;
+            }
             wm_params p = wm_batch(op,pos,n);
             if (!ids && op->kind == PROJECT && wm_image_mm(m,cb,enc,op,p)) {
                 if (m->profile) m->stats.tiled++;

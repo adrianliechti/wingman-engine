@@ -58,7 +58,7 @@ kernel void wm_index_matrix(
     for (uint i=0;i<Q;i++) for (uint j=0;j<K;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
     for (uint d=0;d<128;d+=8) {
         simdgroup_float8x8 a[Q],b[K];
-        for (uint i=0;i<Q;i++) simdgroup_load(a[i],q+(t0+2*i)*512+d,128,0,false);
+        for (uint i=0;i<Q;i++) simdgroup_load(a[i],q+t0*512+128*i+d,512,0,false);
         for (uint j=0;j<K;j++) {
             uint start=min(first+8*j,last-8);
             simdgroup_load(b[j],keys+start*128+d,128,0,true);
@@ -66,16 +66,23 @@ kernel void wm_index_matrix(
         for(uint i=0;i<Q;i++) for(uint j=0;j<K;j++)
             simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
     }
-    for (uint i=0;i<Q;i++) for(uint j=0;j<K;j++) {
-        uint t=t0+2*i+r/4;
-        uint count=wm_candidates(p.position+t+1,p);
-        float2 v=max(float2(acc[i][j].thread_elements()[0],acc[i][j].thread_elements()[1]),float2(0.f));
-        if (p.indexed==WM_SELECTED_KEYS) v*=weight[t*p.wStep+r%4];
-        v+=simd_shuffle_xor(v,2);
-        v+=simd_shuffle_xor(v,4);
-        uint base=first+8*j,key=min(base,last-8)+c;
-        if(r%4==0 && count>p.stride) for(uint m=0;m<2;m++) if(key+m>=base && key+m<count)
-            out[t*p.outStep+key+m]=p.indexed==WM_SELECTED_KEYS ? v[m] : v[m]/sqrt(float(p.width));
+
+    // Each lane handles one query and pairs of adjacent keys. The four
+    // accumulators hold the four heads in the original reduction order.
+    uint t=t0+r, count=wm_candidates(p.position+t+1,p);
+    if (count<=p.stride) return;
+    for (uint j=0;j<K;j++) {
+        #pragma clang fp contract(off) reassociate(off)
+        float2 v[4];
+        for (uint i=0;i<4;i++) {
+            auto a=acc[i][j];
+            v[i]=max(float2(a.thread_elements()[0],a.thread_elements()[1]),float2(0.f));
+            if (p.indexed==WM_SELECTED_KEYS) v[i]*=weight[t*p.wStep+i];
+        }
+        float2 score=(v[0]+v[1])+(v[2]+v[3]);
+        uint base=first+8*j, key=min(base,last-8)+c;
+        for (uint m=0;m<2;m++) if (key+m>=base && key+m<count)
+            out[t*p.outStep+key+m]=p.indexed==WM_SELECTED_KEYS ? score[m] : score[m]/sqrt(float(p.width));
     }
 }
 

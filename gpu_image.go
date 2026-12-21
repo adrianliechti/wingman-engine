@@ -396,7 +396,8 @@ func (g *imageGPU) Denoise(x, modulation, rotations []float32, layers []qwenimag
 	}
 	state, norm, tmp, aux := g.input.ptr, g.output.ptr, g.tmp.ptr, g.aux.ptr
 	modulate := func(index int) C.wm_op {
-		op := C.wm_op{kind: C.IMAGE_MODULATE, groups: 1, out: norm, x: state, weight: g.mod.ptr,
+		// Metal requires both inputs bound even when normalization only reads x.
+		op := C.wm_op{kind: C.IMAGE_MODULATE, groups: 1, out: norm, x: state, y: state, weight: g.mod.ptr,
 			params: C.wm_params{width: C.uint(h), state: C.uint(index), eps: C.float(eps), xStep: C.uint(h), outStep: C.uint(h)}}
 		if index%2 != 0 {
 			op.out, op.y, op.params.yStep, op.groups = state, norm, C.uint(h), C.uint((h+31)/32)

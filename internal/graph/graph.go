@@ -78,6 +78,7 @@ type Step struct {
 	Dst, X, Y, W               *Buffer
 	Groups, Width, Stride, Aux int
 	Window, Slots              int
+	MinPosition                int // skip batches ending before this zero-based position
 	KVBits                     int
 	Bidirectional              bool
 	Iteration                  int  // one-based, sequential proposal within a masked block

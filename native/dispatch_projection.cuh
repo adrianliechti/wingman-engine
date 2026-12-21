@@ -59,6 +59,16 @@ static cudaError_t wm_muse_fp4(Device *d,const wm_op &op,wm_params p) {
 }
 #endif
 
+// Adjacent projections such as Qwen's QKV and Z, or the two halves of
+// an MLP, can consume one rounded input. Only reuse a matching layout
+// within this dispatch, before any other operation can reuse the scratch.
+static bool wm_share_half(const wm_op &op,const wm_op &next,wm_params p,wm_params q) {
+    return !next.output && op.out!=op.x && next.x==op.x && p.position+p.batch>next.minPosition &&
+        !q.first && !q.verify && !q.iteration && q.format==p.format && q.calibrated==p.calibrated &&
+        q.width==p.width && q.batch==p.batch && q.xStep==p.xStep && q.kvBits==p.kvBits &&
+        (q.stride ? q.stride : q.outStep)%8==0 && wm_wide_projection(q);
+}
+
 static Launch wm_project_prompt(Device *d,const wm_op *ops,int count,wm_params p) {
     const wm_op &op=*ops;
     cudaStream_t stream=d->stream;
@@ -74,17 +84,14 @@ static Launch wm_project_prompt(Device *d,const wm_op *ops,int count,wm_params p
             (p.stride ? p.stride : p.outStep)%8) {
         dim3 blocks(p.groups/64,(p.batch+31)/32);
         wm_cuda_mm<<<blocks,128,0,stream>>>(out,a,w,p);
-    } else if ((p.format==4 || p.format==8 || p.format==1) && p.batch>=48 && p.width==256 && p.groups==8192 && !p.stride && count>=2 &&
-               ops[1].kind==Q_MIX_STREAMS && ops[1].y==op.out && ops[1].params.stride==4 &&
-               ops[1].params.width==2048 && ops[1].params.outStep==2048 && ops[1].params.xStep==8192) {
+    } else if ((p.format==4 || p.format==8 || p.format==1) && p.batch>=48 && wm_project_streams(&op,count)) {
         const wm_op &mix=ops[1];
         dim3 blocks(64,(p.batch+63)/64);
-        if (p.format==4)
-            wm_cuda_tensor<4,2,false,true><<<blocks,256,0,stream>>>((float *)mix.out,a,w,p,false,(const float *)mix.x);
-        else if (p.format==8)
-            wm_cuda_tensor<8,2,false,true><<<blocks,256,0,stream>>>((float *)mix.out,a,w,p,false,(const float *)mix.x);
-        else
-            wm_cuda_tensor<1,2,false,true><<<blocks,256,0,stream>>>((float *)mix.out,a,w,p,false,(const float *)mix.x);
+        auto result=(float *)mix.out;
+        auto norm=(const float *)mix.x;
+        if (p.format==4) wm_tensor_product<4,2,false,true>(stream,blocks,result,a,w,p,false,norm);
+        else if (p.format==8) wm_tensor_product<8,2,false,true>(stream,blocks,result,a,w,p,false,norm);
+        else wm_tensor_product<1,2,false,true>(stream,blocks,result,a,w,p,false,norm);
         return {2};
     } else if (p.format==1 && !p.stride && p.batch>=512 && p.width>=2048 && p.groups>=4096) {
         rc=reserve(d,size_t(p.batch)*p.width*sizeof(uint));
@@ -95,7 +102,17 @@ static Launch wm_project_prompt(Device *d,const wm_op *ops,int count,wm_params p
                wm_wide_projection(p) && (!p.kvBits || p.kvBits==32)) {
         rc=reserve(d,size_t(p.batch)*p.width*sizeof(__half));
         if (rc!=cudaSuccess) return {1,rc};
-        wm_run_half(stream,out,a,w,p,d->l2,d->packed);
+        auto packed=reinterpret_cast<uint4 *>(d->packed);
+        wm_prepare_half<<<dim3((p.width+2047)/2048,p.batch),256,0,stream>>>(packed,a,p);
+        wm_run_half(stream,out,packed,w,p,d->l2);
+        if (count>=2 && p.streams<=1 && ops[1].kind==PROJECT) {
+            const wm_op &next=ops[1];
+            wm_params q=wm_batch(&next,p.position,p.batch);
+            if (wm_share_half(op,next,p,q)) {
+                wm_run_half(stream,(float *)next.out,packed,(const uint *)next.weight,q,d->l2);
+                return {2};
+            }
+        }
     } else if (p.format==WM_NVFP4) {
         // Rounding a calibrated MLP input to FP4 can magnify
         // small changes in the preceding attention projections.
@@ -110,6 +127,27 @@ static Launch wm_project_prompt(Device *d,const wm_op *ops,int count,wm_params p
         wm_run_tensor<1>(stream,out,a,w,p,d->l2);
     }
     return {1};
+}
+
+// Muse's gate scratch is consumed only by its down projection. Pack
+// that input directly when the projection already uses the FP16 path.
+static Launch wm_muse_gate(Device *d,const wm_op *ops,int count,wm_params p) {
+    if (count<2 || ops[1].kind!=PROJECT || !d->tensor || p.batch<48 || p.verify || p.first ||
+        p.width%32 || p.xStep!=p.width || p.yStep!=p.width || p.outStep!=p.width) return {};
+    const wm_op &gate=ops[0], &down=ops[1];
+    if (gate.out!=gate.x || down.x!=gate.out || down.out==gate.out || down.output || down.minPosition)
+        return {};
+    wm_params q=wm_batch(&down,p.position,p.batch);
+    if (q.format!=WM_FRACTIONAL && (q.format!=WM_NVFP4 || d->museFP4(q))) return {};
+    if (q.verify || q.stride || q.batch!=p.batch || q.width!=p.width || q.xStep!=q.width ||
+        q.outStep%8 || (q.kvBits && q.kvBits!=32) || !wm_wide_projection(q)) return {};
+    cudaError_t rc=reserve(d,size_t(p.batch)*p.width*sizeof(__half));
+    if (rc!=cudaSuccess) return {1,rc};
+    auto packed=reinterpret_cast<uint4 *>(d->packed);
+    wm_prepare_half<true><<<dim3((p.width+2047)/2048,p.batch),256,0,d->stream>>>(
+        packed,(const float *)gate.x,p,(const float *)gate.y);
+    wm_run_half(d->stream,(float *)down.out,packed,(const uint *)down.weight,q,d->l2);
+    return {2};
 }
 
 static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_params p,int n) {
@@ -136,7 +174,17 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
         if (!p.verify && (p.format==WM_FRACTIONAL || p.format==4 || p.format==8 || p.format==1 || p.format==WM_NVFP4))
             return wm_project_prompt(d,ops,count,p);
     }
-    if (p.batch<8 && p.format==1 && p.width==8192 && p.groups==4 && !p.stride) {
+    if (p.format==1 && p.batch>=256 && p.width==2048 && !p.first && !p.stride && !p.verify &&
+        (p.groups==32 || p.groups==1)) {
+        dim3 blocks(p.groups==32 ? 4 : 1,(p.batch+7)/8);
+        auto out=(float *)op.out;
+        auto x=(const float *)op.x;
+        auto w=(const uint *)op.weight;
+        if (p.groups==32)
+            wm_cuda_bf_narrow<8,2><<<blocks,dim3(32,4),0,stream>>>(out,x,w,p);
+        else
+            wm_cuda_bf_narrow<1,8><<<blocks,32,0,stream>>>(out,x,w,p);
+    } else if (p.batch<8 && p.format==1 && p.width==8192 && p.groups==4 && !p.stride) {
         wm_cuda_bf_gate<<<dim3(4,p.batch),256,0,stream>>>((float *)op.out,(const float *)op.x,
             (const uint *)op.weight,p);
     } else if (p.batch==2 && p.format==1 && p.width%32==0 && p.groups%4==0) {

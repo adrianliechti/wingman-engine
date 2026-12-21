@@ -12,7 +12,7 @@ WM_KERNEL(wm_dflash_conv) {
 
 // Select the highest 16 unary scores from 512 raw logits or pairs of
 // (token, score). Subsequent passes merge the partition shortlists.
-WM_KERNEL(wm_dflash_top) {
+WM_TOKEN_KERNEL(wm_dflash_top) {
     out+=row*2*p.stride;
     if (p.position==p.origin) {
         for (uint i=lane;i<p.stride;i+=WM_LANES) {

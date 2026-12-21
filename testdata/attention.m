@@ -251,8 +251,19 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
         ops[2].params.verify=1;
         if (wm_fused_prompt_limit(m,ops,3)) exit(1);
         ops[2].params.verify=0;
+        // Force the original softmax and value kernels. Both head
+        // divisors address the same single KV head.
+        ops[1].params.width=0;
+        ops[2].params.headsPerKV=32;
         if (wm_run(m,ops,3,ids,n,pos,ref,bytes,error)) {
             fprintf(stderr,"dense attention reference failed: %s\n",error);
+            exit(1);
+        }
+        ops[1].params.width=width;
+        ops[2].params.headsPerKV=heads;
+        memset(output.contents,0,bytes);
+        if (wm_run(m,ops,3,ids,n,pos,NULL,0,error) || memcmp(ref,output.contents,bytes)) {
+            fprintf(stderr,"prompt attention differs (window %u) %s\n",window,error);
             exit(1);
         }
         memset(output.contents,0,bytes);
@@ -341,21 +352,73 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
 
 // Check complete and partial 64-row tiles against the FP32 projection,
 // including a value-cache write that wraps across the end of the ring.
+static id<MTLBuffer> muse_matrix(WMMetal *m, unsigned format, unsigned elements) {
+    unsigned words=elements/8;
+    id<MTLBuffer> w=buffer(m,words+elements/64+1,false);
+    unsigned *data=w.contents;
+    for (unsigned i=0;i<words;i++) data[i]=next_word();
+    if (format==WM_FRACTIONAL) {
+        // FP16 scale and signed offset for every 256 weights.
+        for (unsigned i=0;i<elements/256;i++) data[words+i]=0xc7801800u+(next_word()&255);
+    } else {
+        for (unsigned i=0;i<elements/64;i++) data[words+i]=0x39393939u+(next_word()&0x03030303u);
+        ((float *)w.contents)[words+elements/64]=0.005f;
+    }
+    return w;
+}
+
+// Compare the two-tile MLP with the same stages separated by a submit.
+// Distinct widths catch swapped gate and down strides.
+static void muse_mlp(WMMetal *m, unsigned format) {
+    @autoreleasepool {
+        const unsigned n=128, h=4096, f=4160;
+        id<MTLBuffer> x=buffer(m,n*h,true), out=buffer(m,n*h,false);
+        id<MTLBuffer> ff=buffer(m,n*f,false), up=buffer(m,n*f,false);
+        id<MTLBuffer> a=muse_matrix(m,format,h*f), b=muse_matrix(m,format,h*f);
+        wm_params p={.width=h,.format=format,.elements=h*f,.xStep=h,.outStep=f,.kvBits=32};
+        wm_op ops[]={
+            {.kind=PROJECT,.groups=f,.out=ff,.x=x,.y=x,.weight=a,.params=p},
+            {.kind=PROJECT,.groups=f,.out=up,.x=x,.y=x,.weight=b,.params=p},
+            {.kind=GATE,.groups=f/32,.out=ff,.x=ff,.y=up,.weight=x,
+             .params={.width=f,.xStep=f,.yStep=f,.outStep=f}},
+            {.kind=PROJECT,.groups=h,.out=out,.x=ff,.y=x,.weight=a,
+             .params={.width=f,.format=format,.elements=h*f,.xStep=f,.outStep=h,.kvBits=32}}
+        };
+        char error[WM_ERROR_SIZE]={0};
+        int tokens[128]={0};
+        size_t bytes=n*h*sizeof(float);
+        float *ref=malloc(bytes);
+        if (wm_run(m,ops,3,tokens,n,0,NULL,0,error) ||
+            wm_run(m,ops+3,1,tokens,n,0,ref,bytes,error)) {
+            fprintf(stderr,"Muse MLP reference failed: %s\n",error);
+            exit(1);
+        }
+        memset(out.contents,0,bytes);
+        memset(ff.contents,0,n*f*sizeof(float));
+        wm_metal_reset_stats(m);
+        if (wm_run(m,ops,4,tokens,n,0,NULL,0,error) || memcmp(ref,out.contents,bytes)) {
+            fprintf(stderr,"Muse MLP format %u differs: %s\n",format,error);
+            exit(1);
+        }
+        int base=format==WM_NVFP4 ? PROJECT_NVFP4 : PROJECT_FRACTIONAL;
+        int pair=format==WM_NVFP4 ? GATE_NVFP4 : GATE_FRACTIONAL;
+        wm_metal_stats stats=wm_metal_reset_stats(m);
+        if (wm_wide_tile(m,base) && wm_wide_tile(m,pair) && stats.dispatches!=3) {
+            fprintf(stderr,"Muse MLP format %u expected 3 dispatches, got %u\n",format,stats.dispatches);
+            exit(1);
+        }
+        free(ref);
+        [x release]; [out release]; [ff release]; [up release]; [a release]; [b release];
+    }
+}
+
+
 static void projection(WMMetal *m, unsigned format, unsigned n, bool ring) {
     @autoreleasepool {
-        const unsigned width=256, rows=n==128 ? 4096 : 512, elements=width*rows, words=elements/8;
+        const unsigned width=256, rows=n==128 ? 4096 : 512, elements=width*rows;
         unsigned slots=ring ? n+7 : n, count=slots*rows;
-        id<MTLBuffer> x=buffer(m,n*width,true), w=buffer(m,words+elements/64+1,false);
+        id<MTLBuffer> x=buffer(m,n*width,true), w=muse_matrix(m,format,elements);
         id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
-        unsigned *data=w.contents;
-        for (unsigned i=0;i<words;i++) data[i]=next_word();
-        if (format==WM_FRACTIONAL) {
-            // FP16 scale and signed offset for every 256 weights.
-            for (unsigned i=0;i<elements/256;i++) data[words+i]=0xc7801800u+(next_word()&255);
-        } else {
-            for (unsigned i=0;i<elements/64;i++) data[words+i]=0x39393939u+(next_word()&0x03030303u);
-            ((float *)w.contents)[words+elements/64]=0.005f;
-        }
         wm_op op={.kind=PROJECT, .groups=rows, .out=ref, .x=x, .y=x, .weight=w,
                   .params={.width=width, .format=format, .elements=elements,
                            .stride=ring ? rows : 0, .xStep=width, .outStep=ring ? 0 : rows,
@@ -371,7 +434,7 @@ static void projection(WMMetal *m, unsigned format, unsigned n, bool ring) {
                 exit(1);
             }
         }
-        if (!ring && format==WM_FRACTIONAL) {
+        if (!ring) {
             // A linear stride forces the generic scatter kernel to
             // process exactly the same inputs with the old K tile.
             id<MTLBuffer> scatter=buffer(m,count,false);
@@ -380,7 +443,7 @@ static void projection(WMMetal *m, unsigned format, unsigned n, bool ring) {
             op.params.outStep=0;
             if (wm_run(m,&op,1,tokens,n,0,NULL,0,error) ||
                 memcmp(scatter.contents,out.contents,count*sizeof(float))) {
-                fprintf(stderr,"fractional projection differs for %u rows: %s\n",n,error);
+                fprintf(stderr,"format %u projection differs for %u rows: %s\n",format,n,error);
                 exit(1);
             }
             [scatter release];
@@ -437,6 +500,148 @@ static void normalization(WMMetal *m, unsigned width, unsigned groups) {
     }
 }
 
+// A full tile followed by a partial tile. Compare with the ordinary
+// projection and mixer submitted as two separate command buffers.
+static void project_streams(WMMetal *m) {
+    @autoreleasepool {
+        enum { n=91, width=256, rows=8192, hidden=2048, elements=rows*width, words=elements/8 };
+        id<MTLBuffer> x=buffer(m,n*width,true), norm=buffer(m,n*rows,true);
+        id<MTLBuffer> w=buffer(m,words+elements/32,false), high=buffer(m,n*rows,false);
+        id<MTLBuffer> ref=buffer(m,n*hidden,false), out=buffer(m,n*hidden,false);
+        unsigned *data=w.contents;
+        for (unsigned i=0;i<words;i++) data[i]=next_word();
+        for (unsigned i=0;i<elements/32;i++) data[words+i]=0xbe003c80u+(next_word()&127);
+        wm_op ops[]={
+            {.kind=PROJECT,.groups=rows,.out=high,.x=x,.y=x,.weight=w,
+             .params={.width=width,.format=4,.elements=elements,.xStep=width,.outStep=rows}},
+            {.kind=Q_MIX_STREAMS,.groups=hidden/32,.out=ref,.x=norm,.y=high,.weight=w,
+             .params={.width=hidden,.stride=4,.outStep=hidden,.xStep=rows,.yStep=rows}}
+        };
+        char error[WM_ERROR_SIZE]={0};
+        int ids[n]={0};
+        for (int i=0;i<2;i++) {
+            if (wm_run(m,ops+i,1,ids,n,5,NULL,0,error)) {
+                fprintf(stderr,"separate stream projection failed %s\n",error);
+                exit(1);
+            }
+        }
+        ops[1].out=out;
+        if (!wm_project_streams(ops,2) || wm_run(m,ops,2,ids,n,5,NULL,0,error) ||
+            memcmp(out.contents,ref.contents,out.length)) {
+            fprintf(stderr,"fused stream projection differs %s\n",error);
+            exit(1);
+        }
+        [x release]; [norm release]; [w release]; [high release]; [ref release]; [out release];
+    }
+}
+
+// The lexical convolution uses three interleaved sequences. Compare
+// every output and all nine ring entries through irregular chunk ends.
+static void convolution(WMMetal *m) {
+    @autoreleasepool {
+        enum { width=131, rows=47, state=width*rows, count=state+9*width };
+        id<MTLBuffer> x=buffer(m,state,true), taps=buffer(m,4*width,true);
+        id<MTLBuffer> out=buffer(m,count,true), ref=buffer(m,count,false);
+        memcpy(ref.contents,out.contents,out.length);
+        wm_op op={.kind=Q_CONV,.groups=32,.x=x,.y=taps,.weight=taps,
+                  .params={.width=width,.stride=3,.xStep=width,.outStep=width,.state=state}};
+        unsigned flags=m->flags, pos=0;
+        int ids[rows]={0}, batches[]={24,25,25,26,rows};
+        char error[WM_ERROR_SIZE]={0};
+        for (unsigned j=0;j<sizeof(batches)/sizeof(*batches);j++) {
+            for (unsigned pass=0;pass<2;pass++) {
+                m->flags=pass ? flags : flags & ~WM_ATTN;
+                op.out=pass ? out : ref;
+                if (wm_run(m,&op,1,ids,batches[j],pos,NULL,0,error)) {
+                    fprintf(stderr,"convolution failed %s\n",error);
+                    exit(1);
+                }
+            }
+            if (memcmp(ref.contents,out.contents,out.length)) {
+                fprintf(stderr,"convolution differs at position %u batch %d\n",pos,batches[j]);
+                exit(1);
+            }
+            pos+=batches[j];
+        }
+        [x release]; [taps release]; [out release]; [ref release];
+    }
+}
+
+// Check both destinations. The next mixer consumes the normalized
+// output while later layers still read the updated residual.
+static void inject_norm(WMMetal *m) {
+    @autoreleasepool {
+        enum { batch=17, width=2048, pitch=width*4, count=pitch*batch };
+        id<MTLBuffer> input=buffer(m,batch*width,true), gates=buffer(m,batch*4,true);
+        id<MTLBuffer> gain=buffer(m,pitch,true), residual=buffer(m,count,true), copy=buffer(m,count,false);
+        id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
+        memcpy(copy.contents,residual.contents,residual.length);
+        wm_op ops[]={
+            {.kind=Q_INJECT,.groups=4,.out=copy,.x=input,.y=gates,.weight=gain,
+             .params={.width=width,.stride=4,.outStep=pitch,.xStep=width,.yStep=4}},
+            {.kind=Q_RMS,.groups=4,.out=ref,.x=copy,.y=gain,.weight=gain,
+             .params={.width=width,.outStep=pitch,.xStep=pitch,.eps=1e-5f}}
+        };
+        char error[WM_ERROR_SIZE]={0};
+        int ids[batch]={0};
+        for (int i=0;i<2;i++) {
+            if (wm_run(m,ops+i,1,ids,batch,11,NULL,0,error)) {
+                fprintf(stderr,"separate injection and normalization failed %s\n",error);
+                exit(1);
+            }
+        }
+        ops[0].out=ops[1].x=residual;
+        ops[1].out=out;
+        if (!wm_inject_norm(ops,2) || wm_run(m,ops,2,ids,batch,11,NULL,0,error) ||
+            memcmp(out.contents,ref.contents,out.length) || memcmp(copy.contents,residual.contents,copy.length)) {
+            fprintf(stderr,"fused injection and normalization differ %s\n",error);
+            exit(1);
+        }
+        [input release]; [gates release]; [gain release]; [residual release];
+        [copy release]; [out release]; [ref release];
+    }
+}
+
+// Compare paired columns with the single-column SIMD kernel, including
+// the last state for a subsequent call at a nonzero prompt position.
+static void delta_pair(WMMetal *m, bool mistral) {
+    @autoreleasepool {
+        enum { batch=35, width=128, groups=512, state=batch*groups, count=state+width*groups };
+        unsigned heads=mistral ? groups/64 : groups/width;
+        unsigned stride=mistral ? 64 : 256;
+        unsigned xp=mistral ? heads*width*4+groups*3 : 2*stride+groups;
+        unsigned gates=mistral ? 3*heads : heads;
+        id<MTLBuffer> x=buffer(m,batch*xp,true), decay=buffer(m,batch*heads,true), beta=buffer(m,batch*gates,true);
+        id<MTLBuffer> out=buffer(m,count,true), ref=buffer(m,count,false);
+        for (unsigned i=0;i<batch*xp;i++) ((float *)x.contents)[i]*=0.0625f;
+        wm_op op={.kind=mistral ? M_GDP : Q_DELTA,.groups=groups,.out=ref,.x=x,.y=decay,.weight=beta,
+                  .params={.width=width,.headsPerKV=mistral ? 3 : 2,.stride=stride,.state=state,
+                           .xStep=xp,.yStep=heads,.wStep=gates,.outStep=groups}};
+        int ids[batch]={0};
+        char error[WM_ERROR_SIZE]={0};
+        for (unsigned pos=0;pos<=batch;pos+=batch) {
+            memcpy(ref.contents,out.contents,out.length);
+            op.out=ref;
+            wm_params p=wm_batch(&op,pos,batch);
+            WMGrid g=wm_grid(&op,p);
+            if (!mistral) g.kernel=DELTA128;
+            id<MTLCommandBuffer> cb=[m->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+            wm_encode(m,enc,g,p);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            op.out=out;
+            if (cb.status!=MTLCommandBufferStatusCompleted || wm_run(m,&op,1,ids,batch,pos,NULL,0,error) ||
+                memcmp(ref.contents,out.contents,out.length)) {
+                fprintf(stderr,"%s paired columns differ at %u %s\n",mistral ? "Mistral" : "Qwen",pos,error);
+                exit(1);
+            }
+        }
+        [x release]; [decay release]; [beta release]; [out release]; [ref release];
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         NSMutableString *source = [NSMutableString string];
@@ -489,15 +694,24 @@ int main(void) {
         sliced_attention(m,0,39);
         sliced_attention(m,113,32);
         sliced_attention(m,113,67);
+        muse_mlp(m,WM_FRACTIONAL);
+        muse_mlp(m,WM_NVFP4);
         projection(m,WM_FRACTIONAL,64,false);
         projection(m,WM_FRACTIONAL,117,false);
         projection(m,WM_FRACTIONAL,128,false);
         projection(m,WM_FRACTIONAL,67,true);
         projection(m,WM_NVFP4,64,false);
+        projection(m,WM_NVFP4,117,false);
+        projection(m,WM_NVFP4,128,false);
         projection(m,WM_NVFP4,67,true);
         normalization(m,2048,4);
         normalization(m,3072,1);
         normalization(m,6656,1);
+        convolution(m);
+        project_streams(m);
+        inject_norm(m);
+        delta_pair(m,false);
+        delta_pair(m,true);
         // Aborted model opens release buffers before closing the device
         // and unmapping the cache, without submitting a first command.
         size_t bytes=16*getpagesize();

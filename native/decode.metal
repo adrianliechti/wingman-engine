@@ -144,28 +144,56 @@ kernel void wm_project_mix4(
     }
 }
 
-// One recurrent state column per SIMD group. A lane keeps exactly four
-// adjacent elements in registers through all the tokens in this chunk.
+// A prompt SIMD group shares the query, key and gates across two
+// state columns. Keep one column per group for short decode batches.
+template<uint Columns>
+inline void wm_delta_columns(device float *out, device const float *x, device const float *decay,
+                             device const float *beta, constant wm_params &p, uint row, uint lane) {
+    uint h=row/128, q=(h/p.headsPerKV)*32+lane;
+    device float4 *state=reinterpret_cast<device float4 *>(out+p.state)+row*32+lane;
+    float4 v[Columns];
+    for (uint i=0;i<Columns;i++) v[i]=p.position==0 ? float4(0) : state[i*32];
+    for (uint t=0;t<p.batch;t++) {
+        device const float *input=x+t*p.xStep;
+        device const float4 *in4=reinterpret_cast<device const float4 *>(input);
+        float4 key=in4[p.stride/4+q], query=in4[q];
+        float a=decay[t*p.yStep+h], b=wm_sigmoid(beta[t*p.wStep+h]);
+        for (uint i=0;i<Columns;i++) {
+            v[i]*=a;
+            float delta=(input[2*p.stride+row+i]-simd_sum(dot(v[i],key)))*b;
+            v[i]+=key*delta;
+            if (p.undo && t+1<p.batch) state[i*32+(t+1)*p.undo/4]=v[i];
+            float value=simd_sum(dot(v[i],query));
+            if (!lane) out[t*p.outStep+row+i]=value*rsqrt(128.0f);
+        }
+    }
+    for (uint i=0;i<Columns;i++) state[i*32]=v[i];
+}
+
 kernel void wm_delta128(
     device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
     device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
     constant wm_params &p [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
-    uint h=row/128, q=(h/p.headsPerKV)*32+lane;
-    device float4 *state=reinterpret_cast<device float4 *>(out+p.state)+row*32+lane;
-    float4 v=p.position==0 ? float4(0) : *state;
-    for (uint t=0;t<p.batch;t++) {
-        device const float *input=x+t*p.xStep;
-        device const float4 *in4=reinterpret_cast<device const float4 *>(input);
-        float4 key=in4[p.stride/4+q];
-        v*=decay[t*p.yStep+h];
-        float delta=(input[2*p.stride+row]-simd_sum(dot(v,key)))*wm_sigmoid(beta[t*p.wStep+h]);
-        v+=key*delta;
-        if (p.undo && t+1<p.batch) state[(t+1)*p.undo/4]=v;
-        float value=simd_sum(dot(v,in4[q]));
-        if (!lane) out[t*p.outStep+row]=value*rsqrt(128.0f);
-    }
-    *state=v;
+    wm_delta_columns<1>(out,x,decay,beta,p,row,lane);
+}
+
+kernel void wm_delta_pair(
+    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],
+    uint pair [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    wm_delta_columns<2>(out,x,decay,beta,p,pair*2,lane);
+}
+
+// Mistral has 64 output columns per head and three updates per token.
+// Two adjacent columns can reuse all three keys, gates and the query.
+kernel void wm_m_gdp_pair(
+    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],
+    uint pair [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    wm_scan128<3,2>(out,x,decay,beta,p,pair/32,2*(pair%32),2*p.groups,lane);
 }
 
 // Each SIMD group streams one contiguous 128-element window of V. All
@@ -196,6 +224,20 @@ kernel void wm_mix_values(
 // Stage each row cooperatively, keeping the original 32 partial sums and
 // reduction order. The scale follows the row in threadgroup memory.
 template<uint Width>
+inline float wm_row_scale(threadgroup float *v,ushort tid,float eps) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid<32) {
+        float ss=0;
+        #pragma unroll 16
+        for (uint j=tid;j<Width;j+=32) ss+=v[j]*v[j];
+        float scale=1.0f/sqrt(wm_sum(ss)/float(Width)+eps);
+        if (!tid) v[Width]=scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return v[Width];
+}
+
+template<uint Width>
 inline void wm_parallel_rms(device float *out,device const float *x,device const float *gain,constant wm_params &p,
                             uint2 group,ushort tid,threadgroup float *v) {
     uint offset=group.x*Width;
@@ -203,19 +245,27 @@ inline void wm_parallel_rms(device float *out,device const float *x,device const
     x+=t*p.xStep+offset;out+=t*p.outStep+offset;
     #pragma unroll
     for (uint i=tid;i<Width;i+=512) v[i]=x[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid<32) {
-        float ss=0;
-        #pragma unroll 16
-        for (uint j=tid;j<Width;j+=32) ss+=v[j]*v[j];
-        float scale=1.0f/sqrt(wm_sum(ss)/float(Width)+p.eps);
-        if (!tid) v[Width]=scale;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv=v[Width];
+    float inv=wm_row_scale<Width>(v,tid,p.eps);
     #pragma unroll
     for (uint i=tid;i<Width;i+=512)
         out[i]=v[i]*inv*(p.headsPerKV==1 ? 1.0f : p.headsPerKV==2 ? gain[t*p.yStep+offset+i] : 1.0f+gain[t*p.yStep+offset+i]);
+}
+
+// Stage the updated stream once for the residual and its normalization.
+kernel void wm_inject_rms(
+    device float *residual [[buffer(0)]],device const float *x [[buffer(1)]],
+    device const float *gates [[buffer(2)]],device const float *gain [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],device float *out [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float v[2049];
+    uint t=group.y, offset=group.x*2048, base=t*p.outStep+offset;
+    float gate=2.0f*wm_sigmoid(gates[t*p.yStep+group.x]/4.0f);
+    #pragma unroll
+    for (uint i=tid;i<2048;i+=512)
+        v[i]=residual[base+i]=residual[base+i]+gate*x[t*p.xStep+i];
+    float inv=wm_row_scale<2048>(v,tid,p.eps);
+    #pragma unroll
+    for (uint i=tid;i<2048;i+=512) out[base+i]=v[i]*inv*(1.0f+gain[offset+i]);
 }
 
 kernel void wm_rms_wide(

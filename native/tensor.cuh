@@ -84,13 +84,21 @@ __device__ __forceinline__ void wm_mma_bf(float *v,uint a,uint b,uint c,uint d,u
 // Wide layers reuse each input row across many output tiles. Round
 // to FP16 once, grouping 32-column strips so each warp reads adjacent
 // token rows in one contiguous span. The stream reuses the same workspace.
-__global__ void wm_prepare_half(uint4 *packed,const float *x,wm_params p) {
+template<bool Gate=false>
+__global__ void wm_prepare_half(uint4 *packed,const float *x,wm_params p,const float *up=nullptr) {
     uint t=blockIdx.y, j=blockIdx.x*256+threadIdx.x;
     if (j>=p.width/8) return;
     auto v=reinterpret_cast<const float2 *>(x+t*p.xStep+j*8);
     uint4 value;
     #pragma unroll
-    for (int i=0;i<4;i++) reinterpret_cast<__half2 *>(&value)[i]=__float22half2_rn(v[i]);
+    for (int i=0;i<4;i++) {
+        float2 a=v[i];
+        if (Gate) {
+            float2 b=reinterpret_cast<const float2 *>(up+t*p.yStep+j*8)[i];
+            a=make_float2(wm_gate_value(a.x,b.x),wm_gate_value(a.y,b.y));
+        }
+        reinterpret_cast<__half2 *>(&value)[i]=__float22half2_rn(a);
+    }
     packed[(j/4)*p.batch*4+4*t+j%4]=value;
 }
 
@@ -119,8 +127,9 @@ using wm_tensor_input=typename std::conditional<Half,uint4,float>::type;
 // Blocks share a 64x32 or 128x64 weight/token tile. Each warp handles
 // 32 output rows. The smaller shape keeps more SMs busy on narrow
 // projections. Only partial and wrapping tiles need a scratch store.
-template<int Format,int Parts,bool Half=false,bool Mix=false>
-__global__ void wm_cuda_tensor(float *out,const wm_tensor_input<Half> *x,const uint *w,wm_params p,bool reuse,const float *norm=nullptr) {
+template<int Format,int Parts,bool Half=false,bool Mix=false,bool LowLow=false>
+__global__ void wm_cuda_tensor(float *__restrict__ out,const wm_tensor_input<Half> *__restrict__ x,
+                               const uint *__restrict__ w,wm_params p,bool reuse,const float *norm=nullptr) {
 #if __CUDA_ARCH__ >= 800
     static_assert(!Half || Format==WM_FRACTIONAL || Format==WM_NVFP4 || Format==4 || Format==8,
                   "single-plane FP16 requires packed weights");
@@ -193,9 +202,7 @@ __global__ void wm_cuda_tensor(float *out,const wm_tensor_input<Half> *x,const u
                     if (!Half) wmma::mma_sync(c[i][j],lo,wt[j],c[i][j]);
                     if (Split) {
                         wmma::mma_sync(c[i][j],hi,resid[j],c[i][j]);
-                        // A rounding boundary in INT4 KV can change a full
-                        // attention row. Keep the low-low term in this case.
-                        if (p.kvBits==4) wmma::mma_sync(c[i][j],lo,resid[j],c[i][j]);
+                        if (LowLow) wmma::mma_sync(c[i][j],lo,resid[j],c[i][j]);
                     }
                 }
             }
@@ -262,6 +269,19 @@ static inline bool wm_wide_projection(wm_params p) {
     return p.batch>=48 && p.groups%128==0 && p.groups>=512;
 }
 
+// Only INT4 KV requires the product of the two residual planes. Rounding
+// across a code boundary there can change a full attention row. Choose
+// the accumulation order once, outside the inner matrix loop.
+template<int Format,int Parts,bool Half=false,bool Mix=false>
+static void wm_tensor_product(cudaStream_t stream,dim3 grid,float *out,const wm_tensor_input<Half> *x,
+                              const uint *w,wm_params p,bool reuse,const float *norm=nullptr) {
+    constexpr uint Threads=128*Parts;
+    if (!Half && Format!=1 && p.kvBits==4)
+        wm_cuda_tensor<Format,Parts,Half,Mix,true><<<grid,Threads,0,stream>>>(out,x,w,p,reuse,norm);
+    else
+        wm_cuda_tensor<Format,Parts,Half,Mix><<<grid,Threads,0,stream>>>(out,x,w,p,reuse,norm);
+}
+
 template<int Format,bool Half=false>
 static void wm_run_tensor(cudaStream_t stream,float *out,const wm_tensor_input<Half> *x,const uint *w,wm_params p,int l2) {
     // When the weights exceed L2, schedule adjacent token tiles together
@@ -272,8 +292,8 @@ static void wm_run_tensor(cudaStream_t stream,float *out,const wm_tensor_input<H
     uint tokens=wide ? 64 : 32;
     uint nt=(p.batch+tokens-1)/tokens, nr=p.groups/(2*tokens);
     dim3 blocks=reuse ? dim3(nt,nr) : dim3(nr,nt);
-    if (wide) wm_cuda_tensor<Format,2,Half><<<blocks,256,0,stream>>>(out,x,w,p,reuse);
-    else wm_cuda_tensor<Format,1,Half><<<blocks,128,0,stream>>>(out,x,w,p,reuse);
+    if (wide) wm_tensor_product<Format,2,Half>(stream,blocks,out,x,w,p,reuse);
+    else wm_tensor_product<Format,1,Half>(stream,blocks,out,x,w,p,reuse);
 }
 
 // Each warp multiplies 64 output rows by 32 BF16 or 64 FP16
@@ -287,9 +307,9 @@ __global__ void wm_projection_tile(float *out,const uint4 *x,const uint *w,wm_pa
     uint g=threadIdx.x/4, l=threadIdx.x%4;
     uint t=blockIdx.x*Tokens, row=blockIdx.y*64;
     float acc[4][Tokens/8][4]={};
-    // Overlap the loads and unpacking of four 32-channel strips for
-    // Muse INT4. Each strip still accumulates in the same order.
-    constexpr int Unroll=Format==WM_FRACTIONAL ? 4 : 1;
+    // Overlap the loads and unpacking of four 32-channel INT4 strips.
+    // Each strip still accumulates in the same order.
+    constexpr int Unroll=Format==4 || Format==WM_FRACTIONAL ? 4 : 1;
     #pragma unroll Unroll
     for (uint k=0;k<p.width;k+=32) {
         uint4 weight[8];
@@ -365,9 +385,7 @@ static void wm_run_packed_half(cudaStream_t stream,float *out,const uint4 *packe
     wm_run_tensor<Format,true>(stream,out,packed,w,p,l2);
 }
 
-static void wm_run_half(cudaStream_t stream,float *out,const float *x,const uint *w,wm_params p,int l2,uint *scratch) {
-    auto packed=reinterpret_cast<uint4 *>(scratch);
-    wm_prepare_half<<<dim3((p.width+2047)/2048,p.batch),256,0,stream>>>(packed,x,p);
+static void wm_run_half(cudaStream_t stream,float *out,const uint4 *packed,const uint *w,wm_params p,int l2) {
     switch (p.format) {
         case 4: return wm_run_packed_half<4>(stream,out,packed,w,p,l2);
         case 8: return wm_run_packed_half<8>(stream,out,packed,w,p,l2);

@@ -139,6 +139,40 @@ static void wm_run_mv(cudaStream_t stream, const wm_op &op, wm_params p) {
         wm_cuda_mv<Format,8><<<dim3(p.groups/4,(p.batch+7)/8),threads,0,stream>>>(out,x,w,p);
 }
 
+// The Qwen decay, beta and shared-expert gates are too narrow for the
+// 64-row tensor tiles. Reuse both sides of the dot product in registers
+// without changing the 32 partial sums or their FP32 reduction order.
+template<int Rows,int Tokens>
+__global__ void wm_cuda_bf_narrow(float *__restrict__ out,const float *__restrict__ x,
+                                  const uint *__restrict__ w,wm_params p) {
+    uint lane=threadIdx.x, row=blockIdx.x*Rows;
+    uint first=(blockIdx.y*blockDim.y+threadIdx.y)*Tokens;
+    if (first>=p.batch) return;
+    float acc[Rows][Tokens]={};
+    w+=row*1024+lane/2;
+    #pragma unroll 16
+    for (uint k=0;k<2048;k+=32) {
+        float a[Tokens];
+        #pragma unroll
+        for (uint t=0;t<Tokens;t++) a[t]=x[min(first+t,p.batch-1)*p.xStep+k+lane];
+        #pragma unroll
+        for (uint j=0;j<Rows;j++) {
+            uint pair=w[j*1024+k/2];
+            float v=wm_float(lane%2 ? pair&0xffff0000u : pair<<16);
+            #pragma unroll
+            for (uint t=0;t<Tokens;t++) acc[j][t]+=a[t]*v;
+        }
+    }
+    #pragma unroll
+    for (uint j=0;j<Rows;j++) {
+        #pragma unroll
+        for (uint t=0;t<Tokens;t++) {
+            float total=wm_sum(acc[j][t]);
+            if (!lane && first+t<p.batch) out[(first+t)*p.outStep+row+j]=total;
+        }
+    }
+}
+
 // The Mistral dense stack and output head are BF16. Read each weight
 // once for the two verification rows, retaining the decoder's order.
 __global__ void wm_cuda_bf_pair(float *out,const float *x,const uint *w,wm_params p) {
@@ -160,6 +194,18 @@ __global__ void wm_cuda_bf_pair(float *out,const float *x,const uint *w,wm_param
     }
 }
 
+template<int Unroll>
+__device__ __forceinline__ float wm_gate_sum(const float *input,const uint *words,uint lane) {
+    float acc=0;
+    #pragma unroll Unroll
+    for (int i=0;i<8192;i+=32) {
+        uint pair=words[i/2+lane/2];
+        float v=wm_float(lane%2 ? pair&0xffff0000u : pair<<16);
+        acc+=input[i+lane]*v;
+    }
+    return wm_sum(acc);
+}
+
 // Four BF16 gate outputs alone cannot fill a device. Cooperatively load
 // each row, then leave the accumulation in its original warp order.
 __global__ void wm_cuda_bf_gate(float *out,const float *x,const uint *w,wm_params p) {
@@ -176,13 +222,6 @@ __global__ void wm_cuda_bf_gate(float *out,const float *x,const uint *w,wm_param
         words[i+tid]=w[i+tid];
     __syncthreads();
     if (tid>=32) return;
-    float acc=0;
-    #pragma unroll 16
-    for (int i=0;i<8192;i+=32) {
-        uint pair=words[i/2+tid/2];
-        float v=wm_float(tid%2 ? pair&0xffff0000u : pair<<16);
-        acc+=input[i+tid]*v;
-    }
-    acc=wm_sum(acc);
+    float acc=wm_gate_sum<16>(input,words,tid);
     if (!tid) out[token*p.outStep+row]=acc;
 }

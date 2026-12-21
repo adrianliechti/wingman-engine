@@ -34,15 +34,35 @@ func (w *Weight) Close() {
 	}
 }
 func (w *Weight) Mapped() bool { return w.mapping != nil }
+
+type loadMode uint8
+
+const (
+	copyWeight loadMode = iota
+	preferMapping
+	mappingOnly
+)
+
 func (t Tensor) Load(bits int, cache string) (*Weight, error) {
-	return t.load(bits, cache, false)
+	return t.load(bits, cache, copyWeight)
 }
 
 // LoadMapped shares packed cache pages with the OS for large matrices.
 func (t Tensor) LoadMapped(bits int, cache string) (*Weight, error) {
-	return t.load(bits, cache, true)
+	return t.load(bits, cache, preferMapping)
 }
-func (t Tensor) load(bits int, cache string, mapped bool) (*Weight, error) {
+
+// MapCached validates an existing pack for read-ahead. On a miss the
+// caller can still use LoadMapped to read or build it in the usual order.
+func (t Tensor) MapCached(bits int, cache string) *Weight {
+	if cache == "" || !t.Packed(bits) {
+		return nil
+	}
+	w, _ := t.load(bits, cache, mappingOnly)
+	return w
+}
+
+func (t Tensor) load(bits int, cache string, mode loadMode) (*Weight, error) {
 	if !t.Float() || len(t.Shape) < 1 || len(t.Shape) > 3 || t.Size <= 0 {
 		return nil, fmt.Errorf("unsupported weight %s %v", t.DType, t.Shape)
 	}
@@ -85,9 +105,12 @@ func (t Tensor) load(bits int, cache string, mapped bool) (*Weight, error) {
 				}
 			}
 		}
-		if mapped && w.mapCache(readPath, size) {
+		if mode != copyWeight && w.mapCache(readPath, size) {
 			return w, nil
 		}
+	}
+	if mode == mappingOnly {
+		return nil, nil
 	}
 	w.Data = make([]byte, size)
 	if readPath != "" && w.readCache(readPath) {
@@ -100,7 +123,7 @@ func (t Tensor) load(bits int, cache string, mapped bool) (*Weight, error) {
 		if err = w.writeCache(path); err != nil {
 			return nil, err
 		}
-		if mapped {
+		if mode == preferMapping {
 			w.mapCache(path, size)
 		}
 	}
@@ -124,7 +147,7 @@ func (t Tensor) cachePath(cache string, bits int, abs string) string {
 func (w *Weight) convert(src io.ReaderAt, groups int) error {
 	nval := w.groupSize()
 	size := int(width(w.DType)) * nval
-	workers := min(6, runtime.GOMAXPROCS(0), 1+groups/32768)
+	workers := min(6, 1+groups/32768)
 	convert := func(start, end int) error {
 		buf := make([]byte, min(end-start, 4096)*size)
 		for i := start; i < end; {
@@ -143,14 +166,21 @@ func (w *Weight) convert(src io.ReaderAt, groups int) error {
 		}
 		return nil
 	}
+	return parallelRanges(groups, workers, convert)
+}
+
+// Wait for every range before the caller can close the source files
+// or reuse the destination, including when a read failed.
+func parallelRanges(n, workers int, run func(start, end int) error) error {
+	workers = min(workers, runtime.GOMAXPROCS(0))
 	if workers == 1 {
-		return convert(0, groups)
+		return run(0, n)
 	}
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
 	for k := range workers {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs[k] = convert(groups*k/workers, groups*(k+1)/workers) }()
+		go func() { defer wg.Done(); errs[k] = run(n*k/workers, n*(k+1)/workers) }()
 	}
 	wg.Wait()
 	for _, err := range errs {

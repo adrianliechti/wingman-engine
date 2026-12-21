@@ -473,9 +473,19 @@ static void matrixSelection() {
         wm_cuda_index<Blocks><<<dim3((n+7)/8,batch/4),dim3(32,8)>>>(scores,q,k,w,p);
         wm_cuda_select<Blocks,true><<<batch,256>>>(reference,scores,select);
         check(cudaMemset(scores,0,batch*groups*sizeof(float)));
-        wm_index_prompt<Blocks>(nullptr,scores,q,k,w,p,n,(uint *)scratch,24<<20);
-        wm_cuda_select<Blocks,true><<<batch,256>>>(list,scores,select);
+        const uint2 *cutoffs=wm_index_prompt<Blocks>(nullptr,scores,q,k,w,p,n,(uint *)scratch,24<<20);
+        wm_cuda_select<Blocks,true><<<batch,256>>>(list,scores,select,cutoffs);
         check(cudaDeviceSynchronize());
+        // The all-zero query ties every candidate and must exceed the
+        // shared shortlist. Other rows should exercise the fast path.
+        if (pos==16373 && cutoffs[0].y) {
+            std::fprintf(stderr,"expected a full cutoff scan for all tied scores\n");
+            std::exit(1);
+        }
+        if (pos==limit-batch && std::none_of(cutoffs,cutoffs+batch,[](uint2 c){return c.y!=0;})) {
+            std::fprintf(stderr,"expected at least one shared cutoff\n");
+            std::exit(1);
+        }
         for (uint t=0;t<batch;t++) {
             uint count=(pos+t+1)/ratio;
             if (!Blocks && count<=top) continue;
@@ -485,6 +495,36 @@ static void matrixSelection() {
                         Blocks,pos+t,i,list[t*pitch+i],reference[t*pitch+i]);
                     std::exit(1);
                 }
+            }
+        }
+    }
+    if (!Blocks) {
+        // Isolate head order and rounding before refinement. One nonzero
+        // BF16 input per row makes the individual dot products exact.
+        constexpr uint rows=8, keys=67;
+        std::fill(q,q+rows*512,0.f);
+        std::fill(k,k+keys*128,0.f);
+        for (uint i=0;i<keys;i++) k[128*i]=(int(i%19)-3)*0.125f;
+        for (uint i=0;i<rows*4;i++) {
+            q[128*i]=(i+1)*0.25f;
+            w[i]=((i%3) ? -1.f : 1.f)/(i+3.f);
+        }
+        wm_params p={};
+        p.batch=rows; p.position=keys-rows; p.stride=4; p.outStep=keys; p.wStep=4;
+        auto packed=reinterpret_cast<uint4 *>(scratch);
+        auto bounds=scratch+(rows*4+keys)*128;
+        wm_index_pack<<<256,dim3(32,8)>>>(packed,bounds,q,k,rows*4,keys);
+        wm_index_matrix<false><<<dim3(1,2),dim3(32,4)>>>(scores,packed,packed+rows*4*32,w,p);
+        check(cudaDeviceSynchronize());
+        for (uint t=0;t<rows;t++) for (uint i=0;i<=p.position+t;i++) {
+            volatile float v[4];
+            for (uint h=0;h<4;h++) {
+                uint j=t*4+h;
+                v[h]=std::max(0.f,q[128*j]*k[128*i])*w[j];
+            }
+            if (scores[t*keys+i]!=(v[0]+v[1])+(v[2]+v[3])) {
+                std::fprintf(stderr,"Mistral head reduction differs at query %u key %u\n",t,i);
+                std::exit(1);
             }
         }
     }

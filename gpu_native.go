@@ -89,6 +89,7 @@ type nativeGPU struct {
 	kv                  []kvStorage
 	kvRows, kvLimit     int
 	commands            []C.wm_op
+	historyOps, minTail int
 	logits              []float32
 	table               graph.Table
 	mapped              []*checkpoint.Weight
@@ -314,6 +315,9 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 			b.tokens[j] = C.int(id)
 		}
 		ops := commands
+		if prompt && b.historyOps > 0 && len(ids)-i-n >= b.minTail {
+			ops = ops[:b.historyOps]
+		}
 		if prompt && b.media.rows[pos+i] != nil {
 			// Replace the lookup while keeping the actual placeholder IDs
 			// for Qwen's n-gram history. Every residual stream starts alike.
@@ -327,7 +331,7 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 			if C.wm_write(first.out, (*C.float)(&rows[0]), C.size_t(4*len(rows))) != 0 {
 				return nil, errors.New("vision embedding upload failed")
 			}
-			ops = commands[1:]
+			ops = ops[1:]
 			if b.inkling {
 				ops = ops[1:]
 			}
@@ -387,6 +391,59 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 		i, n = first, nextSize
 	}
 	return scores, nil
+}
+
+// Validate large cached matrices while earlier ones are being uploaded.
+// Only the binding thread converts uncached weights or calls the GPU.
+type mappedWeights struct {
+	opt       Options
+	remaining []*graph.Buffer
+	pending   map[*graph.Buffer]<-chan *checkpoint.Weight
+}
+
+func prefetchWeights(buffers []*graph.Buffer, opt Options) *mappedWeights {
+	r := &mappedWeights{opt: opt, remaining: buffers, pending: make(map[*graph.Buffer]<-chan *checkpoint.Weight)}
+	r.advance()
+	return r
+}
+
+func (r *mappedWeights) advance() {
+	dir := r.opt.CacheDir
+	limit := min(8, runtime.GOMAXPROCS(0))
+	for dir != "" && len(r.pending) < limit && len(r.remaining) > 0 {
+		v := r.remaining[0]
+		r.remaining = r.remaining[1:]
+		bits := v.Bits(r.opt.Bits, r.opt.ExpertBits)
+		if v.Packed != nil || v.Tensor.Size < 16<<20 || !v.Tensor.Packed(bits) {
+			continue
+		}
+		t := weightTensor(v, r.opt)
+		ready := make(chan *checkpoint.Weight, 1)
+		r.pending[v] = ready
+		go func() { ready <- t.MapCached(bits, dir) }()
+	}
+}
+
+func (r *mappedWeights) load(v *graph.Buffer) (*checkpoint.Weight, []float32, error) {
+	if ready := r.pending[v]; ready != nil {
+		w := <-ready
+		delete(r.pending, v)
+		r.advance()
+		if w != nil {
+			return w, nil, nil
+		}
+	}
+	return loadBuffer(v, r.opt)
+}
+
+// Failed opens must also join the readers and release unused mappings.
+func (r *mappedWeights) close() {
+	for _, ready := range r.pending {
+		if w := <-ready; w != nil {
+			w.Close()
+		}
+	}
+	clear(r.pending)
 }
 
 func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
@@ -516,6 +573,7 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 	}
 	b.tokens = make([]C.int, batch)
 	step := p.Pitches()
+	b.historyOps, b.minTail = p.PrefillPrefix(step)
 	views := p.RecurrentViews(batch)
 	// Plan temporary rows before allocating device memory. Histories,
 	// lexical uploads and the vocabulary output have separate lifetimes.
@@ -544,6 +602,9 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 			return err
 		}
 	}
+	var upload []byte
+	weights := prefetchWeights(p.Buffers, opt)
+	defer weights.close()
 	bound := map[*graph.Buffer]deviceWeight{}
 	formats := map[string]int{"BF16": 1, "F16": 2, checkpoint.FractionalType: C.WM_FRACTIONAL, checkpoint.MXFP4Type: C.WM_MXFP4, checkpoint.NVFP4Type: C.WM_NVFP4, checkpoint.ExpertNVFP4Type: C.WM_EXPERT_NVFP4, checkpoint.MXFP8Type: C.WM_MXFP8}
 	for _, v := range p.Buffers {
@@ -616,8 +677,21 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 		format := 0
 		var q4Group64 C.uint
 		var mapped *checkpoint.Weight
-		if v.Name != "" {
-			w, vec, err := loadBuffer(v, opt)
+		if v.Packed != nil {
+			// Metal fills its buffers directly above. CUDA and the scalar
+			// backend finish copying before wm_buffer returns, so one host
+			// buffer is enough for every packed matrix and expert bank.
+			size = v.Packed.Size()
+			if len(upload) < size {
+				upload = make([]byte, size)
+			}
+			if err := v.Packed.LoadInto(upload[:size]); err != nil {
+				return fmt.Errorf("%s: %w", v.Name, err)
+			}
+			data = unsafe.Pointer(&upload[0])
+			format = formats[v.Packed.Format()]
+		} else if v.Name != "" {
+			w, vec, err := weights.load(v)
 			if err != nil {
 				return err
 			}
@@ -717,7 +791,8 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 		params.outStep, params.xStep = C.uint(step[op.Dst]), C.uint(step[op.X])
 		params.yStep, params.wStep = C.uint(step[op.Y]), C.uint(step[op.W])
 		params.state = C.uint(views[op.Dst].Offset)
-		cmd := C.wm_op{kind: kind, groups: C.uint(op.Groups), out: bound[op.Dst].ptr, x: bound[op.X].ptr, y: bound[op.Y].ptr, weight: w.ptr, params: params}
+		cmd := C.wm_op{kind: kind, groups: C.uint(op.Groups), minPosition: C.uint(op.MinPosition),
+			out: bound[op.Dst].ptr, x: bound[op.X].ptr, y: bound[op.Y].ptr, weight: w.ptr, params: params}
 		switch kind {
 		case C.ADD, C.GATE, C.M_SQRELU, C.Q_SILU, C.Q_MIX_STREAMS, C.Q_SHARED, C.TAP, C.HISTORY, C.DFLASH_CONV:
 			cmd.groups = C.uint((op.Width + 31) / 32)

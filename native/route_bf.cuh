@@ -57,18 +57,25 @@ __device__ __forceinline__ uint2 wm_bf_exchange(float a,float b,bool odd) {
     return wm_bf_planes(odd ? make_float2(other,b) : make_float2(a,other));
 }
 
+// INT4 gate/up shares one input tile across 64 channels (eight warps).
+// Other formats use the direct loads and four warps per block.
+template<int Format>
+constexpr uint wm_up_warps=Format==4 ? 8 : 4;
+
 // Keep gate and up in the two row halves of the same accumulator.
 template<bool Up,int Format>
-__global__ void wm_expert_bf(float *out,const uint4 *x,const uint *w,
-                               wm_params p,const uint *used,const wm_tile *tiles) {
+__global__ void wm_expert_bf(float *__restrict__ out,const uint4 *__restrict__ x,const uint *__restrict__ w,
+                              wm_params p,const uint *used,const wm_tile *tiles) {
     constexpr bool MX=Format==WM_MXFP4, Split=Format==4 || Format==8;
     constexpr bool Gate=Up && !MX;
     constexpr bool Ink=Format==WM_EXPERT_NVFP4 || Format==WM_MXFP8;
+    constexpr uint Warps=Up ? wm_up_warps<Format> : 4;
+    constexpr uint Step=Up ? 4 : 64;
     uint tile=blockIdx.y;
     if (tile>=*used || !tiles[tile].span) return;
     uint span=tiles[tile].span;
     uint lane=threadIdx.x, g=lane/4, l=lane%4;
-    uint row=(blockIdx.x*4+threadIdx.y)*(Gate ? 8 : 16)+g;
+    uint row=(blockIdx.x*Warps+threadIdx.y)*(Gate ? 8 : 16)+g;
     uint expert=tiles[tile].expert;
     // Inkling stores a gate followed by its up row for each channel.
     uint r0=expert*p.stride*(Gate ? 2 : 1)+row*(Gate && Ink ? 2 : 1);
@@ -76,18 +83,33 @@ __global__ void wm_expert_bf(float *out,const uint4 *x,const uint *w,
     uint base[2]={r0*(p.width/64),r1*(p.width/64)};
     // The first projection addresses tokens directly. Missing rows use
     // a valid input but their outputs are never consumed by the reduction.
-    uint offsets[4];
-    if (Up) {
-        #pragma unroll
-        for (int u=0;u<4;u++) {
+    // A staging warp only loads its own group of eight slots.
+    uint offsets[Format==4 ? 1 : 4];
+    #pragma unroll
+    for (uint i=0;i<(Format==4 ? 1 : 4);i++) {
+        uint u=Format==4 ? threadIdx.y%4 : i;
+        if (Up) {
             uint slot=tiles[tile+(span>2 ? u/2 : 0)].slots[(u%2)*8+g];
             uint token=slot==~0u ? 0 : slot/(p.yStep/2);
-            offsets[u]=token*(p.width/4)+l;
+            offsets[i]=token*(p.width/4)+l;
+        } else {
+            offsets[i]=(tile+u/2)*p.width*4+(u%2)*32+lane;
         }
     }
     float acc[4][4]={};
+    // Four MMA steps by four groups of eight slots. Only INT4 stages
+    // the packed high and residual planes, using 8 KiB per block.
+    __shared__ uint4 inputs[Format==4 ? 16*32 : 1];
     #pragma unroll 1
     for (uint k=0;k<p.width/64;k++) {
+        if (Format==4) {
+            __syncthreads();
+            #pragma unroll
+            for (uint i=threadIdx.y;i<16;i+=Warps) {
+                uint u=i%4, j=i/4;
+                if (u<span) inputs[i*32+lane]=x[offsets[0]+(k*4+j)*Step];
+            }
+        }
         wm_affine a[2];
         uint scales[2];
         uint2 words[2];
@@ -113,6 +135,7 @@ __global__ void wm_expert_bf(float *out,const uint4 *x,const uint *w,
                 else words[i]=reinterpret_cast<const uint2 *>(w)[idx*4+l];
             }
         }
+        if (Format==4) __syncthreads();
         #pragma unroll
         for (int j=0;j<4;j++) {
             uint2 pair[4];
@@ -149,8 +172,8 @@ __global__ void wm_expert_bf(float *out,const uint4 *x,const uint *w,
             }
             #pragma unroll
             for (int u=0;u<4;u++) {
-                if (!Up && u>=span) continue;
-                uint4 v=Up ? x[offsets[u]+k*16+j*4] : x[(tile+u/2)*p.width*4+k*256+j*64+(u%2)*32+lane];
+                if ((!Up || Format==4) && u>=span) continue;
+                uint4 v=Format==4 ? inputs[(j*4+u)*32+lane] : x[offsets[u]+(k*4+j)*Step];
                 wm_mma_bf(acc[u],pair[0].x,pair[1].x,pair[2].x,pair[3].x,v.x,v.y);
                 wm_mma_bf(acc[u],pair[0].x,pair[1].x,pair[2].x,pair[3].x,v.z,v.w);
                 if (Split) wm_mma_bf(acc[u],pair[0].y,pair[1].y,pair[2].y,pair[3].y,v.x,v.y);
@@ -209,7 +232,8 @@ static void wm_run_experts(cudaStream_t stream,const wm_op &up,wm_params p,const
                            uint *scratch,uint *hidden,uint nt,const uint *used,const wm_tile *tiles) {
     auto x=reinterpret_cast<uint4 *>(scratch);
     wm_pack_expert_inputs<<<dim3((p.width+511)/512,p.batch),128,0,stream>>>(x,(const float *)up.x,p);
-    wm_expert_bf<true,Format><<<dim3(p.stride/(Format==WM_MXFP4 ? 64 : 32),nt),dim3(32,4),0,stream>>>(
+    constexpr uint Warps=wm_up_warps<Format>, Rows=Warps*(Format==WM_MXFP4 ? 16 : 8);
+    wm_expert_bf<true,Format><<<dim3(p.stride/Rows,nt),dim3(32,Warps),0,stream>>>(
         (float *)hidden,x,(const uint *)up.weight,p,used,tiles);
     wm_expert_bf<false,Format><<<dim3(q.stride/64,nt),dim3(32,4),0,stream>>>(
         (float *)scratch,(const uint4 *)hidden,(const uint *)down.weight,q,used,tiles);

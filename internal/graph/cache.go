@@ -2,6 +2,43 @@ package graph
 
 import "fmt"
 
+// PrefillPrefix returns the number of steps needed to advance history
+// and the minimum number of later rows in this same forward pass. Only
+// its last batch needs logits. Earlier batches can stop at the last KV,
+// predictor history or recurrent state write, even in the final layer.
+func (p *Program) PrefillPrefix(pitches map[*Buffer]int) (steps, tail int) {
+	// A ring read only by the assistant can be omitted when later rows
+	// will overwrite every slot before the next proposal or checkpoint.
+	rings := make(map[*Buffer]int)
+	if p.Draft != nil {
+		for _, op := range p.Draft.Steps {
+			if op.Slots > 0 && (op.Kind == "score" || op.Kind == "mix") {
+				rings[op.Y] = op.Slots
+			}
+		}
+		for _, op := range p.Steps {
+			delete(rings, op.X)
+			delete(rings, op.Y)
+			delete(rings, op.W)
+		}
+	}
+	steps, tail = p.Output, 1
+	for steps > 0 {
+		op := p.Steps[steps-1]
+		if _, history := op.State(); history != 0 {
+			break
+		}
+		if pitches[op.Dst] == 0 {
+			if op.Slots == 0 || rings[op.Dst] != op.Slots {
+				break
+			}
+			tail = max(tail, op.Slots)
+		}
+		steps--
+	}
+	return steps, tail
+}
+
 // SlidingKV includes both target and assistant rings. Use the attention
 // readers so packed KV and the different key/value producers are handled
 // alike. Linear history remains in place when a prompt is restored.

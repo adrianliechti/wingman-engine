@@ -148,7 +148,7 @@ WM_KERNEL(wm_ds_context) {
 
 // Layout before the recurrent projection is [state, token, hidden, context].
 // The previous step left its state in the second rank-sized segment.
-WM_KERNEL(wm_ds_input) {
+WM_TOKEN_KERNEL(wm_ds_input) {
     uint rank=p.stride, id=p.iteration==1 ? p.token : uint(x[p.iteration-2]);
     for (uint i=row*WM_LANES+lane;i<rank;i+=p.groups*WM_LANES) {
         out[i]=p.iteration==1 ? 0.f : out[rank+i];
