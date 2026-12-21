@@ -159,6 +159,14 @@ tasks:
     cmds:
       - env {{.MODEL_ENV}} ./scripts/bench-ds4.sh
 
+  bench-agent:
+    desc: Time a Qwen4 coding tool call from an empty cache, answer and retry (SIZE=small, 128k or 256k)
+    env:
+      WM_AGENT_SIZE: '{{default "small" .SIZE}}'
+    cmds:
+      - task: gpu-server
+      - env {{.MODEL_ENV}} go run ./scripts/bench-agent -backend "$WM_BACKEND" -size "$WM_AGENT_SIZE" -kv-bits "$WM_KV_BITS" {{.CLI_ARGS}}
+
   bench-chat:
     desc: Compare growing chat and agent prompts with warm and empty KV caches
     env:
