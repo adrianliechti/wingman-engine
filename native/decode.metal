@@ -394,53 +394,56 @@ kernel void wm_muse_values(device float *out [[buffer(0)]], device const float *
     *reinterpret_cast<device float2 *>(out+128)=b;
 }
 
-// Share each key across eight query heads without changing the per-lane
-// reduction. Dense rows keep absolute indices, compact rows use a list.
-kernel void wm_score_gqa(device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
-        device const float *keys [[buffer(2)]], device const float *list [[buffer(3)]],
-        constant wm_params &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
-        ushort lane [[thread_index_in_threadgroup]]) {
+// A single KV vector feeds eight query heads. Mistral gathers individual
+// positions for two such groups per KV head, Qwen consumes four-token
+// blocks or dense rows. Preserve the original per-lane reduction order.
+template<bool Individual>
+inline void wm_gqa_scores(device float *out, device const float *q, device const float *keys,
+        device const float *list, constant wm_params &p, uint2 group, ushort lane) {
     uint t=group.y, end=p.position+t+1;
-    bool compact=p.indexed==WM_COMPACT_BLOCKS;
-    uint count=compact ? WM_QWEN_BUDGET+end%4 : end;
-    uint kv=group.x/count, k=group.x%count;
-    if (kv>=p.groups/8) return;
+    bool compact=!Individual && p.indexed==WM_COMPACT_BLOCKS;
+    uint count=Individual ? min(end,p.window) : (compact ? WM_QWEN_BUDGET+end%4 : end);
+    uint h=8*(group.x/count), k=group.x%count;
+    if (h>=p.groups) return;
     uint key=k;
-    if (compact) {
+    if (Individual) {
+        if (end>count) key=uint(list[t*p.wStep+k]);
+    } else if (compact) {
         key=uint(list[t*p.wStep+k/4])+k%4;
     } else if (p.indexed==WM_BLOCK_MASK && !list[t*p.wStep+k/4]) {
-        if (!lane) for (uint h=0;h<8;h++) out[t*p.outStep+(kv*8+h)*count+k]=-3.4028234e38f;
+        if (!lane) for (uint j=0;j<8;j++) out[t*p.outStep+(h+j)*count+k]=-3.4028234e38f;
         return;
     }
-    q+=t*p.xStep+kv*8*256;
-    uint offset=key*p.stride+kv*256;
+    q+=t*p.xStep+h*256;
+    uint offset=key*p.stride+(h/(Individual ? 16 : 8))*256;
     float scores[8]={};
     for (uint i=lane;i<256;i+=32) {
         float v=wm_kv(keys,offset+i,p.kvBits);
         #pragma unroll
-        for (uint h=0;h<8;h++) scores[h]+=q[h*256+i]*v;
+        for (uint j=0;j<8;j++) scores[j]+=q[j*256+i]*v;
     }
-    for (uint h=0;h<8;h++) {
-        float v=simd_sum(scores[h]);
-        if (!lane) out[t*p.outStep+(kv*8+h)*count+k]=v*(1.f/16);
+    for (uint j=0;j<8;j++) {
+        float v=simd_sum(scores[j]);
+        if (!lane) out[t*p.outStep+(h+j)*count+k]=v*(1.f/16);
     }
 }
 
-kernel void wm_decode_gqa(device float *out [[buffer(0)]],device const float *prob [[buffer(1)]],
-        device const float *values [[buffer(2)]],device const uint *ranks [[buffer(3)]],
-        constant wm_params &p [[buffer(4)]],uint2 group [[threadgroup_position_in_grid]],
-        ushort lane [[thread_index_in_threadgroup]]) {
+template<bool Individual>
+inline void wm_gqa_values(device float *out,device const float *prob,device const float *values,
+        device const float *list,constant wm_params &p,uint2 group,ushort lane) {
     uint t=group.y, end=p.position+t+1;
-    bool compact=p.indexed==WM_COMPACT_BLOCKS;
-    uint count=compact ? WM_QWEN_BUDGET+end%4 : end;
+    bool compact=!Individual && p.indexed==WM_COMPACT_BLOCKS;
+    uint count=Individual ? min(end,p.window) : (compact ? WM_QWEN_BUDGET+end%4 : end);
     uint h=8*(group.x/64), ch=group.x%64;
     prob+=t*p.xStep+h*count;
-    uint offset=(h/8)*p.width+4*ch;
+    uint offset=(h/(Individual ? 16 : 8))*p.width+4*ch;
     float4 acc[8]={};
-    for (uint i=lane;i<end;i+=32) {
+    for (uint i=lane;i<(Individual ? count : end);i+=32) {
         uint k=i, pos=i;
-        if (compact) {
-            uint entry=ranks[t*p.wStep+i/4];
+        if (Individual) {
+            if (end>count) pos=uint(list[t*p.wStep+i]);
+        } else if (compact) {
+            uint entry=as_type<uint>(list[t*p.wStep+i/4]);
             if (!entry) break;
             k=((entry&WM_RANK_MASK)-1)*4+i%4;
             if (k>=count) break;
@@ -455,3 +458,16 @@ kernel void wm_decode_gqa(device float *out [[buffer(0)]],device const float *pr
         if (!lane) *reinterpret_cast<device float4 *>(out+t*p.outStep+(h+j)*256+ch*4)=sum;
     }
 }
+
+#define WM_GQA(name, body, individual) \
+kernel void name(device float *out [[buffer(0)]], device const float *x [[buffer(1)]], \
+        device const float *y [[buffer(2)]], device const float *list [[buffer(3)]], \
+        constant wm_params &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]], \
+        ushort lane [[thread_index_in_threadgroup]]) { \
+    body<individual>(out,x,y,list,p,group,lane); \
+}
+WM_GQA(wm_score_gqa, wm_gqa_scores, false)
+WM_GQA(wm_decode_gqa, wm_gqa_values, false)
+WM_GQA(wm_m_scores, wm_gqa_scores, true)
+WM_GQA(wm_m_values, wm_gqa_values, true)
+#undef WM_GQA

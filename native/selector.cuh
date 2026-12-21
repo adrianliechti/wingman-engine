@@ -41,22 +41,13 @@ __device__ inline uint wm_ordinal(float value) {
 
 // One CTA per token. Find the score of the last selected key one byte
 // at a time. The final rank is how many ties to keep in causal order.
-template<bool Blocks>
-__global__ void wm_cuda_select(float *out,const float *scores,wm_params p) {
-    const uint t=blockIdx.x, count=(p.position+t+1)/(Blocks ? 4 : 1);
-    out+=t*p.outStep;
-    if (count<=p.stride) {
-        if (Blocks) for (uint i=threadIdx.x;i<=count;i+=256) out[i]=1.f;
-        return;
-    }
-    // A partial four-token group is always visible.
-    if (Blocks && threadIdx.x==0) out[count]=1.f;
-    scores+=t*p.xStep;
+template<int Stop>
+__device__ __forceinline__ uint2 wm_cuda_cutoff(const float *scores,uint count,uint need) {
     __shared__ uint bins[256], cutoff, ties;
     uint tid=threadIdx.x, warp=tid/32, lane=tid%32;
-    uint prefix=0, mask=0, need=p.stride;
+    uint prefix=0, mask=0;
     #pragma unroll
-    for (int shift=24;shift>=0;shift-=8) {
+    for (int shift=24;shift>=Stop;shift-=8) {
         bins[tid]=0;
         __syncthreads();
         for (uint i=tid;i<count;i+=256) {
@@ -92,6 +83,29 @@ __global__ void wm_cuda_select(float *out,const float *scores,wm_params p) {
         mask|=255u<<shift;
         __syncthreads();
     }
+    return make_uint2(prefix,need);
+}
+
+// The same prefix counts give the stable position of each selected
+// block. Emit its first key directly when attention consumes a list.
+template<bool Blocks,bool List=false>
+__global__ void wm_cuda_select(float *out,const float *scores,wm_params p) {
+    const uint t=blockIdx.x, count=(p.position+t+1)/(Blocks ? 4 : 1);
+    out+=t*p.outStep;
+    if (count<=p.stride) {
+        if (Blocks) for (uint i=threadIdx.x;i<=count;i+=256) out[i]=List ? float(i*4) : 1.f;
+        return;
+    }
+    // A partial four-token group is always visible.
+    if (Blocks && threadIdx.x==0) {
+        if (List) out[p.stride]=float(count*4);
+        else out[count]=1.f;
+    }
+    scores+=t*p.xStep;
+    uint2 cutoff=wm_cuda_cutoff<0>(scores,count,p.stride);
+    uint prefix=cutoff.x, need=cutoff.y;
+    __shared__ uint bins[16];
+    uint tid=threadIdx.x, warp=tid/32, lane=tid%32;
     uint nAbove=0, nEqual=0;
     for (uint first=0;first<count;first+=256) {
         uint i=first+tid;
@@ -110,9 +124,9 @@ __global__ void wm_cuda_select(float *out,const float *scores,wm_params p) {
             nEqual+=bins[8+w];
         }
         bool take=v>prefix || (v==prefix && same<need);
-        if (Blocks) {
+        if (Blocks && !List) {
             if (i<count) out[i]=take ? 1.f : 0.f;
-        } else if (take) out[strict+min(same,need)]=float(i);
+        } else if (take) out[strict+min(same,need)]=float(Blocks ? i*4 : i);
         __syncthreads();
     }
 }

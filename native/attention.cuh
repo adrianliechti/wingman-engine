@@ -52,25 +52,46 @@ __global__ void wm_cuda_scores(float *out,const float *q,const float *keys,
     }
 }
 
-// Invert the four-token block mask once per query. Its original scores
-// are dead after selection, so that buffer can hold the ordered block list.
-// The mask now holds one-based ranks for the stable softmax reduction.
-__global__ void wm_cuda_rank(float *mask,uint pitch,float *blocks,uint stride,wm_params p) {
-    uint t=blockIdx.x,lane=threadIdx.x, count=(p.position+t+1+3)/4;
-    mask+=t*pitch;
-    blocks+=t*stride;
-    uint total=0;
-    for (uint start=0;start<count;start+=32) {
-        uint i=start+lane;
-        bool selected=i<count && mask[i]!=0;
-        uint bits=__ballot_sync(0xffffffff,selected);
-        if (selected) {
-            uint rank=total+__popc(bits&((1u<<lane)-1));
-            blocks[rank]=float(i*4);
-            mask[i]=float(rank+1);
-        }
-        total+=__popc(bits);
+// One warp per selected key and KV head. Share the key across the
+// eight query heads, keeping wm_score's dot product and lane order.
+template<uint Bits>
+__global__ void wm_cuda_block_scores(float *out,const float *q,const float *keys,
+                                     const float *blocks,wm_params p) {
+    uint lane=threadIdx.x, key=blockIdx.x*4+threadIdx.y, kv=blockIdx.y, t=blockIdx.z;
+    uint count=WM_QWEN_BUDGET+(p.position+t+1)%4;
+    if (key>=count) return;
+    uint pos=uint(blocks[t*p.wStep+key/4])+key%4;
+    q+=t*p.xStep+kv*8*256;
+    float scores[8]={};
+    #pragma unroll
+    for (uint d=lane;d<256;d+=32) {
+        float v=wm_kv(keys,pos*p.stride+kv*256+d,Bits);
+        #pragma unroll
+        for (uint h=0;h<8;h++) scores[h]+=q[h*256+d]*v;
     }
+    #pragma unroll
+    for (uint h=0;h<8;h++) {
+        float v=wm_sum(scores[h]);
+        if (!lane) out[t*p.outStep+(kv*8+h)*count+key]=v*(1.f/16);
+    }
+}
+
+// A four-channel read stays within one packed word and scale group.
+// Both compact prefill kernels use the same aligned KV layout.
+template<uint Bits>
+__device__ __forceinline__ float4 wm_selected_kv(const float *values,uint base) {
+    float4 v;
+    if (!Bits) v=*reinterpret_cast<const float4 *>(values+base);
+    else {
+        uint group=(base/32)*(Bits+1), offset=(base%32)*Bits;
+        uint word=__float_as_uint(values[group+1+offset/32])>>(offset%32);
+        float scale=values[group];
+        constexpr uint mask=(1u<<Bits)-1;
+        constexpr float zero=float(mask/2);
+        v=make_float4((float(word&mask)-zero)*scale,(float((word>>Bits)&mask)-zero)*scale,
+                      (float((word>>(2*Bits))&mask)-zero)*scale,(float((word>>(3*Bits))&mask)-zero)*scale);
+    }
+    return v;
 }
 
 // A tile covers 64 selected keys and the eight heads sharing those keys.
@@ -88,7 +109,7 @@ __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *k
     if (first>=count) return;
     blocks+=t*pitch;
     q+=t*p.xStep+kv*8*256;
-    // Keep offsets in logical channels until wm_kv locates the scale
+    // Keep offsets in logical channels until the load locates the scale
     // and packed word. Mistral's individual keys share one KV head.
     uint head=Individual ? 0 : kv*256;
     uint indices[8];
@@ -106,14 +127,16 @@ __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *k
     }
     float acc[4][2]={};
     for (uint d=0;d<256;d+=32) {
+        // Eight lanes cover 32 adjacent features of one key. The
+        // four groups in a warp cover the four keys of a Qwen block.
+        uint r=lane/8, c=4*(lane%8);
         #pragma unroll
         for (uint i=0;i<8;i++) {
-            #pragma unroll
-            for (uint r=0;r<4;r++) {
-                uint j=8*i+warp*4+r;
-                uint base=Individual ? picks[j] : indices[i]+p.stride*r;
-                data[j][lane]=first+j<count ? wm_kv(keys,base+head+d+lane,Bits) : 0.f;
-            }
+            uint j=8*i+warp*4+r;
+            uint base=Individual ? picks[j] : indices[i]+p.stride*r;
+            float4 v=first+j<count ? wm_selected_kv<Bits>(keys,base+head+d+c) : make_float4(0,0,0,0);
+            data[j][c]=v.x; data[j][c+1]=v.y;
+            data[j][c+2]=v.z; data[j][c+3]=v.w;
         }
         #pragma unroll
         for (uint i=0;i<4;i++) {
@@ -142,46 +165,52 @@ __global__ void wm_cuda_selected_scores(float *out,const float *q,const float *k
     }
 }
 
-// Qwen4 selects groups of four consecutive keys. Read a value once
-// for four adjacent query heads and skip whole groups without changing
-// the order in which the surviving probabilities are accumulated.
-template<bool Compact=false, bool Individual=false, uint Bits=0>
-__global__ void wm_cuda_indexed_values(float *out,const float *prob,const float *values,
-                                        const float *mask,uint pitch,wm_params p) {
-    uint t=blockIdx.y, firstHead=blockIdx.x*8+(threadIdx.y/2)*4;
-    uint kv=firstHead/p.headsPerKV;
-    uint channel=(threadIdx.y%2)*128+threadIdx.x*4;
-    uint end=p.position+t+1, count=end;
-    if (Individual) count=min(end,p.window);
-    else if (Compact) count=WM_QWEN_BUDGET+count%4;
-    float4 acc[4]={};
-    mask+=t*pitch;
+// A block covers one 256-channel KV head and eight adjacent query heads.
+// Each warp accumulates half the channels. This preserves key order and
+// loads each value vector once per eight heads, including packed caches.
+template<uint Bits>
+__device__ __forceinline__ void wm_accumulate_values(float4 (&acc)[8],const float *prob,const float *values,
+                                                      uint count,uint key,uint base) {
+    float4 v=wm_selected_kv<Bits>(values,base);
+    #pragma unroll
+    for (uint h=0;h<8;h++) {
+        float a=prob[h*count+key];
+        acc[h].x+=v.x*a; acc[h].y+=v.y*a;
+        acc[h].z+=v.z*a; acc[h].w+=v.w*a;
+    }
+}
+
+template<bool Individual,uint Bits=0>
+__global__ void wm_cuda_selected_values(float *out,const float *prob,const float *values,
+                                         const float *list,uint pitch,wm_params p) {
+    uint t=blockIdx.y, firstHead=blockIdx.x*8;
+    uint channel=threadIdx.y*128+threadIdx.x*4;
+    uint offset=firstHead/p.headsPerKV*256+channel;
+    uint end=p.position+t+1, count=Individual ? min(end,p.window) : WM_QWEN_BUDGET+end%4;
+    float4 acc[8]={};
+    list+=t*pitch;
     prob+=t*p.xStep+firstHead*count;
+    // Accumulate one full block at a time, then the partial block.
+    constexpr uint step=4;
+    uint full=Individual ? count-count%step : WM_QWEN_BUDGET;
     #pragma unroll 1
-    for (uint i=0;i<count;i+=4) {
-        if (!Individual && !Compact && !mask[i/4]) continue;
-        uint key=!Individual && Compact ? uint(mask[i/4]) : i;
+    for (uint i=0;i<full;i+=step) {
         #pragma unroll
-        for (uint j=0;j<4;j++) {
-            if (i+j>=count) break;
-            uint pos=Individual && count<end ? uint(mask[i+j]) : key+j;
-            uint base=pos*p.stride+kv*256+channel;
-            float4 v;
-            if (!Bits) v=*reinterpret_cast<const float4 *>(values+base);
-            else v=make_float4(wm_kv(values,base,Bits),wm_kv(values,base+1,Bits),
-                               wm_kv(values,base+2,Bits),wm_kv(values,base+3,Bits));
-            #pragma unroll
-            for (uint h=0;h<4;h++) {
-                float a=prob[h*count+i+j];
-                acc[h].x+=v.x*a; acc[h].y+=v.y*a;
-                acc[h].z+=v.z*a; acc[h].w+=v.w*a;
-            }
+        for (uint j=0;j<step;j++) {
+            uint k=i+j;
+            uint pos=Individual ? (end>count ? uint(list[k]) : k) : uint(list[i/4])+j;
+            wm_accumulate_values<Bits>(acc,prob,values,count,k,pos*p.stride+offset);
         }
     }
+    for (uint k=full;k<count;k++) {
+        uint pos=Individual ? (end>count ? uint(list[k]) : k) : uint(list[k/4])+k%4;
+        wm_accumulate_values<Bits>(acc,prob,values,count,k,pos*p.stride+offset);
+    }
     #pragma unroll
-    for (uint h=0;h<4;h++)
+    for (uint h=0;h<8;h++)
         *reinterpret_cast<float4 *>(out+t*p.outStep+(firstHead+h)*256+channel)=acc[h];
 }
+
 
 // Read adjacent value channels and reuse the vector for eight queries.
 // The union of eight consecutive windows spans at most window+7 keys.
@@ -223,7 +252,7 @@ __global__ void wm_cuda_values(float *out,const float *prob,const float *values,
 
 // Split a long history among eight warps. Adjacent lanes load adjacent
 // channels of the same value row, including when the window wraps.
-template<bool Individual=false>
+template<uint Layout=0>
 __global__ void wm_cuda_decode_values(float *out,const float *prob,const float *values,wm_params p,
                                        const float *list=nullptr) {
     __shared__ float partial[8][32];
@@ -232,12 +261,19 @@ __global__ void wm_cuda_decode_values(float *out,const float *prob,const float *
     uint kv=(h/p.headsPerKV)*p.width+channel%p.width;
     p.position+=t;
     uint count=wm_visible(p), first=p.position+1-count;
+    constexpr bool blocks=Layout==WM_COMPACT_BLOCKS;
+    if (blocks) count=WM_QWEN_BUDGET+count%4;
     const float *a=prob+t*p.xStep+h*count;
     float sum=0;
     #pragma unroll 4
-    for (uint i=warp;i<count;i+=8) {
+    for (uint i=blocks ? warp%4 : warp;i<count;i+=blocks ? 4 : 8) {
+        uint key=first+i;
+        if (blocks) {
+            key=uint(list[t*p.wStep+i/4])+i%4;
+            // Preserve the original key modulo eight for the reduction.
+            if (key%8!=warp) continue;
+        } else if (Layout==WM_SELECTED_KEYS && first) key=uint(list[t*p.wStep+i]);
         float v=a[i];
-        uint key=Individual && first ? uint(list[t*p.wStep+i]) : first+i;
         if (v!=0) sum+=v*wm_kv(values,wm_slot(key,p)*p.stride+kv,p.kvBits);
     }
     partial[warp][lane]=sum;
@@ -497,7 +533,7 @@ __global__ void __launch_bounds__(1024) wm_cuda_long_softmax(
 // order so an unchanged attention row stays bitwise stable.
 template<int Items,bool Compact=false>
 __global__ void wm_cuda_softmax(float *out,const float *x,wm_params p,
-                                const float *ranks=nullptr,uint pitch=0) {
+                                const float *blocks=nullptr,uint pitch=0) {
     __shared__ float values[Items*256], peaks[8], sum;
     uint tid=threadIdx.x, lane=tid%32, t=blockIdx.y;
     p.position+=t;
@@ -525,9 +561,10 @@ __global__ void wm_cuda_softmax(float *out,const float *x,wm_params p,
     if (tid<32) {
         float v=0;
         if (Compact) {
-            for (uint k=tid;k<=p.position;k+=32) {
-                uint rank=uint(ranks[t*pitch+k/4]);
-                if (rank) v+=values[(rank-1)*4+tid%4];
+            // Only a block's original lane quartet adds its values.
+            #pragma unroll 8
+            for (uint k=tid%4;k<count;k+=4) {
+                if (uint(blocks[t*pitch+k/4])%32==tid/4*4) v+=values[k];
             }
         } else {
             #pragma unroll 8

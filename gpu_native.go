@@ -45,6 +45,9 @@ var mistralSource string
 //go:embed native/dflash.metal
 var dflashSource string
 
+//go:embed native/selector.metal
+var selectorSource string
+
 //go:embed native/prefill.metal
 var prefillSource string
 
@@ -103,7 +106,7 @@ type nativeGPU struct {
 }
 
 func openNativeDevice() (buffer, error) {
-	src := C.CString(paramsSource + "\n" + kernelSource + "\n" + q4Source + "\n" + mistralSource + "\n" + inklingSource + "\n" + dflashSource + "\n" + prefillSource + "\n" + expertsSource + "\n" + decodeSource)
+	src := C.CString(paramsSource + "\n" + kernelSource + "\n" + q4Source + "\n" + mistralSource + "\n" + inklingSource + "\n" + dflashSource + "\n" + selectorSource + "\n" + prefillSource + "\n" + expertsSource + "\n" + decodeSource)
 	defer C.free(unsafe.Pointer(src))
 	var msg [C.WM_ERROR_SIZE]C.char
 	device := C.wm_open(src, &msg[0])

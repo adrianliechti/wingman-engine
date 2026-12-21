@@ -9,16 +9,17 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { GROUP_SLOTS = KERNEL_COUNT, GROUP_PROJECT, GROUP_REDUCE, PROJECT_MM, PROJECT_HALF, HALF_INPUT, PROJECT_FRACTIONAL, COMPACT_ROUTES, EXPERT_MM, SCORE_MM,
-       INDEX_TILE, SELECT_RADIX, RANK_BLOCKS, SCORE_BLOCKS, SOFTMAX_BLOCKS, IMAGE_UNPACK, IMAGE_TILE, PROJECT_FRAGMENT, MIX_GQA, CONV8,
-       PROJECT4, PROJECT_BLOCK2, PROJECT_BLOCK3, PROJECT_BLOCK4, EXPERT_IN4, PROJECT_MIX4, DELTA128, MIX_VALUES, SCORE_GQA, DECODE_GQA,
+enum { GROUP_SLOTS = KERNEL_COUNT, GROUP_PROJECT, GROUP_REDUCE, PROJECT_MM, PROJECT_SMALL, PROJECT_HALF, HALF_INPUT, PROJECT_FRACTIONAL,
+       COMPACT_ROUTES, EXPERT_GATE, EXPERT_MM, EXPERT_Q4_GATE, EXPERT_Q4_DOWN, SCORE_MM,
+       INDEX_TILE, INDEX_MATRIX, INDEX_NORMS, REFINE_INDEX, SELECT_RADIX, RANK_BLOCKS, SCORE_BLOCKS, SOFTMAX_BLOCKS, MIX_BLOCKS, IMAGE_UNPACK, IMAGE_TILE, PROJECT_FRAGMENT, MIX_GQA, CONV8,
+       PROJECT4, PROJECT_BLOCK2, PROJECT_BLOCK3, PROJECT_BLOCK4, EXPERT_IN4, PROJECT_MIX4, DELTA128, MIX_VALUES, SCORE_GQA, DECODE_GQA, M_SCORES, M_VALUES,
        MUSE_SCORES, MUSE_VALUES, TREE_ROPE, TREE_SOFTMAX, TREE_PACKED_MIX, RMS_WIDE, RESIDUAL_NORM, WIDE_BF16, METAL_COUNT };
 
 typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[METAL_COUNT];
-    id<MTLBuffer> links, parts, halfInput, imageWeight;
+    id<MTLBuffer> links, parts, halfInput, imageWeight, indexNorms;
     bool imageMM;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     id weights; // MTLResidencySet on macOS 15 and newer
@@ -98,6 +99,7 @@ void wm_close(void *device) {
     [m->parts release];
     [m->halfInput release];
     [m->imageWeight release];
+    [m->indexNorms release];
     [m->queue release];
     [m->device release];
     free(m);
@@ -160,11 +162,12 @@ void *wm_open(const char *source, char *error) {
             @"wm_image_attention", @"wm_image_patch", @"wm_image_norm", @"wm_image_gelu",
             @"wm_image_modulate", @"wm_image_qk",
             @"wm_image_pack",
-            @"wm_group_slots", @"wm_group_project", @"wm_group_reduce", @"wm_project_mm", @"wm_project_half",
-            @"wm_half_input", @"wm_project_fractional", @"wm_compact_routes", @"wm_expert_mm",
-            @"wm_score_mm", @"wm_index_tile", @"wm_select_radix", @"wm_rank_blocks", @"wm_score_blocks",
-            @"wm_softmax_blocks", @"wm_image_unpack", @"wm_image_tile", @"wm_project_fragment", @"wm_mix_gqa", @"wm_conv8",
-            @"wm_project4", @"wm_project_block2", @"wm_project_block3", @"wm_project_block4", @"wm_expert_in4", @"wm_project_mix4", @"wm_delta128", @"wm_mix_values", @"wm_score_gqa", @"wm_decode_gqa",
+            @"wm_group_slots", @"wm_group_project", @"wm_group_reduce", @"wm_project_mm", @"wm_project_small", @"wm_project_half",
+            @"wm_half_input", @"wm_project_fractional", @"wm_compact_routes",
+            @"wm_expert_gate", @"wm_expert_mm", @"wm_expert_q4_gate", @"wm_expert_q4_down",
+            @"wm_score_mm", @"wm_index_tile", @"wm_index_matrix", @"wm_index_norms", @"wm_refine_index", @"wm_select_radix", @"wm_rank_blocks", @"wm_score_blocks",
+            @"wm_softmax_blocks", @"wm_mix_blocks", @"wm_image_unpack", @"wm_image_tile", @"wm_project_fragment", @"wm_mix_gqa", @"wm_conv8",
+            @"wm_project4", @"wm_project_block2", @"wm_project_block3", @"wm_project_block4", @"wm_expert_in4", @"wm_project_mix4", @"wm_delta128", @"wm_mix_values", @"wm_score_gqa", @"wm_decode_gqa", @"wm_m_scores", @"wm_m_values",
             @"wm_muse_scores", @"wm_muse_values", @"wm_tree_rope", @"wm_tree_softmax", @"wm_tree_packed_mix",
             @"wm_rms_wide", @"wm_residual_norm", @"wm_wide_bf16"
         };
@@ -267,7 +270,12 @@ static bool wm_grouped_experts(WMMetal *m, id<MTLComputeCommandEncoder> enc,
     [enc setComputePipelineState:m->pipeline[mm ? COMPACT_ROUTES : GROUP_SLOTS]];
     [enc dispatchThreadgroups:MTLSizeMake(mm ? 1 : experts, 1, 1) threadsPerThreadgroup:threads];
 
-    [enc setComputePipelineState:m->pipeline[mm ? EXPERT_MM : GROUP_PROJECT]];
+    unsigned int up = GROUP_PROJECT, down = GROUP_PROJECT;
+    if (mm) {
+        down = p.format == 4 ? EXPERT_Q4_DOWN : EXPERT_MM;
+        up = p.format == WM_MXFP4 ? EXPERT_MM : p.format == 4 ? EXPERT_Q4_GATE : EXPERT_GATE;
+    }
+    [enc setComputePipelineState:m->pipeline[up]];
     [enc setBuffer:(id<MTLBuffer>)op->out offset:0 atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)op->x offset:0 atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)op->weight offset:0 atIndex:3];
@@ -275,6 +283,7 @@ static bool wm_grouped_experts(WMMetal *m, id<MTLComputeCommandEncoder> enc,
 
     ++op;
     p = wm_batch(op, pos, n);
+    if (up != down) [enc setComputePipelineState:m->pipeline[down]];
     [enc setBytes:&p length:sizeof p atIndex:4];
     [enc setBuffer:m->parts offset:0 atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)op->x offset:0 atIndex:1];
@@ -347,6 +356,75 @@ unsigned int wm_prompt_pitch(void *device, const wm_op *ops, int count) {
     return (m->flags & WM_ATTN) && m->pipeline[SCORE_BLOCKS] ? wm_qwen_pitch(ops,count,1) : 0;
 }
 
+// The matrix scores are temporary and may only feed the block selector.
+// Stand-alone score requests and short tails retain the exact dot kernel.
+static bool wm_matrix_index(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, wm_params p) {
+    const wm_op *select = op + 1;
+    if (!(m->flags & WM_ATTN) || !m->pipeline[INDEX_MATRIX] || p.position < 8192 || p.batch < 64 ||
+        p.batch % 8 || p.verify || p.width != 128 || p.headsPerKV != 4 || p.xStep != 512 || p.yStep ||
+        p.first || op->output || select->kind != (op->kind == M_INDEX ? M_SELECT : Q_SELECT_BLOCKS) ||
+        select->x != op->out || select->params.xStep != p.outStep || select->params.stride != p.stride ||
+        m->pipeline[INDEX_NORMS].maxTotalThreadsPerThreadgroup < 256 ||
+        m->pipeline[REFINE_INDEX].maxTotalThreadsPerThreadgroup < 256)
+        return false;
+    if (!m->indexNorms) {
+        m->indexNorms = [m->device newBufferWithLength:256 * sizeof(float)
+                                               options:MTLResourceStorageModePrivate];
+        if (!m->indexNorms) return false;
+    }
+    [enc setBytes:&p length:sizeof p atIndex:4];
+    [enc setComputePipelineState:m->pipeline[INDEX_NORMS]];
+    [enc setBuffer:m->indexNorms offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)op->y offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc setComputePipelineState:m->pipeline[INDEX_MATRIX]];
+    [enc setBuffer:(id<MTLBuffer>)op->out offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)op->x offset:0 atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)op->y offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)(op->kind == M_INDEX ? op->weight : op->x) offset:0 atIndex:3];
+    unsigned int keys = (p.position + p.batch) / (op->kind == M_INDEX ? 1 : 4);
+    [enc dispatchThreadgroups:MTLSizeMake((keys + 15) / 16, p.batch / 8, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc setComputePipelineState:m->pipeline[REFINE_INDEX]];
+    [enc setBuffer:m->indexNorms offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(p.batch, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (m->profile) m->stats.dispatches += 3;
+    return true;
+}
+
+// The indexer is a separate operation for both sparse attention models.
+// Qwen produces a block mask. Mistral emits a sorted list of positions.
+static bool wm_encode_selector(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, int remaining,
+                               wm_params p) {
+    if (!(m->flags & WM_ATTN) || !m->pipeline[INDEX_TILE] || p.first || !p.stride) return false;
+    bool tokens = op->kind == M_INDEX || op->kind == M_SELECT;
+    if (tokens) p.indexed = WM_SELECTED_KEYS;
+    unsigned int count = (p.position + p.batch) / (tokens ? 1 : 4);
+    unsigned int kernel, gx, threads;
+    if (op->kind == Q_INDEX_SCORE || op->kind == M_INDEX) {
+        if (p.width != 128 || p.headsPerKV != 4 || p.yStep) return false;
+        if (count <= p.stride) return true;
+        if (remaining >= 2 && wm_matrix_index(m, enc, op, p)) return true;
+        kernel = INDEX_TILE;
+        gx = (count + 7) / 8;
+        threads = 32;
+    } else {
+        if (count <= p.stride || m->pipeline[SELECT_RADIX].maxTotalThreadsPerThreadgroup < 256) return false;
+        kernel = SELECT_RADIX;
+        gx = 1;
+        threads = 256;
+    }
+    [enc setComputePipelineState:m->pipeline[kernel]];
+    [enc setBuffer:(id<MTLBuffer>)op->out offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)op->x offset:0 atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)op->y offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)(tokens ? op->weight : op->x) offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof p atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(gx, p.batch, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    if (m->profile) m->stats.dispatches++;
+    return true;
+}
+
 // The wider kernel shares rounded input rows across many 64-row tiles.
 // Fall back to in-tile conversion if the device can't fit the workspace.
 static bool wm_prepare_half(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, wm_params p) {
@@ -412,6 +490,349 @@ static bool wm_image_mm(WMMetal *m, id<MTLCommandBuffer> cb, id<MTLComputeComman
     return true;
 }
 
+// Only the dispatcher visits the graph. A specialized path binds the
+// buffers it owns and reports how many consecutive operations it covers.
+typedef struct {
+    unsigned int kernel, gx, gy, gz, threads;
+    void *out, *x, *y, *weight;
+    size_t xOffset, outOffset;
+} WMGrid;
+
+static WMGrid wm_grid(const wm_op *op, wm_params p) {
+    return (WMGrid){.kernel = op->kind,
+                    .gx = wm_groups(op, p.position + p.first + p.batch - 1),
+                    .gy = wm_rows(op, p),
+                    .gz = 1,
+                    .threads = 32,
+                    .out = op->out,
+                    .x = op->x,
+                    .y = op->y,
+                    .weight = op->weight};
+}
+
+static void wm_encode(WMMetal *m, id<MTLComputeCommandEncoder> enc, WMGrid g, wm_params p) {
+    if (m->profile) m->stats.dispatches++;
+    [enc setComputePipelineState:m->pipeline[g.kernel]];
+    [enc setBuffer:(id<MTLBuffer>)g.out offset:g.outOffset atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)g.x offset:g.xOffset atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)g.y offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)g.weight offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof p atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(g.gx, g.gy, g.gz) threadsPerThreadgroup:MTLSizeMake(g.threads, 1, 1)];
+}
+
+// Score, softmax and value mixing share a bounded pitch and must agree on
+// the representation of the ranked blocks. Encode the triplet together.
+static void wm_encode_blocks(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, wm_params p) {
+    const wm_op *select = op - 1;
+    wm_params sel = wm_batch(select, p.position, p.batch);
+    WMGrid rank = wm_grid(select, sel);
+    rank.kernel = RANK_BLOCKS;
+    rank.gx = p.batch;
+    rank.gy = 1;
+    rank.out = select->x;
+    rank.x = select->out;
+    wm_encode(m, enc, rank, sel);
+
+    unsigned int pitch = MIN(p.outStep, p.groups * WM_QWEN_COMPACT);
+    bool decode = p.batch < 8;
+    WMGrid score = wm_grid(op, p);
+    score.weight = select->x;
+    p.wStep = sel.xStep;
+    p.outStep = pitch;
+    if (decode) {
+        score.kernel = SCORE_GQA;
+        p.indexed = WM_COMPACT_BLOCKS;
+        score.gx = WM_QWEN_COMPACT * (p.groups / 8);
+    } else {
+        score.kernel = SCORE_BLOCKS;
+        score.gx = WM_QWEN_BUDGET / 32 + 1;
+        score.gy = p.groups / 8;
+        score.gz = p.batch;
+    }
+    wm_encode(m, enc, score, p);
+
+    wm_params q = wm_batch(op + 1, p.position, p.batch);
+    WMGrid norm = wm_grid(op + 1, q);
+    q.xStep = q.outStep = pitch;
+    q.wStep = op->params.wStep;
+    norm.kernel = SOFTMAX_BLOCKS;
+    norm.weight = op->weight;
+    wm_encode(m, enc, norm, q);
+
+    wm_params v = wm_batch(op + 2, p.position, p.batch);
+    WMGrid mix = wm_grid(op + 2, v);
+    v.xStep = pitch;
+    v.indexed = WM_COMPACT_BLOCKS;
+    v.wStep = decode ? sel.outStep : sel.xStep;
+    mix.kernel = decode ? DECODE_GQA : MIX_BLOCKS;
+    mix.weight = decode ? select->out : select->x;
+    mix.gx /= decode ? 32 : 1024;
+    wm_encode(m, enc, mix, v);
+}
+
+static void wm_score_tile(WMGrid *g, wm_params p) {
+    unsigned int keys = p.position + p.batch;
+    if (p.window) keys = MIN(keys, p.window + 31);
+    g->kernel = SCORE_MM;
+    g->gx = (keys + 31) / 32;
+    g->gy = p.groups;
+    g->gz = (p.batch + 31) / 32;
+    g->threads = 128;
+}
+
+// Reuse the same score allocation for every slice of a long Muse prompt.
+// Only the query input and final output advance through the batch.
+static int wm_encode_slices(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, wm_params p,
+                            size_t space, char *error) {
+    unsigned int pitch = p.window ? MIN(p.outStep, p.groups * p.window) : p.outStep;
+    unsigned int rows = (unsigned int)(space / pitch);
+    if (rows >= 32) rows -= rows % 32;
+    if (!rows) {
+        snprintf(error, WM_ERROR_SIZE, "Metal score buffer cannot fit one query");
+        return -1;
+    }
+    for (unsigned int first = 0; first < p.batch; first += rows) {
+        unsigned int n = MIN(rows, p.batch - first);
+        for (int k = 0; k < 3; k++) {
+            wm_params q = wm_batch(op + k, p.position, p.batch);
+            q.position += first;
+            q.batch = n;
+            if (k != 0) q.xStep = pitch;
+            if (k != 2) q.outStep = pitch;
+            WMGrid g = wm_grid(op + k, q);
+            if (k == 0) {
+                g.xOffset = (size_t)first * q.xStep * sizeof(float);
+                wm_score_tile(&g, q);
+            } else if (k == 2) {
+                g.outOffset = (size_t)first * q.outStep * sizeof(float);
+                g.kernel = MIX_GQA;
+                g.gx /= 512;
+            }
+            wm_encode(m, enc, g, q);
+        }
+    }
+    return 3;
+}
+
+// Each selected Mistral position is a single key. The softmax still
+// processes a contiguous row with at most p.window entries.
+static void wm_individual_gqa(WMGrid *g, wm_params p, bool score) {
+    if (p.width != 256 || p.headsPerKV != 16 || !p.window || p.slots || p.bidirectional || p.first ||
+        p.groups % (score ? 16 : 4096))
+        return;
+    g->kernel = score ? M_SCORES : M_VALUES;
+    g->gx /= score ? 8 : 32;
+}
+
+static bool wm_muse_gqa(WMGrid *g, wm_params p, bool score, bool tree) {
+    if (p.width != 128 || p.headsPerKV != 16 || p.indexed || (p.kvBits && !tree) || p.bidirectional ||
+        p.position < 64 || p.batch > WM_TREE_ROWS || (!p.verify && p.batch >= 16) || p.stride % 2 ||
+        p.groups % (score ? 16 : 2048))
+        return false;
+    if (score) {
+        unsigned int keys = p.position + p.batch;
+        if (p.window) keys = MIN(keys, p.window);
+        g->kernel = MUSE_SCORES;
+        g->gx = (p.groups / 8) * ((keys + 7) / 8);
+    } else {
+        g->kernel = MUSE_VALUES;
+        g->gx /= 128;
+    }
+    return true;
+}
+
+static void wm_mix_grid(WMGrid *g, const wm_op *op, int j, wm_params *p) {
+    if (!p->indexed && p->batch < 8 && p->width == 256 && p->headsPerKV == 8 && !p->window && !p->slots &&
+        !p->bidirectional && !p->kvBits && p->position >= 64) {
+        g->kernel = DECODE_GQA;
+        g->gx /= 32;
+    } else if ((!p->kvBits || wm_packed_gqa(*p)) && p->width % 128 == 0 && p->headsPerKV % 4 == 0 &&
+               (p->batch >= 8 || p->width == 128)) {
+        g->kernel = MIX_GQA;
+        g->gx /= 512;
+        if (!p->window && !p->slots && !p->bidirectional && j >= 3 && op[-1].kind == SOFTMAX &&
+            op[-2].kind == SCORE && op[-2].params.indexed == WM_BLOCK_MASK && op[-3].kind == Q_SELECT_BLOCKS &&
+            op[-3].out == op[-2].weight && (p->position + p->batch) / 4 > op[-3].params.stride) {
+            p->indexed = WM_BLOCK_MASK;
+            p->wStep = op[-2].params.wStep;
+            g->weight = op[-2].weight;
+        }
+    } else if (!p->verify && !p->bidirectional && p->width % 128 == 0 && p->batch >= 8) {
+        g->kernel = MIX_VALUES;
+        g->gx /= 128;
+    }
+}
+
+static int wm_encode_attention(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, int j,
+                               int remaining, wm_params p, bool tree, char *error) {
+    bool score = op->kind == SCORE;
+    if (score && remaining >= 3 && !tree) {
+        if (p.batch >= WM_FUSED_MIN && wm_sliceable_attention(m, op)) {
+            size_t space = [(id<MTLBuffer>)op->out length] / sizeof(float);
+            if (space < (size_t)p.batch * p.outStep) return wm_encode_slices(m, enc, op, p, space, error);
+        }
+        if (j > 0 && m->pipeline[SCORE_BLOCKS] && p.position >= WM_QWEN_BUDGET &&
+            (p.batch < 8 || (p.position >= 2 * WM_QWEN_BUDGET && p.batch >= 16 && !p.verify)) &&
+            wm_qwen_triplet(op, 1)) {
+            wm_encode_blocks(m, enc, op, p);
+            return 3;
+        }
+    }
+    WMGrid g = wm_grid(op, p);
+    if (tree && !score && p.kvBits) {
+        g.kernel = TREE_PACKED_MIX;
+    } else if (p.indexed == WM_SELECTED_KEYS) {
+        wm_individual_gqa(&g, p, score);
+    } else if (!wm_muse_gqa(&g, p, score, tree)) {
+        if (!score) {
+            wm_mix_grid(&g, op, j, &p);
+        } else if (wm_packed_gqa(p) && p.groups % 8 == 0) {
+            g.kernel = SCORE_GQA;
+            g.gx /= 8;
+        } else if (!p.verify && !p.bidirectional && m->pipeline[SCORE_MM] && !p.kvBits && p.width % 32 == 0 &&
+                   p.batch >= 16) {
+            wm_score_tile(&g, p);
+        }
+    }
+    wm_encode(m, enc, g, p);
+    return 1;
+}
+
+static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, int remaining,
+                                wm_params p) {
+    WMGrid g = wm_grid(op, p);
+    int consumed = 1;
+    if (m->pipeline[PROJECT_FRAGMENT] && p.groups % 16 == 0 && p.width % 32 == 0 && p.xStep % 4 == 0 &&
+        p.batch <= 16 &&
+        ((p.format == WM_FRACTIONAL && (p.verify || p.batch >= 4)) ||
+         (p.format == WM_NVFP4 && (p.verify || p.batch >= 2)))) {
+        // Verified branches keep the same reduction even on a short tail.
+        g.kernel = PROJECT_FRAGMENT;
+        g.gx /= 16;
+        g.gy = 1;
+        if (m->profile) m->stats.tiled++;
+    } else if (m->pipeline[PROJECT_MM] && p.batch >= 8 && p.width % 32 == 0 && p.groups % 32 == 0 &&
+               p.xStep % 4 == 0) {
+        bool half = p.batch >= 48 && !p.verify && (!p.kvBits || p.kvBits == 32) && p.groups % 64 == 0 &&
+                    p.groups >= 512 && (p.format == WM_NVFP4 || p.format == WM_FRACTIONAL);
+        bool small = p.batch <= 32 || (p.format == 1 && p.groups <= 256);
+        g.kernel = small ? PROJECT_SMALL : half ? PROJECT_HALF : PROJECT_MM;
+        g.gx = p.groups / (half ? 64 : 32);
+        g.gy = small ? (p.batch + 31) / 32 : (p.batch + 63) / 64;
+        g.threads = 128;
+        if (half && wm_prepare_half(m, enc, op, p)) {
+            g.kernel = PROJECT_FRACTIONAL;
+            g.x = m->halfInput;
+            g.gy = p.batch / 128;
+            g.threads = 256;
+        }
+        if (m->profile) m->stats.tiled++;
+    } else if ((m->flags & WM_WIDE) && p.format == 1 && p.width % 4 == 0 && !p.stride && p.batch < 8 &&
+               m->pipeline[WIDE_BF16].maxTotalThreadsPerThreadgroup >= 128) {
+        g.kernel = WIDE_BF16;
+        g.threads = 128;
+    } else if ((m->flags & WM_MULTIROW) && p.batch < 8 && p.groups % 4 == 0 &&
+               (p.format == 4 || p.format == WM_FRACTIONAL || (p.format == WM_NVFP4 && p.width % 16 == 0))) {
+        g.kernel = PROJECT4;
+        g.gx /= 4;
+        if (remaining >= 2 && op[1].kind == Q_MIX_STREAMS && op[1].y == op->out && op[1].params.stride == 4 &&
+            op[1].params.width == g.gx) {
+            g.kernel = PROJECT_MIX4;
+            g.y = op[1].x;
+            g.out = op[1].out;
+            consumed = 2;
+        } else if (p.batch >= 2 && p.batch <= 4 && p.format != WM_NVFP4 && p.xStep % 4 == 0) {
+            g.kernel = PROJECT_BLOCK2 + p.batch - 2;
+            g.gy = 1;
+        }
+    }
+    wm_encode(m, enc, g, p);
+    return consumed;
+}
+
+static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_op *op, int j, int remaining,
+                        wm_params p, bool tree, char *error) {
+    WMGrid g = wm_grid(op, p);
+    int consumed = 1;
+    switch (op->kind) {
+    case PROJECT:
+        return wm_encode_projection(m, enc, op, remaining, p);
+    case Q_INDEX_SCORE:
+    case Q_SELECT_BLOCKS:
+    case M_INDEX:
+    case M_SELECT:
+        if (wm_encode_selector(m, enc, op, remaining, p)) return 1;
+        break;
+    case SCORE:
+    case MIX:
+        if (m->flags & WM_ATTN) return wm_encode_attention(m, enc, op, j, remaining, p, tree, error);
+        break;
+    case SOFTMAX:
+        if (tree) g.kernel = TREE_SOFTMAX;
+        break;
+    case Q_ROPE4:
+        if (tree) g.kernel = TREE_ROPE;
+        break;
+    case Q_EXPERT_IN:
+        if (m->grouped && p.batch >= 8 && remaining >= 2 && op[1].kind == Q_EXPERT_OUT &&
+            op[1].params.format == p.format &&
+            (p.format == 1 || p.format == 4 || p.format == 8 || p.format == WM_MXFP4) &&
+            wm_grouped_experts(m, enc, op, p.position, p.batch))
+            return 2;
+        if ((m->flags & WM_MULTIROW) && p.batch < 8 && (p.format == 4 || p.format == WM_FRACTIONAL) &&
+            p.stride % 2 == 0) {
+            g.kernel = EXPERT_IN4;
+            g.gx /= 2;
+        }
+        break;
+    case Q_INJECT:
+        if ((m->flags & WM_RESIDUAL) && remaining >= 3 &&
+            m->pipeline[RESIDUAL_NORM].maxTotalThreadsPerThreadgroup >= 256 && wm_can_fuse_residual(op)) {
+            g.kernel = RESIDUAL_NORM;
+            g.gx = p.batch;
+            g.gy = 1;
+            g.threads = 256;
+            g.weight = op[1].y;
+            [enc setBuffer:(id<MTLBuffer>)op[1].out offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)op[2].weight offset:0 atIndex:7];
+            consumed = 3;
+        }
+        break;
+    case Q_RMS:
+        if ((p.width == 2048 || p.width == 3072 || p.width == 6656) &&
+            m->pipeline[RMS_WIDE].maxTotalThreadsPerThreadgroup >= 512 &&
+            m->device.maxThreadgroupMemoryLength >= (p.width + 4) * sizeof(float)) {
+            g.kernel = RMS_WIDE;
+            g.threads = 512;
+            [enc setThreadgroupMemoryLength:(p.width + 4) * sizeof(float) atIndex:0];
+        }
+        break;
+    case IMAGE_ATTENTION:
+        if (m->pipeline[IMAGE_TILE] && p.state && p.width == 128 && p.headsPerKV == 1 && p.elements % 8 == 0) {
+            g.kernel = IMAGE_TILE;
+            g.gx = p.elements / 8;
+            g.gy = p.slots;
+        }
+        break;
+    case Q_CONV:
+        if ((m->flags & WM_ATTN) && p.stride == 1 && p.batch >= 8) {
+            g.kernel = CONV8;
+            g.gx = (p.width + 127) / 128;
+            g.gy = (p.batch + 7) / 8;
+            g.threads = 128;
+        }
+        break;
+    case Q_DELTA:
+        if ((m->flags & WM_ATTN) && p.width == 128) g.kernel = DELTA128;
+        break;
+    default:
+        break;
+    }
+    wm_encode(m, enc, g, p);
+    return consumed;
+}
+
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
                        float *logits, size_t bytes, char *error) {
     @autoreleasepool {
@@ -432,254 +853,22 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
         if (ids) [enc setBytes:ids length:n*sizeof(*ids) atIndex:5];
         static const wm_tree linear = {0};
         if (n <= WM_TREE_ROWS) [enc setBytes:tree ? tree : &linear length:sizeof(wm_tree) atIndex:8];
-        unsigned int pitch = 0;
-        int compact = -3; // index of a score op followed by softmax and mix
-        int slice = -1;
-        unsigned int first = 0, rows = 0, slicePitch = 0;
-        for (int j = 0; j < count; j++) {
-            const wm_op *op = ops + j;
+        for (int j = 0; j < count;) {
+            const wm_op *op = ops+j;
             if (op->output && !logits) break;
-            wm_params p = wm_batch(op, pos, n);
+            wm_params p = wm_batch(op,pos,n);
             if (!ids && op->kind == PROJECT && wm_image_mm(m,cb,enc,op,p)) {
                 if (m->profile) m->stats.tiled++;
                 enc = [cb computeCommandEncoder];
-                continue;
-            }
-            if (slice < 0 && op->kind == SCORE && n >= WM_FUSED_MIN && j+2 < count &&
-                wm_sliceable_attention(m, op)) {
-                size_t space = [(id<MTLBuffer>)op->out length] / sizeof(float);
-                if (space < (size_t)n*p.outStep) {
-                    slice = j;
-                    first = 0;
-                    slicePitch = p.window ? MIN(p.outStep, p.groups*p.window) : p.outStep;
-                    rows = (unsigned int)(space / slicePitch);
-                    // Keep full score tiles except for the last slice.
-                    if (rows >= 32) rows -= rows%32;
-                    if (!rows) {
-                        snprintf(error, WM_ERROR_SIZE, "Metal score buffer cannot fit one query");
-                        return -1;
-                    }
-                }
-            }
-            size_t xOffset = 0, outOffset = 0;
-            if (slice >= 0) {
-                p.position += first;
-                p.batch = MIN((unsigned int)n-first, rows);
-                if (j != slice) p.xStep = slicePitch;
-                if (j != slice+2) p.outStep = slicePitch;
-                if (j == slice) xOffset = (size_t)first*p.xStep*sizeof(float);
-                if (j == slice+2) outOffset = (size_t)first*p.outStep*sizeof(float);
-            }
-            if (m->grouped && n >= 8 && op->kind == Q_EXPERT_IN &&
-                (p.format == 1 || p.format == 4 || p.format == 8 || p.format == WM_MXFP4) &&
-                j+1 < count && op[1].kind == Q_EXPERT_OUT && op[1].params.format == p.format &&
-                wm_grouped_experts(m, enc, op, pos, n)) {
                 j++;
                 continue;
             }
-            int kernel = op->kind;
-            unsigned int gx = wm_groups(op, pos+n-1), gy = wm_rows(op,p);
-            unsigned int threads = 32, gz = 1;
-            void *out = op->out, *y = op->y, *weight = op->weight;
-            if (tree && op->kind == Q_ROPE4) {
-                kernel = TREE_ROPE;
-            } else if (tree && op->kind == SOFTMAX) {
-                kernel = TREE_SOFTMAX;
-            } else if (tree && op->kind == MIX && p.kvBits) {
-                kernel = TREE_PACKED_MIX;
-            } else if ((m->flags & WM_ATTN) && op->kind == Q_INDEX_SCORE && gx > 1 && m->pipeline[INDEX_TILE] &&
-                       p.width == 128 && p.headsPerKV == 4 && !p.yStep && !p.first) {
-                kernel = INDEX_TILE;
-                gx = (gx+7)/8;
-            } else if ((m->flags & WM_ATTN) && op->kind == Q_SELECT_BLOCKS && !p.first &&
-                       p.stride && (p.position+p.batch)/4 > p.stride &&
-                       m->pipeline[SELECT_RADIX].maxTotalThreadsPerThreadgroup >= 256) {
-                kernel = SELECT_RADIX;
-                threads = 256;
-            } else if ((m->flags & WM_ATTN) && op->kind == SCORE && m->pipeline[SCORE_BLOCKS] &&
-                p.position >= WM_QWEN_BUDGET && j > 0 && j+2 < count && wm_qwen_triplet(op,1) &&
-                (p.batch < 8 || (p.position >= 2*WM_QWEN_BUDGET && p.batch >= 16 && !p.verify))) {
-                pitch = p.groups*WM_QWEN_COMPACT;
-                if (p.outStep < pitch) pitch = p.outStep;
-                p.outStep = pitch;
-                const wm_op *select = op-1;
-                wm_params sel = wm_batch(select,pos,n);
-                [enc setComputePipelineState:m->pipeline[RANK_BLOCKS]];
-                [enc setBuffer:(id<MTLBuffer>)select->x offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)select->out offset:0 atIndex:1];
-                [enc setBytes:&sel length:sizeof sel atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-                if (m->profile) m->stats.dispatches++;
-                compact = j;
-                if (p.batch < 8) {
-                    kernel = SCORE_GQA;
-                    p.indexed = WM_COMPACT_BLOCKS;
-                    gx = WM_QWEN_COMPACT*(p.groups/8);
-                } else {
-                    kernel = SCORE_BLOCKS;
-                    gx = WM_QWEN_BUDGET/32+1;
-                    gy = p.groups/8;
-                    gz = p.batch;
-                }
-                weight = select->x;
-                p.wStep = sel.xStep;
-            } else if (j == compact+1) {
-                p.xStep = p.outStep = pitch;
-                kernel = SOFTMAX_BLOCKS;
-                weight = op[-1].weight;
-                p.wStep = op[-1].params.wStep;
-            } else if (j == compact+2) {
-                p.xStep = pitch;
-                p.indexed = WM_COMPACT_BLOCKS;
-                if (p.batch < 8) {
-                    kernel = DECODE_GQA;
-                    gx /= 32;
-                    weight = op[-3].out;
-                    p.wStep = op[-3].params.outStep;
-                } else {
-                    kernel = MIX_GQA;
-                    gx /= 512;
-                    weight = op[-3].x;
-                    p.wStep = op[-3].params.xStep;
-                }
-            } else if ((m->flags & WM_ATTN) && op->kind == MIX && !p.indexed &&
-                       p.batch < 8 && p.width == 256 && p.headsPerKV == 8 && !p.window &&
-                       !p.slots && !p.bidirectional && !p.kvBits && p.position >= 64) {
-                kernel = DECODE_GQA;
-                gx /= 32;
-            } else if ((m->flags & WM_RESIDUAL) && op->kind == Q_INJECT && j+2 < count &&
-                m->pipeline[RESIDUAL_NORM].maxTotalThreadsPerThreadgroup >= 256 &&
-                wm_can_fuse_residual(op)) {
-                kernel = RESIDUAL_NORM;
-                gx = n;
-                gy = 1;
-                threads = 256;
-                weight = op[1].y;
-                [enc setBuffer:(id<MTLBuffer>)op[1].out offset:0 atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)op[2].weight offset:0 atIndex:7];
-                j += 2;
-            } else if (op->kind == Q_RMS && (p.width == 2048 || p.width == 3072 || p.width == 6656) &&
-                       m->pipeline[RMS_WIDE].maxTotalThreadsPerThreadgroup >= 512 &&
-                       m->device.maxThreadgroupMemoryLength >= (p.width+4)*sizeof(float)) {
-                kernel = RMS_WIDE;
-                threads = 512;
-                [enc setThreadgroupMemoryLength:(p.width+4)*sizeof(float) atIndex:0];
-            } else if (op->kind == IMAGE_ATTENTION && m->pipeline[IMAGE_TILE] &&
-                       p.state && p.width == 128 && p.headsPerKV == 1 && p.elements%8 == 0) {
-                kernel = IMAGE_TILE;
-                gx = p.elements/8;
-                gy = p.slots;
-            } else if (op->kind == PROJECT && m->pipeline[PROJECT_FRAGMENT] &&
-                       p.groups % 16 == 0 && p.width % 32 == 0 && p.xStep % 4 == 0 &&
-                       p.batch <= 16 && ((p.format == WM_FRACTIONAL && (p.verify || p.batch >= 4)) ||
-                                         (p.format == WM_NVFP4 && (p.verify || p.batch >= 2)))) {
-                // A short verified branch must use the same accumulation
-                // order as its row in a wider verification.
-                kernel = PROJECT_FRAGMENT;
-                gx /= 16;
-                gy = 1;
-                if (m->profile) m->stats.tiled++;
-            } else if (m->pipeline[PROJECT_MM] && op->kind == PROJECT && p.batch >= 8 &&
-                p.width % 32 == 0 && op->groups % 32 == 0 && p.xStep % 4 == 0) {
-                bool half = p.batch >= 48 && !p.verify && (!p.kvBits || p.kvBits == 32) && p.groups % 64 == 0 &&
-                            p.groups >= 512 && (p.format == WM_NVFP4 || p.format == WM_FRACTIONAL);
-                kernel = half ? PROJECT_HALF : PROJECT_MM;
-                gx = op->groups/(half ? 64 : 32);
-                gy = (p.batch+63)/64;
-                threads = 128;
-                if (half && wm_prepare_half(m,enc,op,p)) {
-                    kernel = PROJECT_FRACTIONAL;
-                    gy = p.batch/128;
-                    threads = 256;
-                }
-                if (m->profile) m->stats.tiled++;
-            } else if ((m->flags & WM_WIDE) && op->kind == PROJECT && p.format == 1 &&
-                       p.width % 4 == 0 && !p.stride && p.batch < 8 &&
-                       m->pipeline[WIDE_BF16].maxTotalThreadsPerThreadgroup >= 128) {
-                kernel = WIDE_BF16;
-                threads = 128;
-            } else if ((m->flags & WM_MULTIROW) && p.batch < 8 &&
-                       (p.format == 4 || p.format == WM_FRACTIONAL ||
-                        (op->kind == PROJECT && p.format == WM_NVFP4 && p.width % 16 == 0))) {
-                if (op->kind == PROJECT && p.groups % 4 == 0) {
-                    kernel = PROJECT4;
-                    gx /= 4;
-                    if (j+1 < count && op[1].kind == Q_MIX_STREAMS && op[1].y == op->out &&
-                        op[1].params.stride == 4 && op[1].params.width == gx) {
-                        kernel = PROJECT_MIX4;
-                        y = op[1].x;
-                        out = op[1].out;
-                        j++;
-                    } else if (p.batch >= 2 && p.batch <= 4 && p.format != WM_NVFP4 && p.xStep % 4 == 0) {
-                        kernel = PROJECT_BLOCK2 + p.batch - 2;
-                        gy = 1;
-                    }
-                } else if (op->kind == Q_EXPERT_IN && p.stride % 2 == 0) {
-                    kernel = EXPERT_IN4;
-                    gx /= 2;
-                }
-            } else if ((m->flags & WM_ATTN) && op->kind == Q_CONV && p.stride == 1 && n >= 8) {
-                kernel = CONV8;
-                gx = (p.width+127)/128;
-                gy = (n+7)/8;
-                threads = 128;
-            } else if ((m->flags & WM_ATTN) && (op->kind == SCORE || op->kind == MIX) &&
-                       p.width == 128 && p.headsPerKV == 16 && !p.indexed && (!p.kvBits || tree) &&
-                       !p.bidirectional && slice < 0 && p.position >= 64 && n <= WM_TREE_ROWS && (p.verify || p.batch < 16) &&
-                       p.stride % 2 == 0 && p.groups % (op->kind == SCORE ? 16 : 2048) == 0) {
-                if (op->kind == SCORE) {
-                    unsigned int keys = p.position+p.batch;
-                    if (p.window) keys = MIN(keys, p.window);
-                    kernel = MUSE_SCORES;
-                    gx = (p.groups/8)*((keys+7)/8);
-                } else {
-                    kernel = MUSE_VALUES;
-                    gx /= 128;
-                }
-            } else if ((m->flags & WM_ATTN) && op->kind == SCORE && wm_packed_gqa(p) && p.groups % 8 == 0) {
-                kernel = SCORE_GQA;
-                gx /= 8;
-            } else if ((m->flags & WM_ATTN) && op->kind == SCORE && p.indexed != WM_SELECTED_KEYS && !p.verify && !p.bidirectional && m->pipeline[SCORE_MM] &&
-                       !p.kvBits && p.width % 32 == 0 && (p.batch >= 16 || slice >= 0)) {
-                kernel = SCORE_MM;
-                unsigned int keys = p.position+p.batch;
-                if (p.window) keys = MIN(keys, p.window+31);
-                gx = (keys+31)/32;
-                gy = p.groups;
-                gz = (p.batch+31)/32;
-                threads = 128;
-            } else if ((m->flags & WM_ATTN) && op->kind == MIX && p.indexed != WM_SELECTED_KEYS && (!p.kvBits || wm_packed_gqa(p)) &&
-                       p.width % 128 == 0 && p.headsPerKV % 4 == 0 && (p.batch >= 8 || p.width==128)) {
-                kernel = MIX_GQA;
-                gx /= 512;
-                if (!p.window && !p.slots && !p.bidirectional && j >= 3 &&
-                    op[-1].kind == SOFTMAX && op[-2].kind == SCORE && op[-2].params.indexed == WM_BLOCK_MASK &&
-                    op[-3].kind == Q_SELECT_BLOCKS && op[-3].out == op[-2].weight &&
-                    (p.position+p.batch)/4 > op[-3].params.stride) {
-                    p.indexed = WM_BLOCK_MASK;
-                    p.wStep = op[-2].params.wStep;
-                    weight = op[-2].weight;
-                }
-            } else if ((m->flags & WM_ATTN) && op->kind == Q_DELTA && p.width == 128) {
-                kernel = DELTA128;
-            } else if ((m->flags & WM_ATTN) && op->kind == MIX && p.indexed != WM_SELECTED_KEYS && !p.verify && !p.bidirectional && p.width % 128 == 0 && p.batch >= 8) {
-                kernel = MIX_VALUES;
-                gx /= 128;
+            int consumed = wm_encode_op(m,enc,op,j,count-j,p,tree != NULL,error);
+            if (consumed < 0) {
+                [enc endEncoding];
+                return -1;
             }
-            if (m->profile) m->stats.dispatches++;
-            [enc setComputePipelineState:m->pipeline[kernel]];
-            [enc setBuffer:(id<MTLBuffer>)out offset:outOffset atIndex:0];
-            [enc setBuffer:kernel == PROJECT_FRACTIONAL ? m->halfInput : (id<MTLBuffer>)op->x offset:xOffset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)y offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)weight offset:0 atIndex:3];
-            [enc setBytes:&p length:sizeof p atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
-                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-            if (slice >= 0 && j == slice+2) {
-                first += p.batch;
-                if (first < (unsigned int)n) j = slice-1;
-                else slice = -1;
-            }
+            j += consumed;
         }
         [enc endEncoding];
         if (m->profile) m->stats.encode_seconds += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9;

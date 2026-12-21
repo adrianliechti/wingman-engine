@@ -38,32 +38,38 @@ static id<MTLBuffer> cache(WMMetal *m, unsigned count, unsigned bits) {
 
 // Compare both index scores and masks before ranking overwrites them.
 // Include partially filled key tiles, the budget transition, and ties.
-static void compare_index(WMMetal *m, unsigned pos, unsigned n) {
+static void compare_index(WMMetal *m, unsigned pos, unsigned n, bool individual) {
     @autoreleasepool {
-        unsigned groups=(pos+n)/4, budget=WM_QWEN_BUDGET/4;
+        unsigned groups=(pos+n)/(individual ? 1 : 4), budget=individual ? 2048 : WM_QWEN_BUDGET/4;
+        unsigned pitch=individual ? budget : groups+1;
+        id<MTLBuffer> weights=buffer(m,n*4,true);
         id<MTLBuffer> queries=buffer(m,n*512,true), keys=buffer(m,groups*128,true);
-        id<MTLBuffer> scores=buffer(m,n*groups,false), mask=buffer(m,n*(groups+1),false);
+        id<MTLBuffer> scores=buffer(m,n*groups,false), mask=buffer(m,n*pitch,false);
         wm_op ops[] = {
-            {.kind=Q_INDEX_SCORE, .groups=groups, .out=scores, .x=queries, .y=keys, .weight=queries,
-             .params={.width=128, .stride=budget, .headsPerKV=4, .xStep=512, .outStep=groups}},
-            {.kind=Q_SELECT_BLOCKS, .groups=1, .out=mask, .x=scores, .y=keys, .weight=queries,
-             .params={.width=groups, .stride=budget, .outStep=groups+1, .xStep=groups}}
+            {.kind=individual ? M_INDEX : Q_INDEX_SCORE, .groups=1, .out=scores, .x=queries, .y=keys, .weight=weights,
+             .params={.width=128, .stride=budget, .headsPerKV=4, .xStep=512, .wStep=4, .outStep=groups}},
+            {.kind=individual ? M_SELECT : Q_SELECT_BLOCKS, .groups=1, .out=mask, .x=scores, .y=keys, .weight=queries,
+             .params={.width=groups, .stride=budget, .outStep=pitch, .xStep=groups}}
         };
         float *ref=malloc(scores.length+mask.length);
         if (!ref) exit(1);
         unsigned flags=m->flags;
         int ids[64]={0};
         char error[WM_ERROR_SIZE]={0};
-        for (unsigned trial=0;trial<3;trial++) {
+        for (unsigned trial=0;trial<(n==64 ? 4 : 3);trial++) {
             // The last two cases exercise repeated scores across the cutoff
-            // and the all-zero row, where the first 512 blocks must win.
-            if (trial) for (unsigned i=0;i<n*groups;i++)
-                ((float *)scores.contents)[i]=trial==1 ? (float)(i%7) : 0.f;
+            // and the all-zero row, where the earliest positions must win.
+            if (trial==3) {
+                float *k=keys.contents;
+                for (unsigned i=128;i<groups*128;i++) k[i]=k[i%128]+1.e-6f*k[i];
+                memset(queries.contents,0,512*sizeof(float));
+            } else if (trial) for (unsigned i=0;i<n*groups;i++)
+                ((float *)scores.contents)[i]=trial==1 ? (float)(i%7)-(individual ? 3.f : 0.f) : (i%2 ? 0.f : -0.f);
             for (unsigned fast=0;fast<2;fast++) {
                 m->flags=fast ? flags : flags & ~WM_ATTN;
-                if (!trial) memset(scores.contents,0,scores.length);
+                unsigned skip=trial==1 || trial==2;
+                if (!skip) memset(scores.contents,0,scores.length);
                 memset(mask.contents,0,mask.length);
-                unsigned skip=trial ? 1 : 0;
                 if (wm_run(m,ops+skip,2-skip,ids,n,pos,NULL,0,error)) {
                     fprintf(stderr,"index execution failed: %s\n",error);
                     exit(1);
@@ -71,15 +77,17 @@ static void compare_index(WMMetal *m, unsigned pos, unsigned n) {
                 if (!fast) {
                     memcpy(ref,scores.contents,scores.length);
                     memcpy(ref+n*groups,mask.contents,mask.length);
-                } else if (memcmp(ref,scores.contents,scores.length) ||
+                // The matrix path uses approximate scores away from the
+                // cutoff. The selected mask must always match exactly.
+                } else if (((n<64 || skip) && memcmp(ref,scores.contents,scores.length)) ||
                            memcmp(ref+n*groups,mask.contents,mask.length)) {
-                    fprintf(stderr,"index mismatch at position %u, batch %u, trial %u\n",pos,n,trial);
+                    fprintf(stderr,"index mismatch at position %u, batch %u, trial %u, individual %d\n",pos,n,trial,individual);
                     exit(1);
                 }
             }
         }
         free(ref);
-        [queries release]; [keys release]; [scores release]; [mask release];
+        [weights release]; [queries release]; [keys release]; [scores release]; [mask release];
     }
 }
 
@@ -170,6 +178,49 @@ static void compare(WMMetal *m, unsigned pos, unsigned n, unsigned bits) {
     }
 }
 
+// Two groups of eight queries read one shared key and value per position.
+// The first partial batch straddles the point where selection starts.
+static void selected_attention(WMMetal *m, unsigned pos, unsigned n, unsigned bits) {
+    @autoreleasepool {
+        const unsigned heads=16, width=256, hidden=heads*width, window=2048;
+        unsigned limit=pos+n, pitch=heads*window;
+        id<MTLBuffer> q=buffer(m,n*hidden,true), k=cache(m,limit*width,bits);
+        id<MTLBuffer> v=cache(m,limit*width,bits), out=buffer(m,n*hidden,false);
+        id<MTLBuffer> list=buffer(m,n*window,false), scores=buffer(m,n*pitch,false);
+        float *selected=list.contents;
+        for (unsigned t=0;t<n;t++) for (unsigned i=0;i<window;i++)
+            selected[t*window+i]=floor((double)i*(pos+t+1)/window);
+        wm_op ops[]={
+            {.kind=SCORE, .groups=heads, .out=scores, .x=q, .y=k, .weight=list,
+             .params={.width=width, .stride=width, .headsPerKV=heads, .indexed=WM_SELECTED_KEYS,
+                      .kvBits=bits, .window=window, .xStep=hidden, .outStep=pitch, .wStep=window}},
+            {.kind=SOFTMAX, .groups=heads, .out=scores, .x=scores, .y=q, .weight=q,
+             .params={.width=width, .window=window, .xStep=pitch, .outStep=pitch}},
+            {.kind=MIX, .groups=hidden, .out=out, .x=scores, .y=v, .weight=list,
+             .params={.width=width, .stride=width, .headsPerKV=heads, .indexed=WM_SELECTED_KEYS,
+                      .kvBits=bits, .window=window, .xStep=pitch, .outStep=hidden, .wStep=window}}
+        };
+        int ids[64]={0};
+        char error[WM_ERROR_SIZE]={0};
+        unsigned flags=m->flags;
+        float *ref=malloc(out.length);
+        if (!ref) exit(1);
+        m->flags &= ~WM_ATTN;
+        if (wm_run(m,ops,3,ids,n,pos,ref,out.length,error)) {
+            fprintf(stderr,"selected attention reference failed: %s\n",error);
+            exit(1);
+        }
+        m->flags=flags;
+        memset(out.contents,0xff,out.length);
+        if (wm_run(m,ops,3,ids,n,pos,NULL,0,error) || memcmp(ref,out.contents,out.length)) {
+            fprintf(stderr,"selected attention mismatch at %u, batch %u, bits %u: %s\n",pos,n,bits,error);
+            exit(1);
+        }
+        free(ref);
+        [q release]; [k release]; [v release]; [out release]; [list release]; [scores release];
+    }
+}
+
 // Compare one full attention pass to the same prompt with only a few
 // rows of score storage. An odd batch leaves a short final slice.
 static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
@@ -239,6 +290,9 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
         branch[1].x=rotated;
         unsigned anchor=window ? slots*3-4 : pos;
         for (unsigned bits=0;bits<=8;bits+=4) {
+            selected_attention(m,2044,13,bits);
+            selected_attention(m,8101,32,bits);
+            selected_attention(m,131071,1,bits);
             wm_op writes[]={
                 {.kind=PROJECT, .out=values, .params={.stride=width,.slots=slots}},
                 {.kind=Q_ROPE4, .out=keys, .params={.stride=width,.slots=slots}}
@@ -387,7 +441,7 @@ int main(void) {
     @autoreleasepool {
         NSMutableString *source = [NSMutableString string];
         for (NSString *name in @[@"params.h", @"kernels.metal", @"qwen4.metal", @"mistral.metal",
-                                  @"inkling.metal", @"dflash.metal", @"prefill.metal", @"experts.metal", @"decode.metal"]) {
+                                  @"inkling.metal", @"dflash.metal", @"selector.metal", @"prefill.metal", @"experts.metal", @"decode.metal"]) {
             NSString *path = [@"native" stringByAppendingPathComponent:name];
             NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
             if (!text) {
@@ -402,10 +456,17 @@ int main(void) {
             fprintf(stderr, "%s\n", error);
             return 1;
         }
-        compare_index(m,2045,19);
-        compare_index(m,16373,32);
-        compare_index(m,131071,1);
+        for (int individual=0;individual<=1;individual++) {
+            compare_index(m,2045,19,individual);
+            compare_index(m,16373,32,individual);
+            compare_index(m,16373,64,individual);
+            compare_index(m,130997,64,individual);
+            compare_index(m,131071,1,individual);
+        }
         for (unsigned bits=0;bits<=8;bits+=4) {
+            selected_attention(m,2044,13,bits);
+            selected_attention(m,8101,32,bits);
+            selected_attention(m,131071,1,bits);
             if (bits) {
                 compare(m, 0, 8, bits);
                 compare(m, 1234, 33, bits);

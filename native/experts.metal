@@ -158,10 +158,26 @@ inline void wm_stage_expert(threadgroup float4 *dst, device const uint *w,
     }
 }
 
+// The affine kernels can issue their reads while the previous tile is
+// still in use. Only the writes to staging memory need to wait.
+struct wm_expert_word {
+    uint codes;
+    wm_affine affine;
+};
+
+inline wm_expert_word wm_load_expert(device const uint *w, uint index, constant wm_params &p) {
+    return {w[index],wm_affine4(w,index,p)};
+}
+
+inline void wm_store_expert(threadgroup float4 *dst, wm_expert_word word) {
+    dst[0]=wm_unpack4(word.codes,word.affine.scale,word.affine.bias);
+    dst[1]=wm_unpack4(word.codes>>16,word.affine.scale,word.affine.bias);
+}
+
 // Each SIMD group owns eight output channels, advancing over 32 features
 // at a time. Qwen's gate and up share an activation and are fused before
 // the scatter. Mistral applies a clamped squared ReLU to a single product.
-template<uint N, bool Pair>
+template<uint N, bool Pair, bool Affine>
 inline void wm_routed_mm(
     device float *out, device const float4 *x, device const uint *w,
     constant wm_params &p, device const wm_route_tile &route,
@@ -181,14 +197,26 @@ inline void wm_routed_mm(
         if (Pair) ups[j]=make_filled_simdgroup_matrix<float,8,8>(0);
     }
     for (uint k=0;k<k8;k+=4) {
-        if (local<N) {
-            uint i=2*(input*k8+k+col);
-            mem[2*tid]=x[i];
-            mem[2*tid+1]=x[i+1];
-        }
         uint base=wrow*k8+k+col;
-        wm_stage_expert(mem+256+2*tid,w,p,base);
-        if (Pair) wm_stage_expert(mem+512+2*tid,w,p,base+p.stride*k8);
+        uint i=2*(input*k8+k+col);
+        float4 left=x[i], right=x[i+1];
+        wm_expert_word gate,up;
+        if (Affine) {
+            gate=wm_load_expert(w,base,p);
+            if (Pair) up=wm_load_expert(w,base+p.stride*k8,p);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (local<N) {
+            mem[2*tid]=left;
+            mem[2*tid+1]=right;
+        }
+        if (Affine) {
+            wm_store_expert(mem+256+2*tid,gate);
+            if (Pair) wm_store_expert(mem+512+2*tid,up);
+        } else {
+            wm_stage_expert(mem+256+2*tid,w,p,base);
+            if (Pair) wm_stage_expert(mem+512+2*tid,w,p,base+p.stride*k8);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i=0;i<32;i+=8) {
             simdgroup_float8x8 g,u;
@@ -201,8 +229,8 @@ inline void wm_routed_mm(
                 if (Pair) simdgroup_multiply_accumulate(ups[j],v,u,ups[j]);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j=0;j<N/8;j++) {
         simdgroup_store(sums[j],a+256*j+sg*8,32,0,false);
         if (Pair) simdgroup_store(ups[j],b+256*j+sg*8,32,0,false);
@@ -222,36 +250,40 @@ inline void wm_routed_mm(
     }
 }
 
-kernel void wm_expert_mm(
-    device float *out [[buffer(0)]],
-    device const float4 *x [[buffer(1)]],
-    device const uint *w [[buffer(3)]],
-    constant wm_params &p [[buffer(4)]],
-    device const wm_route_tile *tiles [[buffer(6)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]]) {
+template<bool Pair, bool Affine>
+inline void wm_expert_tile(device float *out, device const float4 *x, device const uint *w,
+                            constant wm_params &p, device const wm_route_tile *tiles,
+                            uint2 group, ushort tid, ushort sg, threadgroup float4 *mem) {
     if (group.y>=tiles[0].count) return;
-    threadgroup float4 mem[768];
     device const wm_route_tile &route=tiles[group.y+1];
     uint n=route.count;
     uint row=group.x*32;
     // Compaction assigns slots atomically. A short tail of a busier
     // expert must use the same K order as its full tiles, regardless of
     // which tokens won the last slots. Tiles for each expert are adjacent.
-    if ((p.format==4 || p.format==WM_MXFP4) && n<=8 &&
+    if ((Affine || p.format==WM_MXFP4) && n<=8 &&
         (group.y==0 || tiles[group.y].expert!=route.expert)) {
-        uint start=row+sg*8;
-        if (!p.headsPerKV && p.format==4)
-            wm_fragment_tile<1,true,true>(out,x,w,p,start,tid%32,n,route.slots,route.expert);
-        else
-            wm_fragment_tile<1,true,false>(out,x,w,p,start,tid%32,n,route.slots,route.expert);
-    } else if (!p.headsPerKV && p.format!=WM_MXFP4) {
-        if (n<=16) wm_routed_mm<16,true>(out,x,w,p,route,row,tid,sg,mem);
-        else wm_routed_mm<32,true>(out,x,w,p,route,row,tid,sg,mem);
+        wm_fragment_tile<1,true,Pair>(out,x,w,p,row+sg*8,tid%32,n,route.slots,route.expert);
+    } else if (n<=16) {
+        wm_routed_mm<16,Pair,Affine>(out,x,w,p,route,row,tid,sg,mem);
     } else {
-        if (n<=16) wm_routed_mm<16,false>(out,x,w,p,route,row,tid,sg,mem);
-        else wm_routed_mm<32,false>(out,x,w,p,route,row,tid,sg,mem);
+        wm_routed_mm<32,Pair,Affine>(out,x,w,p,route,row,tid,sg,mem);
     }
 }
+
+// Gate/up uses one extra 32x32 tile. The down projection and both
+// Mistral projections only need two tiles.
+#define WM_EXPERT_TILE(name, pair, affine) \
+kernel void name(device float *out [[buffer(0)]], device const float4 *x [[buffer(1)]], \
+        device const uint *w [[buffer(3)]], constant wm_params &p [[buffer(4)]], \
+        device const wm_route_tile *tiles [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]], \
+        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float4 mem[pair ? 768 : 512]; \
+    wm_expert_tile<pair,affine>(out,x,w,p,tiles,group,tid,sg,mem); \
+}
+WM_EXPERT_TILE(wm_expert_gate, true, false)
+WM_EXPERT_TILE(wm_expert_mm, false, false)
+WM_EXPERT_TILE(wm_expert_q4_gate, true, true)
+WM_EXPERT_TILE(wm_expert_q4_down, false, true)
+#undef WM_EXPERT_TILE
 #endif

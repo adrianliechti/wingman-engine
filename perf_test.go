@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -253,6 +255,15 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 		report(decode)
 		return pp, tg, first, last
 	}
+	// A kernel comparison should catch divergent continuations even when
+	// the first and last predicted tokens happen to agree. Copy the first
+	// row before EOS masking, and hash both rows outside the timed sections.
+	var promptLogits []float32
+	var generated []int
+	if greedy && os.Getenv("WM_BENCH_HASHES") == "1" {
+		promptLogits = slices.Clone(logits)
+		generated = make([]int, decode)
+	}
 	step := func(i int) {
 		if !greedy {
 			logits = forward(i, i+1)
@@ -260,6 +271,9 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 		}
 		logits[e.cfg.EOS] = float32(math.Inf(-1))
 		id := check(logits)
+		if generated != nil {
+			generated[i-prefill] = id
+		}
 		var err error
 		logits, err = e.fullLogits(ctx, []int{id}, i)
 		if err != nil {
@@ -274,6 +288,16 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 	}
 	end := time.Now()
 	last := check(logits)
+	if generated != nil {
+		digest := sha256.New()
+		for _, row := range [][]float32{promptLogits, logits} {
+			if err := binary.Write(digest, binary.LittleEndian, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fmt.Printf("pos=%d first=%d last=%d logits=%x ids=%x\n", prefill, first, last,
+			digest.Sum(nil), sha256.Sum256([]byte(fmt.Sprint(generated))))
+	}
 	if save {
 		if err := e.run.checkpoint(false); err != nil {
 			t.Fatal(err)
@@ -369,7 +393,7 @@ func benchmarkPrecision(t *testing.T, dir string, opts Options, text string, pre
 		case c.Ink != nil:
 			cases = []trial{base, half, fp4, {label: "FP16 + FP4", opts: opts, half: true, fp4: true}}
 		case c.Muse != nil && c.Muse.NVFP4:
-			cases = []trial{base, fp4}
+			cases = []trial{base, fp4, {label: "FP16 + FP4", opts: opts, half: true, fp4: true}}
 		case c.Muse != nil:
 			cases = []trial{base, {label: "INT24 decode", opts: opts, int24: true}}
 		case c.Q4 != nil && opts.Bits != 0, c.M5 != nil && opts.Bits == 8:

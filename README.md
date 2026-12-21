@@ -10,8 +10,8 @@ Go text and image generation from raw Hugging Face safetensors. The core module 
 | --- | --- | ---: | --- |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) | Pack locally to 4 or 8 bits, or keep source precision | 113.66 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Muse Glimmer 1.5 30B INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | Original fractional INT4, higher-precision activations | 16.05 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
-| [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Original E2M1 weights with E4M3 block scales | 17.43 GB | MacBook Air M4 and DGX Spark |
-| [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Original MXFP4 experts with BF16 or locally packed INT8 dense weights | 63.33 GB | DGX Spark |
+| [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Original E2M1 weights with E4M3 block scales | 17.43 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
+| [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Original MXFP4 experts with BF16 or locally packed INT8 dense weights | 63.33 GB | MacBook Pro M4 Max and DGX Spark |
 | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c) | Original NVFP4 and MXFP8 experts, BF16 dense weights | 20.19 GB including DSpark | DGX Spark |
 | [Tiny Qwen4 fixture](internal/testmodel/write.go) | Deterministic chat reply of `OK` | Generated offline | `task demo` |
 
@@ -238,7 +238,7 @@ WINGMAN_METAL_BATCH=512 task server REPO=Qwen/Qwen4-35B-A3B NAME=qwen4-35b-a3b \
   BACKEND=metal BITS=4 EXPERT_GROUP_SIZE=64 KV_BITS=8 CONTEXT="$context" LISTEN=127.0.0.1:8081
 ```
 
-Use the [Wingman Agent command](#coding-agents) in another terminal for a short request, or [send a large source tree](#128k-and-256k-coding-on-the-m4-max) to exercise most of the window. The time to the first tool call depends on how many uncached tokens the agent sends.
+Use the [Wingman Agent command](#coding-agents) in another terminal for a short request, or [send a large source tree](#128k-and-256k-coding-on-the-m4-max-and-spark) to exercise most of the window. The time to the first tool call depends on how many uncached tokens the agent sends.
 
 ### DGX Spark
 
@@ -284,7 +284,7 @@ WINGMAN_CUDA_MUSE_INT24=1 task server REPO=meta-models/Muse-Glimmer-1.5-30B-INT4
   -- -dflash2 Muse-Glimmer-1.5-30B-INT4-assistant -draft-tree -draft-tokens 11
 ```
 
-For NVFP4, use its own assistant. Leave `WINGMAN_CUDA_FP4` unset for this workload. The three-proposal tree and the three-guess chain returned the same answer in 39.38 and 39.55 seconds respectively, each a median of three runs. Enabling calibrated FP4 with that tree took 64.39 seconds in one run and generated a longer answer.
+Use the NVFP4 assistant with the NVFP4 target. The command below uses the checkpoint's E2M1 weights and higher-precision activations.
 
 ```sh
 task download REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
@@ -293,7 +293,11 @@ task server REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4 NAME=muse \
   -- -dflash2 Muse-Glimmer-1.5-30B-NVFP4-assistant -draft-tree -draft-tokens 3
 ```
 
-For shorter prompts, `WINGMAN_CUDA_FP4=1` enables FP4 activations in the calibrated MLP projections. The Spark uses native FP4 Tensor Cores for prompt batches and integer dot products over the FP4 codes for decode and verification. Other projections retain higher-precision activations. See [prefill](#current-prefill-and-decode-throughput) and [DFlash-2](#speculative-decoding-measurements).
+On a Spark build with `CUDA_ARCH=sm_121a`, add **both** `WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1` for faster NVFP4 prefill. The [projection dispatcher](native/dispatch_projection.cuh) uses native FP4 Tensor Cores for calibrated feed-forward projections in prompt batches of at least 64 tokens. Other wide projections and fused attention can use FP16 operands with FP32 accumulation. Decode and verification keep higher-precision activations. This can change the answer. Check agreement with `task bench-activations MODEL=Muse-Glimmer-1.5-30B-NVFP4 BACKEND=cuda`.
+
+With only `WINGMAN_CUDA_FP4=1`, calibrated layers also use FP4 inputs during decode and verification, and attention keeps its FP32 reductions. At 16,384 input tokens on the Spark, this mode processed 427 tokens/s. The default processed 919 and the combination processed 1,422 in single runs. The [coding replay](#coding-agent-comparison) also measures time spent generating the answer.
+
+At 130,944 input tokens with FP32 KV, prefill went from 698 tokens/s by default to 971 with both switches. Decode stayed near 3.9 tokens/s and the greedy replies differed. On a separate 4,096-token prompt with 192 teacher-forced steps, FP16 + FP4 agreed with the default's top choice 185 times (mean KL 0.002417 nats). FP4 alone agreed 167 times (0.039829 nats). Reproduce the [precision check](#cuda-activation-precision) with `PREFILL=4096 DECODE=192`.
 
 ## Mistral 5 Nano Preview
 
@@ -927,7 +931,7 @@ WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1 task bench-intervals MODEL=Inkling-2-Mini
 
 #### Qwen4 prefill with packed KV on the Spark
 
-The earlier CUDA implementation scored every visible key with INT8 or INT4 KV and masked out unselected blocks afterward. The [compact kernels](native/attention.cuh) now read just the selected keys and values for eligible Qwen4 prompt batches. At 128K, changing this path increased INT8 KV prefill throughput by **6.30×** with the same weights and cache precision. Decoding still uses the single-token path.
+The earlier CUDA implementation scored every visible key with INT8 or INT4 KV and masked out unselected blocks afterward. The first [compact kernels](native/attention.cuh) read just the selected keys and values for eligible Qwen4 prompt batches. At 128K, changing this path increased INT8 KV prefill throughput by **6.30×** with the same weights and cache precision. The [newer measurements](#sparse-attention-on-both-gpus) include compact decode and verification.
 
 Each row is a single request for **130,944 input tokens** from *I promessi sposi* and **128 greedy decode steps**. We used INT4 weights with 64-value expert groups, the default CUDA batch limit of 2,048 and no MTP. These rates cover the entire prompt and exclude loading. The original INT8 run overlapped a CPU build for part of the test. The GPU ran one benchmark at a time.
 
@@ -949,7 +953,36 @@ task bench-intervals BACKEND=cuda EXPERT_GROUP_SIZE=64 KV_BITS=32 CONTEXT=131072
 WINGMAN_CUDA_FP16=1 task bench-intervals BACKEND=cuda EXPERT_GROUP_SIZE=64 KV_BITS=32 CONTEXT=131072 LENGTHS=130944
 ```
 
+### Sparse attention on both GPUs
+
+The Spark's biggest gain in **decode** came from carrying an ordered list of selected blocks all the way through softmax and value mixing. A 128K Qwen4 step visits 2,048 selected keys and at most three keys from the unfinished block. The old decode step still traversed the full history. For **prefill**, computing the selection scores on Tensor Cores made the largest difference with FP32 KV. The [selector](native/index.cuh) recomputes near-cutoff scores with the original FP32 reduction before resolving ties.
+
+The same 130,944-token input and 128 greedy steps as above ran once per configuration. Qwen4 used INT4 with 64-value expert groups. Mistral used INT8 dense weights and the original MXFP4 experts. We set `WINGMAN_CUDA_FP16=1` on the Spark. The FP16 projections and fused attention require FP32 KV. The table isolates two changes. The additional measurements below include later kernel tuning. All rates are in tokens/s.
+
+| Spark model and KV | Prefill at `1a07148` | With ordered block list | With matrix scoring | Decode at `1a07148` | Decode with both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 FP32 | 1,678 | 1,716 | 2,095 | 14.17 | 39.04 |
+| Qwen4 INT8 | 1,164 | 1,350 | 1,563 | 13.12 | 39.48 |
+| Qwen4 INT4 | 1,165 | 1,342 | 1,564 | 13.07 | 40.28 |
+| Mistral 5 Nano FP32 | 910 | Already indexed by position | 1,136 | 23.10 | 22.91 |
+
+Splitting the [Qwen4 residual update](native/scan.cuh) across four thread blocks for short batches raised FP32 KV decode further to **43.89 tokens/s** at 128K. Prefill was 2,096 tokens/s. At 16K, two runs with the separate decode kernel measured 47.27 and 47.88 tokens/s with a 43.57 tokens/s control between them.
+
+At 256K, the index keys can outgrow the Spark's L2 cache. Scheduling adjacent queries to share each tile of 64 keys reduced GPU time in the index matrix kernel from 14.98 to 5.20 seconds across 1,270 launches in two Nsight Systems profiles. With FP32 KV, overall prefill rose from 1,617 to 1,702 tokens/s for 262,016 input tokens. Decode measured 40.48 and 40.11 tokens/s.
+
+Within each comparison, hashes of the first and last logit vectors and all 128 generated token IDs matched across builds. Set `WM_BENCH_HASHES=1` with `task bench-intervals` to print those checks for greedy decoding without a draft model. This checks one passage per configuration. Changing weights, KV precision or activation rounding can change the answer.
+
+On the **M4 Max**, two separate full Qwen4 runs with INT8 KV measured 664 and 650 prefill tokens/s, in that order. To control for sustained load, we also replayed 80 identical 512-token batches between 8K and 128K, restoring recurrent state and alternating which path ran first. The sum of those batch times fell from 58.24 to 56.27 seconds with matrix scoring. All 80 logit vectors matched. The paired result measures only the sampled batches.
+
+A second paired test kept matrix scoring enabled and varied the other Metal kernels. The faster path uses smaller tiles for narrow projections, reuses each value across eight heads, transposes the attention score product and loads expert inputs ahead of the weights. Over 50 batches of 512 tokens starting at positions 8,192 through 33,280, the sum fell from 32.01 to 29.80 seconds (**7.4% higher throughput**). All 50 output logit vectors matched.
+
+With all changes enabled, the same **130,944 + 128** test with **INT8 KV** measured **1,678 prefill and 43.55 decode tokens/s on the Spark**, and **698 and 40.94 on the M4 Max**. Both matched their own `1a07148` logit and token checks. The Max control measured 46.47 decode tokens/s. Single runs on the Max varied with sustained load.
+
+Mistral on Metal also benefited from reusing each selected key and value across eight query heads. At 16,384 prompt tokens and 32 greedy steps, prefill went from 226 to 327 tokens/s and decode from 24.02 to 28.61. The same output checks passed.
+
 ### Kernel references
+
+[Basalt's Qwen4 scorer](https://github.com/jesdga95/basalt/blob/2c7ec421621d7cac0ca11a2e5af447ac2e8103d9/src/models/qwen4exp/kernels/qsa_select_scores.cuh) and [two-pass selection](https://github.com/jesdga95/basalt/blob/2c7ec421621d7cac0ca11a2e5af447ac2e8103d9/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh) informed the sparse attention work. Wingman keeps its own weight layout, rechecks candidates near the selection boundary in FP32 and uses separate [projection](native/dispatch_projection.cuh), [expert](native/dispatch_experts.cuh) and [attention](native/dispatch_attention.cuh) paths. The measurements here run Wingman. No Basalt build or model conversion is required.
 
 The CUDA kernels use [grouped experts](native/route_bf.cuh), [tiled attention](native/attention.cuh) and [recurrent scans](native/scan.cuh). Useful references include [ds4's Qwen4 implementation](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_qwen4_cuda.cuh) and [llama.cpp's quantized matrix multiplication](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-cuda/mmq.cuh). The Metal paths use SIMD-group matrix operations and compact routed tokens into tiles, informed by [ds4's routed projections](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/metal/mistral5.metal) and llama.cpp’s [large](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-metal/kernels/mul_mm.metal) and [small](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-metal/kernels/mul_mv_mma.metal) Metal projections. Neither project is a runtime dependency.
 
@@ -992,13 +1025,31 @@ On Apple silicon, Metal uses one command buffer per prompt chunk. [Dense project
 
 Both GPU backends [reuse temporary buffers](internal/graph/scratch.go) for intermediate results with disjoint lifetimes. Each layer keeps its own recurrent history for chat and prompt reuse. The GPU sizes each chunk using the number of visible keys. It bounds the score workspace separately from KV storage. On long Qwen4 prompts, Metal and CUDA can limit each score row to 2,048 selected keys plus up to three unpooled tokens per head with FP32, INT8 or INT4 KV. The [CUDA prefill kernels](native/attention.cuh) unpack only the selected blocks, sharing each key across eight query heads and each value across four. The [CUDA test](testdata/attention.cu) checks the output against dense masked attention with the same KV precision, including a batch that ends at position 131,072.
 
-To choose those keys, [Qwen4 on Metal](native/prefill.metal) scores eight blocks at a time with the same four query heads. Four histogram passes find the cutoff for the 512 highest scoring blocks. Ties go to the earliest blocks. Each group of four SIMD lanes gets a list of its selected blocks. Softmax and [decode](native/decode.metal) skip gaps while preserving the order of additions within each lane. The [Metal tests](testdata/attention.m) compare scores and masks bit for bit with the original kernels, including rows where every score is zero.
+The [Metal selector](native/selector.metal) and [CUDA indexer](native/index.cuh) score four learned query heads against 128-channel keys. Qwen4 selects 512 four-token blocks. Mistral selects 2,048 individual positions with signed head weights. On eligible prompt tiles, Metal uses FP32 SIMD-group matrix products. CUDA uses BF16 Tensor Cores with a leading term and two residual products. Both find a coarse cutoff, bound the possible score error using the query and key norms, and recompute candidates near the cutoff using the original FP32 reduction. The final radix pass breaks ties by earliest position. Standalone scores and short tails retain the original dot products.
+
+The [CUDA selector](native/selector.cuh) can emit ordered block offsets directly. The [Metal dispatcher](gpu_metal_darwin.m) groups ranking, scoring, softmax and mixing so they agree on one compact layout. Both preserve the accumulation order within a lane. The [Metal](testdata/attention.m) and [CUDA](testdata/attention.cu) tests compare selected positions and attention outputs with reference kernels, including signed scores, near ties, zero queries and partially filled blocks.
 
 On macOS 15 and later, Wingman requests [Metal residency](https://developer.apple.com/documentation/metal/mtlresidencyset) for mapped weights while validating subsequent files on unified-memory devices. It stops adding weights above the recommended working set and ends the request after the first GPU command completes. This follows the idea behind [Splash’s residency management](https://github.com/incoai/splash/blob/f3e5792cbc15d0faeea8236c0e62cb3caba0f9d4/runtime/metal/Residency.hpp). Set `WINGMAN_METAL_RESIDENCY=0` to disable the loading hint.
 
 The prompt batch controls how many input tokens the GPU processes together. Lower it to reduce temporary memory use. For Qwen4 and Mistral, `WINGMAN_METAL_BATCH` defaults to 512 and accepts 1–1,024. `WINGMAN_CUDA_BATCH` defaults to 2,048 and accepts 1–2,048. For Muse the default and maximum are 512 on Metal and 1,024 on CUDA. Inkling uses up to 512 on Metal and 2,048 on CUDA. Its sliding attention reserves 2,048 extra slots so a prompt chunk never overwrites keys it still needs. Use `WINGMAN_METAL_GROUPED=0 task bench` to disable grouped experts.
 
 `task test-gpu` compares device logits with Go at source, 4-bit and 8-bit precision. The small test model exercises both attention types, including block selection. The published context limit comes from the model metadata. Qwen4 indexes blocks of keys. Mistral indexes individual keys. Both allocate the index up front. With Qwen4 and Muse on Metal, [linear KV buffers](gpu_native.go) start at up to 4,096 positions and grow in multiples of 4,096 up to the context limit. They retain the largest allocation until the engine closes. Muse’s 13 full-attention layers start at 104 MiB for FP32 KV and grow to 3.25 GiB at 131,072 tokens. Its 39 sliding layers keep 195 MiB of FP32 KV at this context size. The assistant has a separate cache. Mistral and Qwen4 on CUDA reserve KV up front.
+
+### Matrix operations on the M4 Max
+
+The 40-core [M4 Max](https://support.apple.com/en-us/121554) reported `applegpu_g16s`, [Apple9](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf), Metal 4, 32 lanes per SIMD group and 32 KiB of threadgroup memory. Wingman uses 8×8 SIMD-group matrices on the GPU. The CPU separately reports SME and SME2. The probe below ran FP32, FP16 and BF16 outer products into FP32, and signed INT8 into INT32, with a 512-bit streaming vector length. These Metal shaders don't use the CPU matrix unit or the separate Neural Engine.
+
+[Metal Performance Primitives](https://developer.apple.com/download/files/Metal-Performance-Primitives-Programming-Guide.pdf) accepts low-bit tensor types on this GPU. Apple describes [dedicated GPU Neural Accelerators](https://developer.apple.com/videos/play/tech-talks/111432/) starting with M5 and A19. Earlier GPUs run optimized shaders. A successful INT4 or FP4 operation on the M4 therefore tells us which formats we can submit, without establishing a native low-bit instruction.
+
+The optional [probe](testdata/metal-matrix.mm) checks every output and times a 16×16×512 product with reused inputs. On the Max, median rates across seven timings were 15.04 TOP/s for FP16 × FP16, 13.64 for FP16 × INT4, 11.06 for FP4 × FP4 and 10.14 for FP16 × MXFP4. These are hot matrix products. Qwen4's affine INT4 weights also need a per-group scale and offset. Muse's NVFP4 and Mistral's MXFP4 use different block sizes and scales.
+
+```sh
+# Optional on Apple silicon with the macOS 27 SDK and Metal 4.1
+mkdir -p .cache
+clang++ -O2 -std=c++17 -mcpu=native -fobjc-arc -framework Foundation -framework Metal \
+  testdata/metal-matrix.mm -o .cache/metal-matrix
+.cache/metal-matrix
+```
 
 ### DGX Spark
 
@@ -1013,7 +1064,7 @@ On CUDA, the [router](native/experts.cuh) groups tokens by expert and reduces th
 
 With FP32 KV and a compatible CUDA 12+ build, fused attention processes prompt batches of at least 32 tokens. It uses temporary FP16 query, key and value vectors with FP32 accumulation and an online softmax. Verification and decode still use the FP32 KV cache.
 
-- Muse INT4 and higher-precision NVFP4 automatically use a [16-head kernel](native/muse_flash.cuh) up to position 262,144. A warp shares each key and value across the 16 query heads. Full prompt batches can continue after the sliding window wraps. Calibrated Muse keeps FP32 attention. Its [sliding-window kernel](native/attention.cuh) preserves the order of the separate reductions.
+- Muse INT4 and higher-precision NVFP4 automatically use a [16-head kernel](native/muse_flash.cuh) up to position 262,144. A warp shares each key and value across the 16 query heads. Full prompt batches can continue after the sliding window wraps. Muse with only the FP4 switch keeps FP32 attention. Its [sliding-window kernel](native/attention.cuh) preserves the order of the separate reductions.
 - For Qwen4 and Mistral 5 with packed dense weights, or for Inkling, set `WINGMAN_CUDA_FP16=1` to enable [fused attention](native/flash.cuh) through 131,072 tokens. Inkling processes eight consecutive positions together and accounts for its learned relative biases and attention sink. At the limit, Inkling uses 512 MiB of temporary space for the FP16 keys and values. Beyond it, the engine switches to smaller prompt batches and separate attention kernels.
 
 To isolate CUDA paths in benchmarks, set `WINGMAN_CUDA_GROUPED=0`, `WINGMAN_CUDA_ATTENTION=0` or `WINGMAN_CUDA_TENSOR=0` individually.
@@ -1136,6 +1187,31 @@ We split the [17-tool coding request](#coding-agent-measurements) just before th
 
 These are single requests with a 131,072-token capacity. For a growing conversation where you append each tool result, use automatic reuse. Explicit mode limits reuse to the marked prefix.
 
+### Coding agent comparison
+
+We sent one request per configuration to a fresh server, using the same 17 tools from Wingman Agent `5daff527` and the complete `engine.go`, `internal/checkpoint/weight.go` and `prefix.go` from `8a52127`. The question asked for one read of `paths.go`, the snapshot and packed-weight directories, and the exact INT4 cache layout. We checked the path and returned the numbered file. The harness never executed model-generated commands.
+
+Times exclude loading. **Tool** runs from submitting the request to receiving the complete call. **Text** starts when the client sends the file and ends with the first visible text. **Both** includes both completed responses. Each row used greedy decoding with reasoning off and a 768-token limit per turn. Tokenizers and reply lengths differ.
+
+| Machine | Model and predictor | Input tokens | Tool | Text | Both | Reply tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| M4 Max | Qwen4 | 18,984 | 27.14 s | 0.87 s | 33.65 s | 289 |
+| M4 Max | Qwen4, MTP 2 | 18,984 | 26.77 s | 0.91 s | 30.96 s | 289 |
+| M4 Max | Mistral 5 Nano, MTP 1 | 18,444 | 59.17 s | 5.52 s | 69.07 s | 301 |
+| M4 Max | Muse INT4, tree 7 | 17,853 | 142.59 s | 18.24 s | 169.59 s | 485 |
+| M4 Max | Muse NVFP4, tree 3 | 17,853 | 168.39 s | 28.14 s | 222.84 s | 606 |
+| Spark | Qwen4 | 18,984 | 9.32 s | 0.41 s | 17.05 s | 309 |
+| Spark | Qwen4, MTP 2 | 18,984 | 9.06 s | 0.39 s | 13.83 s | 309 |
+| Spark | Mistral 5 Nano, MTP 1 | 18,444 | 15.90 s | 4.63 s | 25.02 s | 302 |
+| Spark | Muse INT4, tree 11 | 17,853 | 21.22 s | 9.51 s | 36.40 s | 485 |
+| Spark | Muse NVFP4, tree 3 | 17,853 | 24.02 s | 12.55 s | 44.56 s | 446 |
+| Spark | Muse NVFP4, FP16 + FP4, tree 3 | 17,853 | 16.66 s | 14.08 s | 39.83 s | 503 |
+| Spark | Inkling-2-Mini, DSpark 1 | 23,109 | 19.07 s | 18.53 s | 54.06 s | 745 |
+
+Qwen4 used INT4 weights with 64-value expert groups and INT8 KV on the Max or FP32 KV on the Spark. All other models used FP32 KV. Mistral kept its MXFP4 experts with INT8 dense weights. Each Muse Glimmer 1.5 30B checkpoint used its matching DFlash-2 assistant. On CUDA, Qwen4 and Mistral enabled FP16 prefill, Muse INT4 enabled INT24 decode, and Inkling enabled FP16 and FP4.
+
+All twelve runs made the requested call and returned `affine-q4-bf16-ls-v3`. Each repeated its own answer exactly on retry. MTP reduced Qwen4's generation time while barely changing the wait for the first call.
+
 ### 128K coding agent test on Metal
 
 The [Qwen4 MacBook Air command](#macbook-air-m4-32-gb) allows 131,072 tokens across the input and reply. With INT8 KV the target’s KV and index start at **205 MiB**, reach **385 MiB** for the exchange below and can grow to **1.56 GiB** at full capacity. The [MTP predictor](pkg/model/qwen/plan.go) stores four FP32 residual streams per position. On Metal its history starts at 128 MiB, reaches 640 MiB in this exchange and could reach 4 GiB at full capacity. These sizes exclude weights, predictor KV and scratch space.
@@ -1156,7 +1232,7 @@ The server accepts [native Qwen4 function and parameter tags](pkg/model/qwen/too
 
 #### Full-window test on Metal
 
-Each run fills the window with a single prompt from *I promessi sposi* followed by **128 greedy decode steps**. Qwen4 uses INT4 weights, 64-value groups for routed experts, INT8 KV, 512-token prompt batches and ordinary decoding. Prefill covers the entire input. The [coding agent test](#128k-and-256k-coding-on-the-m4-max) reserves space for a tool result and reply.
+Each run fills the window with a single prompt from *I promessi sposi* followed by **128 greedy decode steps**. Qwen4 uses INT4 weights, 64-value groups for routed experts, INT8 KV, 512-token prompt batches and ordinary decoding. Prefill covers the entire input. The [coding agent test](#128k-and-256k-coding-on-the-m4-max-and-spark) reserves space for a tool result and reply.
 
 | Device | Window | Input tokens | Prefill time | Prefill tokens/s | Decode tokens/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1196,20 +1272,25 @@ The standard Spark runs and both Air runs gave the full snapshot paths. The Spar
 
 On the Spark, both standard configurations returned the same 490-token answer. Two MTP guesses helped with that longer answer after a small tool result. The [128-token probes](#filling-a-128k-window) include predictor setup after much larger additions to the prompt. The effect of drafting depends on how much new input and output each turn contains.
 
-#### 128K and 256K coding on the M4 Max
+#### 128K and 256K coding on the M4 Max and Spark
 
-With **125,975 input tokens**, the M4 Max requested `paths.go` in **3m 23s**, compared with **13m 19s** on the Air (3.93×). Both used the same token count, 17 tools and the [same Metal settings](#macbook-pro-m4-max-128-gb) with 512-token batches. The Max used a fresh Wingman Agent capture and a different selection of source files. Use the [fixed-text test](#full-window-test-on-metal) for a comparison with identical input.
+At **125,975 input tokens**, Qwen4 requested `paths.go` in **2m 59s** on the M4 Max, **1m 22s** on the Spark with INT8 KV and **1m 02s** on the Spark with FP32 KV and FP16 prefill. The M4 Air took **13m 19s** with the same [Metal settings](#macbook-pro-m4-max-128-gb) and token count, using an earlier capture and a different set of files. Use the [fixed-text test](#full-window-test-on-metal) to compare the Macs on identical input.
 
-We replayed two requests from Wingman Agent `5daff527` through `/v1/responses`. Each started with an empty prompt cache, greedy decoding, reasoning off and a limit of 768 output tokens per turn. We validated a single `read` call for `paths.go`, returned the numbered contents, then repeated that follow-up to measure prompt reuse. Timings exclude server startup and reading the file. A model download ran in the background during part of the 256K test.
+We replayed two Wingman Agent `5daff527` requests through `/v1/responses` with 17 tools, an empty prompt cache, greedy decoding, reasoning off and a 768-token limit per turn. Every run used INT4 weights with 64-value expert groups, no MTP, and batches of up to 512 tokens on Metal or 2,048 on CUDA. We checked for one `read` call on `paths.go`, returned the numbered file, then retried the follow-up.
 
-| Window | Input tokens | Read call | First text after file | Both turns | Reply tokens | Retry to first text |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 128K | 125,975 | 203.43 s | 0.96 s | 211.53 s | 312 | 23 ms |
-| 256K | 257,047 | 477.75 s | 1.83 s | 487.21 s | 287 | 43 ms |
+**Read** measures time to the complete call with the [updated kernels](#sparse-attention-on-both-gpus). **Prior read** is the previous build at the same precision. **Text** measures the wait for visible text after submitting the file. **Both** includes both complete responses. Times exclude startup and file reading.
 
-The two prompts contained 42 and 110 source files from `8a52127`. The INT4 layout string appeared once, near tokens 58,541 and 123,797 respectively. Both answers recovered `affine-q4-bf16-ls-v3`, described the path overrides and defaults, and matched their own retries exactly. After the file came back, the server reused 126,000 of 126,627 tokens at 128K and 257,072 of 257,699 at 256K. Each follow-up needed only 627 new input tokens.
+| Device and KV | Input tokens | Prior read | Read | Text | Both | Reply tokens | Retry to first text |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M4 Max INT8 | 125,975 | 203.43 s | 178.70 s | 0.92 s | 186.57 s | 312 | 22 ms |
+| M4 Max INT8 | 257,047 | 477.75 s | 428.07 s | 1.00 s | 436.34 s | 287 | 42 ms |
+| Spark INT8 | 125,975 | 109.39 s | 82.20 s | 0.65 s | 89.03 s | 280 | 24 ms |
+| Spark FP32 | 125,975 | 76.12 s | 61.68 s | 0.63 s | 68.71 s | 277 | 27 ms |
+| Spark FP32 | 257,047 | — | 149.45 s | 0.83 s | 158.17 s | 320 | 71 ms |
 
-On the **DGX Spark**, the updated [CUDA path with INT8 KV](#qwen4-prefill-with-packed-kv-on-the-spark) handled the same 125,975-token request with groups of 64 and the default CUDA batch limit. It requested `paths.go` in **109.39 s** and started the answer **0.85 s** after receiving the file. Both turns took **131.20 s**, including a 280-token reply. The answer recovered the layout string, its `-g64` suffix and both default directories. The retry reproduced the answer and started streaming in 24 ms. This run used a different capture and KV precision from the earlier [Spark replays](#coding-with-a-nearly-full-window).
+The prompts included 42 and 110 files from `8a52127`. The INT4 layout appeared once, near tokens 58,541 and 123,797 respectively. Each answer recovered `affine-q4-bf16-ls-v3`, described the path overrides and defaults, and matched its retry byte for byte. For the four rows with an earlier measurement, the replies also matched their respective earlier builds. The server reused 126,000 of 126,627 tokens at 128K and 257,072 of 257,699 at 256K. Each follow-up added 627 input tokens.
+
+These are single-request latencies. A background download overlapped part of the original 256K Mac run. The updated Mac runs used the new selector before the projection and expert tile changes. The [paired Metal measurements](#sparse-attention-on-both-gpus) isolate those changes.
 
 For a live example, start the [M4 Max server](#macbook-pro-m4-max-128-gb) with the desired context. From the project root in another terminal, pipe source files into Wingman Agent. This leaves `paths.go` out so the agent has to request it. The file list comes from a pinned checkout. With Wingman Agent `5daff527` and 17 tools, the two examples produced about 126K and 257K input tokens. Local instructions and tools can change the count.
 
@@ -1244,9 +1325,16 @@ Both called `read` on `paths.go` and explained the two directory settings correc
 
 ### Why the first tool call takes longer
 
-The first Qwen4 request processes every uncached input token through all 40 layers. The server then waits for the complete tool arguments before releasing the call. In the [earlier 128K replay](#coding-with-a-nearly-full-window), returning the file reused the whole prompt and 25 of the 26 generated tokens. Only 673 new input tokens needed processing. The [M4 Max replays](#128k-and-256k-coding-on-the-m4-max) needed 627. Repeating the follow-up skipped prefill entirely.
+The first Qwen4 request processes every uncached input token through all 40 layers. The server then waits for the complete tool arguments before releasing the call. In the [earlier 128K replay](#coding-with-a-nearly-full-window), returning the file reused the whole prompt and 25 of the 26 generated tokens. Only 673 new input tokens needed processing. The [M4 Max replays](#128k-and-256k-coding-on-the-m4-max-and-spark) needed 627. Repeating the follow-up skipped prefill entirely.
 
-On the M4 Max we profiled the final 512 tokens of a 16,384-token prompt using 4-bit weights, expert groups of 64 and INT8 KV. Dense projections took **44%** of the sampled GPU time, routed experts **27%**, and attention scores, softmax and value mixing **12%**. Scoring and selecting blocks took another **1.5%**. Sparse attention limits the number of keys used in each weighted sum. The GPU still has to run the projections and experts for every new token. The proportions can change at longer contexts.
+On the M4 Max we sampled two 512-token batches in a single 256K run with matrix scoring, 4-bit weights, expert groups of 64 and INT8 KV. The table shows shares of sampled GPU time before the later changes to projection and expert tiles.
+
+| Batch starts at | Dense projections | Routed experts | Attention scores, softmax and values | Index scoring and selection |
+| ---: | ---: | ---: | ---: | ---: |
+| 15,872 | 44.9% | 27.7% | 12.3% | 0.9% |
+| 261,120 | 37.4% | 22.9% | 11.5% | 10.8% |
+
+Sparse attention limits the number of keys used in each weighted sum. The index still scores a growing history of candidate blocks. Projections and experts run for every new token and together account for over 60% of GPU time even near 256K.
 
 We also tried the [image projection path](gpu_metal_darwin.m) for Qwen4 text on the M4 Max. A prototype cached 342 unpacked FP16 matrices at a cost of 2.99 GiB. After warmup it reached 947 versus 822 tokens/s at 8,192 tokens (four runs per mode, median). At 130,944 tokens the current kernel took 193.84 seconds and the prototype took 198.34 seconds in one paired run. CPU tests ran during part of the first pass. The prototype agreed on 118 of 128 next-token choices for the same continuation. We kept the existing text kernel.
 

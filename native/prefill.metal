@@ -1,9 +1,3 @@
-// The softmax and decode kernels share the records from wm_rank_blocks.
-// A record packs its original 32-token row and a one-based block rank.
-// The 2,048-token budget plus a partial block needs ten bits for rank.
-#define WM_RANK_BITS 10u
-#define WM_RANK_MASK ((1u << WM_RANK_BITS)-1u)
-
 // Four SIMD groups split a prompt tile into quadrants. Expand a packed
 // word once and use it for every prompt row in that threadgroup.
 #if defined(WM_MATRIX)
@@ -197,10 +191,18 @@ kernel void wm_project_mm(
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 mem[768];
-    if (p.batch>32)
-        wm_dense_tile<64,32>(out,x,w,p,tile,tid,sg,mem);
-    else
-        wm_dense_tile<32,32>(out,x,w,p,tile,tid,sg,mem);
+    wm_dense_tile<64,32>(out,x,w,p,tile,tid,sg,mem);
+}
+
+// Smaller tiles double the available workgroups for Qwen's narrow
+// BF16 projections and use 8 KiB of staging memory per group.
+kernel void wm_project_small(
+    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const uint *w [[buffer(3)]], constant wm_params &p [[buffer(4)]],
+    uint2 tile [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 mem[512];
+    wm_dense_tile<32,32>(out,x,w,p,tile,tid,sg,mem);
 }
 
 // A full fractional INT4 tile advances 64 columns per pair of barriers.
@@ -347,129 +349,8 @@ kernel void wm_score_mm(
     }
 }
 
-// One SIMD group reuses the four query heads across eight pooled keys.
-// Preserve the lane assignment and reduction order of wm_index_score.
-kernel void wm_index_tile(
-    device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
-    device const float *keys [[buffer(2)]], constant wm_params &p [[buffer(4)]],
-    uint2 tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
-    uint count=(p.position+tile.y+1)/4, first=tile.x*8;
-    if (count<=p.stride || first>=count) return;
-    q+=tile.y*p.xStep;
-    out+=tile.y*p.outStep;
-    float values[8][4];
-    for (uint i=0;i<8;i++) {
-        uint key=min(first+i,count-1);
-        for (uint u=0;u<4;u++) values[i][u]=keys[key*128+u*32+lane];
-    }
-    float scores[8]={};
-    for (uint head=0;head<4;head++) {
-        float a[4];
-        for (uint u=0;u<4;u++) a[u]=q[head*128+u*32+lane];
-        for (uint i=0;i<8;i++) {
-            float dot=0;
-            for (uint u=0;u<4;u++) dot+=a[u]*values[i][u];
-            scores[i]+=fmax(0.f,simd_sum(dot));
-        }
-    }
-    if (!lane) for (uint i=0;i<8 && first+i<count;i++)
-        out[first+i]=scores[i]/sqrt(float(p.width));
-}
-
-// The scores are nonnegative floats. Find the cutoff one byte at a time,
-// keeping the number of places still open within the winning bucket.
-// Each SIMD group has its own histogram to reduce atomic contention.
-kernel void wm_select_radix(
-    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
-    constant wm_params &p [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]]) {
-    uint count=(p.position+tile.y+1)/4;
-    x+=tile.y*p.xStep;
-    out+=tile.y*p.outStep;
-    if (count<=p.stride) {
-        for (uint i=tid;i<=count;i+=256) out[i]=1.f;
-        return;
-    }
-    threadgroup atomic_uint bins[8*256];
-    threadgroup uint sizes[8], state[3];
-    uint prefix=0, need=p.stride;
-    for (int shift=24;shift>=0;shift-=8) {
-        for (uint j=0;j<8;j++) atomic_store_explicit(bins+256*j+tid,0,memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i=tid;i<count;i+=256) {
-            uint bits=(as_type<uint>(x[i])^prefix)>>uint(shift);
-            if (bits<256) atomic_fetch_add_explicit(bins+256*sg+bits,1,memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint hits=0, bucket=255-tid;
-        for (uint j=0;j<8;j++) hits+=atomic_load_explicit(bins+256*j+bucket,memory_order_relaxed);
-        // Visit buckets in descending order. Add the totals of earlier
-        // SIMD groups to get the number of scores above this bucket.
-        uint offset=simd_prefix_exclusive_sum(hits);
-        if (lane==31) sizes[sg]=offset+hits;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        offset+=simd_sum(lane<sg ? sizes[lane%8] : 0u);
-        if (offset<need && offset+hits>=need) {
-            state[0]=prefix|(bucket<<uint(shift));
-            state[1]=need-offset;
-            state[2]=hits;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix=state[0];
-        need=state[1];
-    }
-    float cutoff=as_type<float>(prefix);
-    if (state[2]==need) {
-        for (uint i=tid;i<count;i+=256) out[i]=float(x[i]>=cutoff);
-    } else if (!sg) {
-        // A tie straddles the cutoff. Keep the earliest blocks first.
-        for (uint base=0;base<count;base+=32) {
-            uint i=base+lane;
-            bool equal=i<count && x[i]==cutoff;
-            uint rank=simd_prefix_exclusive_sum(uint(equal));
-            uint ties=simd_sum(uint(equal));
-            if (i<count) out[i]=float(x[i]>cutoff || (equal && rank<need));
-            need-=min(need,ties);
-        }
-    }
-    if (!tid) out[count]=1.f;
-}
-
-// Reuse the score buffer for a chronological list of absolute offsets.
-// In the old mask, keep a separate list for each group of four lanes.
-// This lets softmax and decode skip gaps without changing the order of
-// additions within a lane. Zero terminates a list that has unused space.
-kernel void wm_rank_blocks(
-    device float *list [[buffer(0)]], device uint *mask [[buffer(1)]],
-    constant wm_params &p [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_threadgroup]]) {
-    uint n=(p.position+t+4)/4, total=0;
-    mask+=t*p.outStep;
-    list+=t*p.xStep;
-    uint before=(1u<<lane)-1, column=lane%8, used=0;
-    for (uint base=0;base<n;base+=32) {
-        uint i=base+lane;
-        bool take=i<n && mask[i]!=0;
-        uint bits=simd_sum(uint(take)<<lane);
-        // Every eighth block maps to the same four lanes.
-        uint same=bits&(0x01010101u<<column);
-        // Compact in place. Every destination is at or before its source.
-        simdgroup_barrier(mem_flags::mem_device);
-        if (take) {
-            uint rank=total+popcount(bits&before);
-            list[rank]=float(i*4);
-            uint row=used+popcount(same&before);
-            mask[row*8+column]=((i/8)<<WM_RANK_BITS)|(rank+1);
-        }
-        total+=popcount(bits);
-        used+=popcount(same);
-    }
-    if (lane<8 && used*8+column<n) mask[used*8+column]=0;
-}
-
-// Each SIMD group computes all eight heads sharing a KV head. Across
-// one row they select the same keys, even when adjacent queries disagree.
+// Multiply 32 selected keys by eight transposed query heads. Each lane
+// reads adjacent channels from one key, sharing the packed word and scale.
 kernel void wm_score_blocks(
     device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
     device const float *keys [[buffer(2)]], device const float *list [[buffer(3)]],
@@ -477,34 +358,33 @@ kernel void wm_score_blocks(
     ushort lane [[thread_index_in_threadgroup]]) {
     uint t=tile.z, count=WM_QWEN_BUDGET+(p.position+t+1)%4;
     uint r=((lane>>2)&4u)+((lane>>1)&3u), c=((lane>>1)&4u)+2*(lane&1u);
-    uint head=tile.y*8+r, first=tile.x*32+c;
-    q+=t*p.xStep+head*p.width+c;
+    uint head=tile.y*8, first=tile.x*32+r;
+    q+=t*p.xStep+head*256;
     list+=t*p.wStep;
-    uint channel=tile.y*p.width+r;
+    uint channel=tile.y*256+c;
     uint offset[4];
     simdgroup_float8x8 acc[4];
     for (uint j=0;j<4;j++) {
         uint k=first+j*8;
-        offset[j]=k<count ? (uint(list[k/4])+k%4)*p.stride : 0;
+        offset[j]=k<count ? (uint(list[k/4])+k%4)*p.stride+channel : 0;
         acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     }
-    for (uint k=0;k<p.width;k+=8) {
+    for (uint k=0;k<256;k+=8) {
         simdgroup_float8x8 a;
-        a.thread_elements()[0]=q[k];
-        a.thread_elements()[1]=q[k+1];
+        simdgroup_load(a,q+k,256,0,true);
         #pragma unroll
         for (uint j=0;j<4;j++) {
             simdgroup_float8x8 b;
-            uint at=offset[j]+k+channel;
+            uint at=offset[j]+k;
             b.thread_elements()[0]=wm_kv(keys,at,p.kvBits);
-            b.thread_elements()[1]=first+j*8+1<count ? wm_kv(keys,at+p.stride,p.kvBits) : 0.f;
-            simdgroup_multiply_accumulate(acc[j],a,b,acc[j]);
+            b.thread_elements()[1]=wm_kv(keys,at+1,p.kvBits);
+            simdgroup_multiply_accumulate(acc[j],b,a,acc[j]);
         }
     }
     out+=t*p.outStep+head*count;
     for (uint j=0;j<4;j++) for (uint i=0;i<2;i++) {
-        uint k=first+8*j+i;
-        if (k<count) out[k]=acc[j].thread_elements()[i]*(1.f/16);
+        uint k=first+8*j;
+        if (k<count) out[(c+i)*count+k]=acc[j].thread_elements()[i]*(1.f/16);
     }
 }
 
@@ -554,6 +434,37 @@ inline float4 wm_kv_vector(device const float *values, uint i, uint bits) {
     return codes*scale;
 }
 
+// Qwen's compact list is chronological. Load each vector once for all
+// eight heads, leaving the unfinished block out of the full-block loop.
+kernel void wm_mix_blocks(
+    device float *out [[buffer(0)]], device const float *probs [[buffer(1)]],
+    device const float *values [[buffer(2)]], device const float *list [[buffer(3)]],
+    constant wm_params &p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    uint t=group.y, count=WM_QWEN_BUDGET+(p.position+t+1)%4;
+    uint h=(group.x/2)*8, channel=(group.x%2)*128+4*lane;
+    uint kv=(h/8)*256+channel;
+    probs+=t*p.xStep+h*count;
+    list+=t*p.wStep;
+    float4 result[8]={};
+    for (uint base=0;base<WM_QWEN_BUDGET;base+=4) {
+        uint key=uint(list[base/4]);
+        #pragma unroll
+        for (uint i=0;i<4;i++) {
+            float4 v=wm_kv_vector(values,(key+i)*p.stride+kv,p.kvBits);
+            #pragma unroll
+            for (uint j=0;j<8;j++) result[j]+=probs[j*count+base+i]*v;
+        }
+    }
+    for (uint i=WM_QWEN_BUDGET;i<count;i++) {
+        uint key=uint(list[WM_QWEN_BUDGET/4])+i%4;
+        float4 v=wm_kv_vector(values,key*p.stride+kv,p.kvBits);
+        for (uint j=0;j<8;j++) result[j]+=probs[j*count+i]*v;
+    }
+    for (uint j=0;j<8;j++)
+        *reinterpret_cast<device float4 *>(out+t*p.outStep+(h+j)*256+channel)=result[j];
+}
+
 // Reuse each value vector across four query heads sharing the same KV
 // head. All four accumulators still visit the keys in chronological order.
 kernel void wm_mix_gqa(
@@ -563,12 +474,11 @@ kernel void wm_mix_gqa(
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     uint t=group.y, end=p.position+(p.bidirectional ? p.batch : t+1);
     uint count=p.window ? min(end,p.window) : end;
-    if (p.indexed==WM_COMPACT_BLOCKS) count=WM_QWEN_BUDGET+end%4;
     uint h=4*(group.x*128/p.width), channel=group.x*128%p.width+4*lane;
     uint kv=h/p.headsPerKV*p.width+channel;
     device const float *a=probs+t*p.xStep+h*count;
     float4 result[4]={};
-    if (p.kvBits && p.indexed!=WM_COMPACT_BLOCKS) {
+    if (p.kvBits) {
         // Match the packed wm_mix_values arithmetic on Apple silicon. The
         // compiler scales the first three channels before multiplying by
         // probability and folds the last scale into the probability.
@@ -589,13 +499,11 @@ kernel void wm_mix_gqa(
         // All query heads share one four-key selection mask. A skipped
         // group has exactly zero probability after softmax.
         for (uint base=0;base<count;base+=4) {
-            float pos=mask[t*p.wStep+base/4];
-            if (p.indexed==WM_BLOCK_MASK && !pos) continue;
-            uint key=p.indexed==WM_COMPACT_BLOCKS ? uint(pos) : base;
+            if (!mask[t*p.wStep+base/4]) continue;
             #pragma unroll
             for (uint i=0;i<4;i++) {
                 if (base+i>=count) break;
-                float4 v=wm_kv_vector(values,(key+i)*p.stride+kv,p.kvBits);
+                float4 v=wm_kv_vector(values,(base+i)*p.stride+kv,p.kvBits);
                 for (uint j=0;j<4;j++) result[j]+=a[j*count+base+i]*v;
             }
         }

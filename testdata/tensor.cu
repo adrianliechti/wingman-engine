@@ -421,7 +421,39 @@ static void museInt24() {
     for (auto b : {x,out,ref}) check(cudaFree(b));
 }
 
+// Qwen4 uses a different block layout for a short batch. Both the
+// recurrent residual and the normalized output must agree exactly.
+static void injectDecode() {
+    constexpr uint width=2048, streams=4, rows=15, pitch=streams*width;
+    wm_params p={};
+    p.outStep=pitch; p.xStep=width; p.yStep=streams; p.eps=1.e-6f;
+    auto buffer=[](uint n) {
+        float *data;
+        check(cudaMallocManaged(&data,n*sizeof(float)));
+        for (uint i=0;i<n;i++) data[i]=float(rand()%4095-2047)/2048;
+        return data;
+    };
+    auto x=buffer(rows*width), gates=buffer(rows*streams), gain=buffer(pitch);
+    auto residual=buffer(rows*pitch), reference=buffer(rows*pitch);
+    auto norm=buffer(rows*pitch), expected=buffer(rows*pitch);
+    for (uint n : {1u,3u,rows}) {
+        p.batch=n;
+        size_t bytes=n*pitch*sizeof(float);
+        std::memcpy(reference,residual,bytes);
+        wm_cuda_inject_rms<<<n,dim3(32,4)>>>(reference,x,gates,expected,gain,p);
+        wm_cuda_inject_decode<<<dim3(n,4),256>>>(residual,x,gates,norm,gain,p);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(reference,residual,bytes) || std::memcmp(expected,norm,bytes)) {
+            std::fprintf(stderr,"residual or normalization differs for batch %u\n",n);
+            std::exit(1);
+        }
+    }
+    for (auto v : {x,gates,gain,residual,reference,norm,expected}) check(cudaFree(v));
+    std::printf("Qwen residual update and normalization pass\n");
+}
+
 int main() {
+    injectDecode();
     normalization<3072>();
     normalization<6656>();
     cudaFuncAttributes attr={};
