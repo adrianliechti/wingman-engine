@@ -3,6 +3,7 @@ package jina
 import (
 	"context"
 	"fmt"
+	"github.com/adrianliechti/wingman-engine/internal/audio"
 	"image"
 	"math"
 	"slices"
@@ -126,9 +127,9 @@ func (r *run) embedInput(prefix string, in EmbeddingInput) ([]float32, error) {
 			}
 		}
 		if in.Audio != nil {
-			n := (audioFrames(len(in.Audio)) + 1) / 2 / 2
-			if n < 1 || len(in.Audio) > maxSamples {
-				return nil, invalid("audio must have 321 to %d samples at 16 kHz", maxSamples)
+			n := (audio.Frames(len(in.Audio)) + 1) / 2 / 2
+			if n < 1 || len(in.Audio) > audio.WindowSamples {
+				return nil, invalid("audio must have 321 to %d samples at 16 kHz", audio.WindowSamples)
 			}
 			for _, v := range in.Audio {
 				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {

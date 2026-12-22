@@ -350,6 +350,10 @@ func TestPretrained(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer model.Close()
+	if model.Task() == "speech" || model.Task() == "transcribe" {
+		testSpeechModel(t, model)
+		return
+	}
 	if model.Task() != "generate" {
 		testJinaModel(t, model)
 		return

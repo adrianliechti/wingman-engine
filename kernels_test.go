@@ -9,6 +9,7 @@ import (
 )
 
 func TestKernels(t *testing.T) {
+	t.Run("audio", func(t *testing.T) { checkAudioKernels(t, gpu.Backend) })
 	t.Run("gemma", func(t *testing.T) { checkGemmaDevice(t, gpu.Backend) })
 	t.Run("jina", func(t *testing.T) { checkJinaDevice(t, gpu.Backend) })
 	t.Run("vision", func(t *testing.T) { checkVisionDevice(t, gpu.Backend) })

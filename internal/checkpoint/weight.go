@@ -22,6 +22,9 @@ type Weight struct {
 	Bits       int
 	Q4Group64  bool
 	Data       []byte
+	// Native holds CPU-only matrices that are already converted to
+	// row-major FP32 at load time (for example, a transposed Conv1D).
+	Native []float32
 
 	mapping []byte
 }
@@ -307,6 +310,10 @@ func (w *Weight) pack(i int, x []float32) error {
 
 // Row decodes into caller-owned scratch space.
 func (w *Weight) Row(dst []float32, row int) {
+	if w.Native != nil {
+		copy(dst, w.Native[row*w.Cols:][:w.Cols])
+		return
+	}
 	if w.DType == ExpertNVFP4Type || w.DType == MXFP8Type {
 		w.inklingRow(dst, row)
 		return

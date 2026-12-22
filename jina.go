@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/adrianliechti/wingman-engine/internal/cpu"
-	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
 )
 
@@ -20,9 +18,6 @@ type DecisionRequest = jina.DecisionRequest
 type DecisionQuestion = jina.DecisionQuestion
 type DecisionAnswer = jina.DecisionAnswer
 type DecisionResult = jina.DecisionResult
-
-// ErrSourceWeights indicates that the model requires Options.Bits to be zero.
-var ErrSourceWeights = errors.New("Jina embedding and ranking models require source weights (bits=0)")
 
 func inspectJina(dir, arch string) (Report, error) {
 	r := Report{Architecture: arch}
@@ -67,16 +62,9 @@ func openJina(dir string, c config, o Options) (*Engine, error) {
 	if err = m.LoadTokenizer(dir); err != nil {
 		return nil, err
 	}
-	switch o.Backend {
-	case "", "cpu":
-		m.Device = cpu.NewEncoderDevice(&m.Weights)
-	case "metal", "cuda":
-		m.Device, err = gpu.NewEncoderDevice(o.Backend)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("unknown backend %q", o.Backend)
+	m.Device, err = newEncoderDevice(o.Backend, &m.Weights)
+	if err != nil {
+		return nil, err
 	}
 	return &Engine{cfg: c, encoder: m, slot: make(chan struct{}, 1), limit: m.Limit}, nil
 }

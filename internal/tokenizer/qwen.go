@@ -25,10 +25,19 @@ type BPE struct {
 }
 
 func Load(file string, vocabSize int) (*BPE, error) {
-	return load(file, vocabSize, false)
+	return load(file, vocabSize, byteLevel)
 }
 
-func load(file string, vocabSize int, gemma bool) (*BPE, error) {
+type variant int
+
+const (
+	byteLevel variant = iota
+	gemmaBPE
+	whisperBPE
+)
+
+func load(file string, vocabSize int, kind variant) (*BPE, error) {
+	gemma := kind == gemmaBPE
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
@@ -56,6 +65,15 @@ func load(file string, vocabSize int, gemma bool) (*BPE, error) {
 	vocab := data.Model.Vocab
 	b := &BPE{Split: split, rules: make(map[pair]merge, len(data.Model.Merges)), pieces: make([]string, vocabSize), Added: map[string]int{}}
 	b.nfc = data.Normalizer.Type == "NFC"
+	if kind == whisperBPE {
+		// Whisper reserves an empty piece immediately before end-of-text.
+		// It has no byte representation and cannot participate in merges.
+		if vocab[""] != 50256 || len(vocab) != 50257 {
+			return nil, fmt.Errorf("invalid Whisper byte vocabulary")
+		}
+		delete(vocab, "")
+		b.Split = gpt2Split
+	}
 	if gemma {
 		err = b.gemmaVocabulary(vocab)
 	} else {
@@ -84,13 +102,9 @@ func load(file string, vocabSize int, gemma bool) (*BPE, error) {
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("invalid merge %d", i)
 		}
-		x, ok1 := vocab[parts[0]]
-		y, ok2 := vocab[parts[1]]
-		z, ok3 := vocab[parts[0]+parts[1]]
-		if !ok1 || !ok2 || !ok3 {
-			return nil, fmt.Errorf("unknown token in merge %d", i)
+		if err := b.addMerge(vocab, parts[0], parts[1], i); err != nil {
+			return nil, err
 		}
-		b.rules[pair{x, y}] = merge{i, z}
 	}
 	for _, a := range data.Added {
 		if a.ID < 0 || a.ID >= vocabSize || a.Content == "" {
@@ -100,6 +114,17 @@ func load(file string, vocabSize int, gemma bool) (*BPE, error) {
 		b.Added[a.Content] = a.ID
 	}
 	return b, nil
+}
+
+func (b *BPE) addMerge(vocab map[string]int, left, right string, rank int) error {
+	x, ok1 := vocab[left]
+	y, ok2 := vocab[right]
+	z, ok3 := vocab[left+right]
+	if !ok1 || !ok2 || !ok3 {
+		return fmt.Errorf("unknown token in merge %d", rank)
+	}
+	b.rules[pair{x, y}] = merge{rank, z}
+	return nil
 }
 
 func (b *BPE) byteVocabulary(vocab map[string]int) error {

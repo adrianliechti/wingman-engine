@@ -42,7 +42,16 @@ run_alias() {
 test "$(run_alias jinaai/jina-embeddings-v5.1-omni-small)" = 'embed 0'
 test "$(run_alias jinaai/jina-reranker-v3.5)" = 'rerank 0'
 test "$(run_alias jinaai/jina-decision-v1)" = 'decide 4'
+test "$(run_alias ResembleAI/chatterbox-turbo)" = 'speech 0'
+test "$(run_alias openai/whisper-large-v3-turbo)" = 'transcribe 0'
 test "$(run_alias google/gemma-4-26B-A4B-it)" = 'run 4'
+
+# The preparation step must not prepend a status line to binary stdout.
+mkdir "$shared/chatterbox-turbo"
+printf abc >"$shared/chatterbox-turbo/conds.pt"
+echo "3 conds.pt ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >scripts/chatterbox-turbo-files.txt
+test "$(task --silent run REPO=ResembleAI/chatterbox-turbo WINGMAN_MODELS="$shared" BACKEND=cpu 2>"$tmp/prepare.log")" = 'speech 0'
+grep -q 'Model ready' "$tmp/prepare.log"
 
 # Simulate a partial transfer of a nested adapter followed by a resume.
 cat >bin/curl <<'EOF'

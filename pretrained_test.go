@@ -8,10 +8,83 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/adrianliechti/wingman-engine/internal/audio"
 )
+
+// testdata/speech.wav is Chatterbox's built-in voice with greedy decoding,
+// seed zero and the reference Perth watermark, resampled to 16 kHz PCM16.
+// Each checkpoint can run independently without network access.
+func testSpeechModel(t *testing.T, e *Engine) {
+	t.Helper()
+	ctx := context.Background()
+	data, err := os.ReadFile("testdata/speech.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wav, err := DecodeWAV(data, TranscriptionSampleRate, 3*TranscriptionSampleRate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Task() == "transcribe" {
+		tr, err := e.Transcribe(ctx, TranscribeRequest{Audio: wav, Timestamps: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%+v", tr)
+		if tr.Text != "The train to Paris leaves at 9." || tr.Language != "en" || tr.Duration != 2.36 ||
+			len(tr.Segments) != 1 || tr.Segments[0].Start != 0 || tr.Segments[0].End < 2 || tr.Segments[0].End > tr.Duration || tr.Segments[0].Text != tr.Text {
+			t.Fatal("unexpected transcription or segment timing")
+		}
+		plain, err := e.Transcribe(ctx, TranscribeRequest{Audio: wav, Language: "en", Prompt: "The train station."})
+		if err != nil || len(plain.Segments) != 0 || !strings.Contains(plain.Text, "Paris") {
+			t.Fatalf("prompted plain transcript: %+v %v", plain, err)
+		}
+		return
+	}
+	// Condition on a synthetic voice first. Its prompt must not become
+	// part of the next request's built-in prefix.
+	reference := audio.Resample(slices.Repeat(wav, 3), TranscriptionSampleRate, SpeechSampleRate)
+	spoken, err := e.Synthesize(ctx, SpeechRequest{Input: "Welcome aboard!", Reference: reference, ModelSampling: true, MaxTokens: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spoken.Samples) < 4800 || !(slices.Max(spoken.Samples) > .01) || !(slices.Min(spoken.Samples) < -0.01) {
+		t.Fatal("invalid reference-conditioned speech")
+	}
+	got, err := e.Synthesize(ctx, SpeechRequest{Input: "The train to Paris leaves at nine."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := audio.Resample(got.Samples, got.SampleRate, TranscriptionSampleRate)
+	if got.SampleRate != SpeechSampleRate || len(x) != len(wav) {
+		t.Fatalf("unexpected output shape: %d samples at %d Hz", len(got.Samples), got.SampleRate)
+	}
+	var energy, diff float64
+	for i, v := range x {
+		energy += float64(wav[i] * wav[i])
+		diff += float64((wav[i] - v) * (wav[i] - v))
+	}
+	relative := math.Sqrt(diff / energy)
+	t.Logf("%d samples at %d Hz, relative RMS error %.5f", len(got.Samples), got.SampleRate, relative)
+	if !got.Watermarked {
+		t.Fatal("expected the Perth checkpoint included in task download")
+	}
+	if !(relative < 0.02) {
+		t.Fatal("generated speech differs from the reference")
+	}
+	// Exercise the cached built-in prefix and the request-wide code
+	// budget, even when an input would normally span several passages.
+	long := strings.Repeat("The train to Paris leaves at nine. [clear throat] Welcome aboard! ", 8)
+	short, err := e.Synthesize(ctx, SpeechRequest{Input: long, MaxTokens: 1})
+	if err != nil || len(short.Samples) != 4*960 { // one code plus three trailing silence codes
+		t.Fatalf("one-code speech limit: %d samples, %v", len(short.Samples), err)
+	}
+}
 
 // Run against the downloaded checkpoint selected by task test-model. The
 // reference values below come from the floating point Transformers models.

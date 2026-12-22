@@ -13,6 +13,8 @@ case "$dir" in
 esac
 manifest=qwen4-files.txt
 case "$model" in
+  openai/whisper-large-v3-turbo) revision=41f01f3fe87f28c78e2fbf8b568835947dd65ed9; manifest=whisper-large-v3-turbo-files.txt ;;
+  ResembleAI/chatterbox-turbo) revision=749d1c1a46eb10492095d68fbcf55691ccf137cd; manifest=chatterbox-turbo-files.txt ;;
   google/gemma-4-26B-A4B-it) revision=4d7ae4984b7db7de8f8457170b3f1a419ee76d52; manifest=gemma-4-26b-a4b-it-files.txt ;;
   google/gemma-4-26B-A4B) revision=24548b62aa021d562695c04aaf7758a1ea47990b; manifest=gemma-4-26b-a4b-files.txt ;;
   google/gemma-4-31B-it) revision=842da3794eaa0b77d5f08bae87a17459d91ff475; manifest=gemma-4-31b-it-files.txt ;;
@@ -29,7 +31,7 @@ case "$model" in
   meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) revision=1966a87abdb368b106ae19d1382667ecf6d0b928; manifest=muse-int4-assistant-files.txt ;;
   meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) revision=29586efd3008f8df8f0c6fd573ec283e3cd85e43; manifest=muse-nvfp4-assistant-files.txt ;;
   mistralai/NemoChonk-Nano-95B-A7B-Preview) revision=8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07; manifest=mistral5-files.txt ;;
-  *) echo "Supported snapshots: google/gemma-4-{26B-A4B,31B} (including -it), jinaai/jina-embeddings-v5.1-omni-small, jinaai/jina-reranker-v3.5, jinaai/jina-decision-v1, Qwen/Qwen-Image-2.1 and -Turbo, mistralai/NemoChonk-Nano-95B-A7B-Preview, Qwen/Qwen4-35B-A3B, thinkingmachines/Inkling-2-Mini, meta-models/Muse-Glimmer-1.5-30B-{INT4,NVFP4} (including -assistant)" >&2; exit 2 ;;
+  *) echo "Supported snapshots: openai/whisper-large-v3-turbo, ResembleAI/chatterbox-turbo, google/gemma-4-{26B-A4B,31B} (including -it), jinaai/jina-embeddings-v5.1-omni-small, jinaai/jina-reranker-v3.5, jinaai/jina-decision-v1, Qwen/Qwen-Image-2.1 and -Turbo, mistralai/NemoChonk-Nano-95B-A7B-Preview, Qwen/Qwen4-35B-A3B, thinkingmachines/Inkling-2-Mini, meta-models/Muse-Glimmer-1.5-30B-{INT4,NVFP4} (including -assistant)" >&2; exit 2 ;;
 esac
 
 fetch() {
@@ -57,13 +59,19 @@ fetch() {
     return
   fi
   mkdir -p "${file%/*}"
+  url="https://huggingface.co/$model/resolve/$revision/$name"
+  # The Chatterbox Python package supplies Perth separately from the
+  # Hugging Face snapshot. Fetch its original checkpoint at a fixed commit.
+  if [ "$name" = "perth_net_250000.pth.tar" ]; then
+    url="https://raw.githubusercontent.com/resemble-ai/Perth/ff1c8ac55a976971245cdd53c18d6131ca00d993/src/perth/perth_net/pretrained/implicit/$name"
+  fi
   echo "Downloading $model/$name" >&2
   # A single Gemma shard can be 50 GB. Resume interrupted transfers
   # from the partial file, including when a signed download URL expires.
   attempts=0
   while :; do
     if curl -fL --progress-bar --retry 4 --connect-timeout 15 -C - \
-      -o "$file.part" "https://huggingface.co/$model/resolve/$revision/$name"; then
+      -o "$file.part" "$url"; then
       break
     else
       status=$?

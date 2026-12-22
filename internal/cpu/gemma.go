@@ -14,7 +14,7 @@ import (
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 )
 
-// Run a Gemma prompt layer by layer. This amortizes weight unpacking over
+// Run a Gemma or GPT-2 prompt layer by layer. This amortizes weight unpacking over
 // the prompt and materializes the K/V for an entire image before any of
 // its patches attend to other patches in the same image.
 type gemmaBatch struct {
@@ -25,7 +25,7 @@ type gemmaBatch struct {
 	matrix, product []float32
 }
 
-func (b *Executor) gemmaPrompt(ctx context.Context, ids []int, pos int) ([]float32, error) {
+func (b *Executor) batchedPrompt(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	runner := *b
 	runner.values = maps.Clone(b.values)
 	g := gemmaBatch{Executor: &runner, ctx: ctx, pitch: b.p.Pitches(), data: map[*graph.Buffer][]float32{}}
@@ -62,6 +62,11 @@ func (g *gemmaBatch) matrixRows(b *graph.Buffer, rows int) []float32 {
 
 func (g *gemmaBatch) batch(ids []int, pos int, visual bool, steps []graph.Step) error {
 	n := len(ids)
+	if g.p.Lexical != nil {
+		if err := g.p.Table.Fetch(g.matrixRows(g.p.Lexical, n), ids, pos); err != nil {
+			return err
+		}
+	}
 	for i := 0; i < len(steps); i++ {
 		if err := g.ctx.Err(); err != nil {
 			return err
@@ -117,6 +122,10 @@ func (g *gemmaBatch) batch(ids []int, pos int, visual bool, steps []graph.Step) 
 func (g *gemmaBatch) project(dst, x []float32, w *checkpoint.Weight, start, out int) error {
 	in := w.Cols
 	rows := len(x) / in
+	if w.Native != nil {
+		dense.Multiply(dst, x, w.Native[start*in:], rows, out, in)
+		return nil
+	}
 	tile := min(out, max(1, (8<<20)/in))
 	g.matrix = resizeFloats(g.matrix, tile*in)
 	for offset := 0; offset < out; offset += tile {
