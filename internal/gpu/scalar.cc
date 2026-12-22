@@ -36,7 +36,7 @@ void *wm_mapped(void *, void *, size_t) { return nullptr; }
 unsigned int wm_prompt_pitch(void *, const wm_op *, int) { return 0; }
 unsigned int wm_fused_prompt_limit(void *, const wm_op *, int) { return 0; }
 
-int wm_run_token(void *,const wm_op *,int,const int *,int,float *,const wm_sampling *,void *,char *error) {
+int wm_decode(void *,const wm_op *,int,const int *,int,float *,size_t,const wm_sampling *,void *,int,char *error) {
     strcpy(error,"device sampling requires CUDA or Metal");
     return -1;
 }

@@ -999,9 +999,9 @@ int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int
     return wm_dispatch(device,NULL,ops,count,ids,n,pos,logits,bytes,error,NULL,NULL);
 }
 
-int wm_run_token(void *device,const wm_op *ops,int count,const int *id,int pos,
-                 float *token,const wm_sampling *sample,void *work,char *error) {
-    return wm_dispatch(device,NULL,ops,count,id,1,pos,token,sizeof(float),error,sample,work);
+int wm_decode(void *device,const wm_op *ops,int count,const int *id,int pos,
+                 float *out,size_t bytes,const wm_sampling *sample,void *work,int graph,char *error) {
+    return wm_dispatch(device,NULL,ops,count,id,1,pos,out,bytes,error,sample,work);
 }
 
 int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,

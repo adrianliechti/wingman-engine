@@ -24,6 +24,11 @@ typedef struct {
     unsigned int mrope; // Qwen temporal, height and width positions in the weight slot
     unsigned int gelu; // tanh GELU for shared and grouped expert kernels
     float eps, theta, queryScale;
+#if !defined(__APPLE__) && !defined(__METAL_VERSION__)
+    // CUDA graph nodes have fixed arguments. Read the current token and
+    // position from the stream's staging buffer only during graph replay.
+    const int *decode;
+#endif
 } wm_params;
 
 // Verification lays candidates out in topological order. RoPE and the

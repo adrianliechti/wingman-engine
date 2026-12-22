@@ -90,6 +90,7 @@ __device__ __forceinline__ uint2 wm_cuda_cutoff(const float *scores,uint count,u
 // block. Emit its first key directly when attention consumes a list.
 template<bool Blocks,bool List=false>
 __global__ void wm_attention_select_radix(float *out,const float *scores,wm_params p,const uint2 *cutoffs=nullptr) {
+    wm_decode_params(p);
     const uint t=blockIdx.x, count=(p.position+t+1)/(Blocks ? 4 : 1);
     out+=t*p.outStep;
     if (count<=p.stride) {

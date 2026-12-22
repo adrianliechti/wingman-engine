@@ -30,6 +30,7 @@ import (
 type Options struct {
 	MTP                bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
 	GPUSampling        bool   // select greedy and top-k (up to 128) decode tokens on CUDA or Metal
+	CUDAGraphs         bool   // capture and replay single-token target decoding on CUDA
 	DFlash2            string // directory containing the paired Muse assistant
 	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal
 	DraftTokens        int    // maximum speculative tokens per verification, 0 for model default
@@ -90,6 +91,7 @@ type Chunk struct {
 	Stop                                    string
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
+	CUDAGraphReplays                        int   // launches that reused a captured target decode
 	SessionBytes                            int64 // cost to retain this conversation when the session cache is enabled
 	DiskReadBytes, DiskWriteBytes           int64 // successfully restored or persisted prompt snapshots
 }
@@ -120,6 +122,9 @@ type Engine struct {
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.CUDAGraphs && opts.Backend != "cuda" {
+		return nil, errors.New("CUDA graphs require a CUDA backend")
+	}
 	if opts.GPUSampling && opts.Backend != "cuda" && opts.Backend != "metal" {
 		return nil, errors.New("GPU sampling requires a CUDA or Metal backend")
 	}
@@ -561,6 +566,11 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			e.reuseLimit = mark
 		}
 		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, DiskReadBytes: diskRead, Finish: MaxTokens}
+		stats, _ := e.run.(interface{ GraphReplays() int })
+		var before int
+		if stats != nil {
+			before = stats.GraphReplays()
+		}
 		scores, err := e.prefill(ctx, ids, mark, len(media.spans) == 0, r.Cache.TTL, &final)
 		if err != nil {
 			e.resetPrefix()
@@ -692,6 +702,9 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		}
 		if e.sessions.budget > 0 && mark > 0 {
 			final.SessionBytes = e.session.bytes(e.run.Session())
+		}
+		if stats != nil {
+			final.CUDAGraphReplays = stats.GraphReplays() - before
 		}
 		yield(final, nil)
 	}

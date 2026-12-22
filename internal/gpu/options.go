@@ -16,6 +16,7 @@ type Options struct {
 	Context, KVBits int
 	MTP, DraftTree  bool
 	GPUSampling     bool
+	CUDAGraphs      bool
 	DraftTokens     int
 }
 

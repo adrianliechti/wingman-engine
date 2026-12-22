@@ -124,6 +124,7 @@ static void wm_launch_attention_compact(cudaStream_t stream,const wm_op *ops,wm_
     const wm_op &op=*ops;
     const wm_op &norm=ops[1], &mix=ops[2];
     wm_params softmax=wm_batch(&norm,p.position,p.batch), values=wm_batch(&mix,p.position,p.batch);
+    softmax.decode=values.decode=p.decode;
     p.outStep=std::min(p.outStep,p.groups*WM_QWEN_COMPACT);
     softmax.outStep=softmax.xStep=values.xStep=p.outStep;
     const float *list=(const float *)op.weight;
@@ -157,6 +158,7 @@ static Launch wm_launch_attention_blocks(Device *d,const wm_op *ops,int count,wm
     if (count>=4 && wm_qwen_triplet(ops+1,1)) {
         const wm_op *score=ops+1;
         wm_params s=wm_batch(score,p.position,p.batch);
+        s.decode=p.decode;
         bool fused=wm_can_fuse_attention(d,ops,1,count,s);
         if (fused || p.position>=WM_QWEN_BUDGET) {
             wm_attention_select_radix<true,true><<<p.batch,256,0,d->stream>>>(out,scores,p,cutoffs);

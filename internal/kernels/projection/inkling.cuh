@@ -3,6 +3,7 @@
 // with the same accumulation order as a single target token.
 template<int Rows>
 __global__ void wm_projection_inkling_mv(float *out,const float *x,const uint *w,wm_params p) {
+    if (p.stride) wm_decode_params(p);
     uint row=blockIdx.x*4+threadIdx.y,lane=threadIdx.x;
     if (row>=p.groups) return;
     float sum[Rows]={};

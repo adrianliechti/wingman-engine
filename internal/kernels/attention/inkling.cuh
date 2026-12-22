@@ -1,6 +1,7 @@
 // The relative projection has 16 channels. For the nearest 1024
 // positions, read it with adjacent lanes addressing adjacent lags.
 __global__ void wm_attention_inkling_softmax_warp(float *scores,const float *x,const float *sink,const float *rel,wm_params p) {
+    wm_decode_params(p);
     __shared__ float peaks[8],sums[8];
     uint h=blockIdx.x,t=blockIdx.y;
     p.position+=t;

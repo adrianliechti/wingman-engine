@@ -43,7 +43,7 @@ case "$backend" in
     fi
     lib=.cache/libwingman_cuda.a
     built_arch=$(cat .cache/cuda-arch 2>/dev/null || true)
-    for input in internal/gpu/*.h internal/gpu/ops.def internal/gpu/*.cu \
+    for input in internal/gpu/*.h internal/gpu/ops.def internal/gpu/*.cu internal/gpu/*.cuh \
         internal/kernels/*.h internal/kernels/*/*.h internal/kernels/*/*.inc \
         internal/kernels/*/*.cuh scripts/build.sh; do
       if [ "$input" -nt "$lib" ] || [ ! -s "$lib" ] || [ "$built_arch" != "$arch" ]; then

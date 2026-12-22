@@ -1241,6 +1241,14 @@ The provider maps text history, scoped instructions, stop strings, output limits
 
 For CUDA and Metal, `-gpu-sampling` (`Options.GPUSampling`) moves greedy selection and sampling with `1 <= TopK <= 128` onto the device after prefill. This includes the Qwen4 and Muse sampling presets, top-p and min-p filtering within the shortlist, and the presence penalty. The engine keeps the first draw on the host for prompt reuse. It also uses host selection for unrestricted sampling, larger shortlists, constrained replies and speculative verification. Built-in autoregressive predictors can select greedy proposals on the device. Device math can change a draw close to a cutoff, so the option defaults to off.
 
+On CUDA, `-cuda-graphs` (`Options.CUDAGraphs`) captures the kernels for single-token target decoding and replays them with the current token and position. The first decode in each position range pays the capture cost. Switching history buffers also requires a new capture. Multi-token prefill, media-bound commands and speculative verification use ordinary dispatch. If capture is unavailable the engine falls back to ordinary decoding. The final Go chunk reports `CUDAGraphReplays`, excluding initial captures.
+
+Both flags work independently in `wingman run` and the server. For example, to try both on the server, run
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 -- -gpu-sampling -cuda-graphs
+```
+
 ### Structured output
 
 Use `response_format` in Chat Completions or `text.format` in Responses. Both support `json_object` and `json_schema`. The engine checks each candidate token against the grammar before sampling.

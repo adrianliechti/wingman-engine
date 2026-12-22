@@ -66,6 +66,7 @@ __global__ void wm_projection_dense_mm(float *out,const float *x,const uint *w,w
 // Keep the single-token reduction order for each lane and each output row.
 template<int Format, int Tokens>
 __global__ void wm_projection_dense_mv(float *out, const float *x, const uint *w, wm_params p) {
+    if (p.stride) wm_decode_params(p);
     const uint r=blockIdx.x*4+threadIdx.y, first=blockIdx.y*Tokens, l=threadIdx.x;
     const uint base=r*(p.width/8);
     float sum[Tokens]={};

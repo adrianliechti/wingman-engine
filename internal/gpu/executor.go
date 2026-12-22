@@ -62,6 +62,8 @@ type Executor struct {
 	historyOps, minTail      int
 	logits                   []float32
 	sampleWork               buffer
+	cudaGraphs               bool
+	graphReplays             int
 	tableSource              graph.Table
 	mapped                   []*checkpoint.Weight
 	ple                      buffer
@@ -113,6 +115,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		return nil, err
 	}
 	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
 		return nil, err
@@ -141,6 +144,9 @@ func (b *Executor) Close() {
 		w.Close()
 	}
 }
+
+// GraphReplays counts reuses of an existing single-token CUDA graph.
+func (b *Executor) GraphReplays() int { return b.graphReplays }
 
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	b.rewindDraft(max(0, pos-1))
@@ -232,9 +238,16 @@ func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, 
 			next := ids[first : first+nextSize]
 			go func() { reads <- b.table.Fetch(b.lexical[:len(next)*width], next, pos+first) }()
 		}
-		var rc C.int
-		if pick != nil {
-			rc = C.wm_run_token(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, pick, b.sampleWork, &msg[0])
+		var rc, replay C.int
+		if b.cudaGraphs && prompt && len(ids) == 1 && out != nil && len(b.mediaRows) == 0 && len(ops) == len(b.commands) {
+			replay = 1
+		}
+		if pick != nil || replay != 0 {
+			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, b.sampleWork, replay, &msg[0])
+			if rc == 1 {
+				b.graphReplays++
+				rc = 0
+			}
 		} else {
 			rc = C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
 		}

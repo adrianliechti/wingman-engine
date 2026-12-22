@@ -182,8 +182,10 @@ static inline size_t wm_sampling_bytes(size_t vocab) {
     size_t tiles=(vocab+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
     return vocab*sizeof(unsigned int)+2*tiles*WM_SAMPLE_K*sizeof(wm_choice)+sizeof(float);
 }
-int wm_run_token(void *device, const wm_op *ops, int count, const int *id, int pos,
-                 float *token, const wm_sampling *sample, void *work, char *error);
+// Decode one token. Returns 1 for graph reuse, 0 for ordinary dispatch or
+// a new capture, and -1 on error. A null sample requests full logits.
+int wm_decode(void *device, const wm_op *ops, int count, const int *id, int pos,
+                 float *out, size_t bytes, const wm_sampling *sample, void *work, int graph, char *error);
 int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
                    const unsigned char *parent, float *logits, size_t bytes, char *error);
 int wm_keep_path(void *device, const wm_op *ops, int count, int pos, const unsigned char *path, int n);

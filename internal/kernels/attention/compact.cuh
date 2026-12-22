@@ -3,6 +3,7 @@
 template<uint Bits>
 __global__ void wm_attention_score_blocks(float *out,const float *q,const float *keys,
                                      const float *blocks,wm_params p) {
+    wm_decode_params(p);
     uint lane=threadIdx.x, key=blockIdx.x*4+threadIdx.y, kv=blockIdx.y, t=blockIdx.z;
     uint count=WM_QWEN_BUDGET+(p.position+t+1)%4;
     if (key>=count) return;

@@ -66,6 +66,8 @@ func run(command string, args []string) error {
 	var opt engine.Options
 	var req engine.Request
 	f.StringVar(&opt.Backend, "backend", "cpu", "cpu, metal or cuda")
+	f.BoolVar(&opt.GPUSampling, "gpu-sampling", false, "select greedy and top-k decode tokens on CUDA or Metal")
+	f.BoolVar(&opt.CUDAGraphs, "cuda-graphs", false, "capture and replay single-token target decoding on CUDA")
 	f.BoolVar(&opt.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
 	f.StringVar(&opt.DFlash2, "dflash2", "", "name or path of the matching Muse DFlash-2 assistant")
 	f.BoolVar(&opt.DraftTree, "draft-tree", false, "verify alternative Muse DFlash-2 branches on CUDA or Metal")
@@ -132,6 +134,9 @@ func run(command string, args []string) error {
 		}
 		if chunk.Finish != "" {
 			fmt.Println()
+			if opt.CUDAGraphs {
+				fmt.Fprintf(os.Stderr, "%d CUDA graph replays\n", chunk.CUDAGraphReplays)
+			}
 			if stats := chunk.Speculation; stats.Proposed > 0 {
 				fmt.Fprintf(os.Stderr, "%d/%d draft tokens accepted (%.1f%%) · %d verifications\n", stats.Accepted, stats.Proposed, 100*float64(stats.Accepted)/float64(stats.Proposed), stats.Verifications)
 			}
