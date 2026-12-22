@@ -1,6 +1,7 @@
 package cpu
 
 import (
+	"github.com/adrianliechti/wingman-engine/internal/dense"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/activation"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/attention"
@@ -49,9 +50,18 @@ func (b *Executor) step(op graph.Step, id, pos int) {
 		}
 	case "project":
 		offset := kv.Slot(pos, op.Slots) * s
+		if w.Native != nil {
+			dense.Multiply(dst[offset:offset+n], x, w.Native, 1, n, d)
+			break
+		}
 		b.parallel(n, d, func(lo, hi int, row []float32) {
 			projection.Dense(dst[offset+lo:offset+hi], x, w, lo, row)
 		})
+	case "slice_bias":
+		projection.SliceBias(dst[pos*s:][:d], x, y, a)
+	case "gelu":
+		residual.Add(dst[:d], x, y, 0, 1)
+		activation.GELU(dst[:d], op.GELU)
 	case "rope4":
 		b.rope(op, pos, eps, dst, x, y)
 	case "rms", "gated_rms", "l2":

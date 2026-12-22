@@ -342,10 +342,13 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 		params.outStep, params.xStep = C.uint(step[op.Dst]), C.uint(step[op.X])
 		params.yStep, params.wStep = C.uint(step[op.Y]), C.uint(step[op.W])
 		params.state = C.uint(views[op.Dst].Offset)
+		if kind == C.ACTIVATION_GELU && op.GELU {
+			params.state = 1 // tanh approximation
+		}
 		cmd := C.wm_op{kind: kind, groups: C.uint(op.Groups), minPosition: C.uint(op.MinPosition),
 			out: bound[op.Dst].ptr, x: bound[op.X].ptr, y: bound[op.Y].ptr, weight: w.ptr, params: params}
 		switch kind {
-		case C.RESIDUAL_ADD, C.ACTIVATION_GATE, C.ACTIVATION_GEGLU, C.ACTIVATION_SQRELU, C.ACTIVATION_SILU, C.RESIDUAL_STREAMS_MIX, C.EXPERTS_SHARED, C.DRAFT_TAP, C.DRAFT_HISTORY, C.DRAFT_DFLASH_CONV:
+		case C.RESIDUAL_ADD, C.ACTIVATION_GATE, C.ACTIVATION_GELU, C.ACTIVATION_GEGLU, C.ACTIVATION_SQRELU, C.ACTIVATION_SILU, C.PROJECTION_SLICE_BIAS, C.RESIDUAL_STREAMS_MIX, C.EXPERTS_SHARED, C.DRAFT_TAP, C.DRAFT_HISTORY, C.DRAFT_DFLASH_CONV:
 			cmd.groups = C.uint((op.Width + 31) / 32)
 		}
 		if index >= len(p.Steps) {

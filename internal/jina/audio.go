@@ -3,9 +3,8 @@ package jina
 import (
 	"fmt"
 	"math"
-	"sync"
 
-	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/audio"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/activation"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/convolution"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
@@ -37,7 +36,7 @@ func (m *Model) bindAudio(b *binder) error {
 	c := m.cfg.Audio
 	h := c.Hidden
 	if h < 4 || h > 4096 || h%2 != 0 || c.Heads < 1 || h%c.Heads != 0 || h/c.Heads > 128 ||
-		c.MLP < 1 || c.MLP > 16384 || c.Layers < 1 || c.Layers > 128 || c.Window < 1 || c.Window > 1500 || c.Mel != melBins {
+		c.MLP < 1 || c.MLP > 16384 || c.Layers < 1 || c.Layers > 128 || c.Window < 1 || c.Window > 1500 || c.Mel != audio.MelBins {
 		return fmt.Errorf("invalid Jina Omni audio configuration")
 	}
 	get := func(name string, shape ...int) affine {
@@ -56,97 +55,6 @@ func (m *Model) bindAudio(b *binder) error {
 	}
 	m.audio = a
 	return b.err
-}
-
-const (
-	sampleRate = 16000
-	maxSamples = sampleRate * 30
-	hop        = 160
-	fftSize    = 400
-	spectrum   = fftSize/2 + 1
-	melBins    = 128
-)
-
-// The Whisper feature extractor uses a periodic Hann window and a Slaney
-// mel bank. Fold the window into the two DFT matrices and share the tables
-// across all audio inputs.
-var audioTables = sync.OnceValues(func() ([]float32, []float32) {
-	dft := make([]float32, spectrum*2*fftSize)
-	for i := range spectrum {
-		for j := range fftSize {
-			a := 2 * math.Pi * float64(j) / fftSize
-			w := 0.5 * (1 - math.Cos(a))
-			s, c := math.Sincos(a * float64(i))
-			dft[i*fftSize+j], dft[(i+spectrum)*fftSize+j] = float32(w*c), float32(w*s)
-		}
-	}
-	var points [melBins + 2]float64
-	step := math.Log(6.4) / 27
-	for i := range points {
-		mel := float64(i) * (15 + math.Log(8)/step) / (melBins + 1)
-		points[i] = mel * 200 / 3
-		if mel > 15 {
-			points[i] = 1000 * math.Exp((mel-15)*step)
-		}
-	}
-	bank := make([]float32, melBins*spectrum)
-	for i := range melBins {
-		a, b, c := points[i], points[i+1], points[i+2]
-		for j := range spectrum {
-			f := float64(j*sampleRate) / fftSize
-			bank[i*spectrum+j] = float32(2 * max(0, min((f-a)/(b-a), (c-f)/(c-b))) / (c - a))
-		}
-	}
-	return dft, bank
-})
-
-func audioFrames(samples int) int { return (samples + hop - 1) / hop }
-
-func logMel(samples []float32) []float32 {
-	peak := float32(1)
-	for _, v := range samples {
-		peak = max(peak, v, -v)
-	}
-	// Reflect the ends of the zero-padded 30s input. Only two windows
-	// past the last valid frame can contribute to the global log floor.
-	n := audioFrames(len(samples))
-	frames := min(n+2, maxSamples/hop)
-	x := make([]float32, frames*fftSize)
-	for i := range frames {
-		for j := range fftSize {
-			k := i*hop + j - fftSize/2
-			if k < 0 {
-				k = -k
-			}
-			if k >= maxSamples {
-				k = 2*maxSamples - k - 2
-			}
-			if k < len(samples) {
-				x[i*fftSize+j] = samples[k] / peak
-			}
-		}
-	}
-	dft, bank := audioTables()
-	freq := make([]float32, frames*2*spectrum)
-	dense.Multiply(freq, x, dft, frames, 2*spectrum, fftSize)
-	for i := range frames {
-		for j := range spectrum {
-			re, im := freq[2*i*spectrum+j], freq[(2*i+1)*spectrum+j]
-			freq[i*spectrum+j] = re*re + im*im
-		}
-	}
-	features := make([]float32, frames*melBins)
-	dense.Multiply(features, freq, bank, frames, melBins, spectrum)
-	maximum := float32(-10)
-	for i, v := range features {
-		features[i] = float32(math.Log10(max(1e-10, float64(v))))
-		maximum = max(maximum, features[i])
-	}
-	features = features[:n*melBins]
-	for i, v := range features {
-		features[i] = (max(maximum-8, v) + 4) / 4
-	}
-	return features
 }
 
 func (r *run) affine(x []float32, p affine, in int) []float32 {
@@ -174,7 +82,7 @@ func (r *run) convolve(x []float32, p affine, channels, stride int) []float32 {
 func (r *run) encodeAudio(samples []float32) ([]float32, error) {
 	a, c := r.audio, r.cfg.Audio
 	h := c.Hidden
-	x := r.convolve(logMel(samples), a.first, c.Mel, 1)
+	x := r.convolve(audio.LogMel(samples, audio.WindowSamples, audio.Frames(len(samples))), a.first, c.Mel, 1)
 	x = r.convolve(x, a.second, h, 2)
 	if r.err != nil {
 		return nil, r.err

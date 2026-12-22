@@ -20,5 +20,5 @@ func NewImageDevice(context.Context, string, int) (qwenimage.Device, error) {
 }
 
 func NewEncoderDevice(string) (jina.Device, error) {
-	return nil, errors.New("Jina GPU support requires cgo and a platform build with task gpu")
+	return nil, errors.New("encoder GPU support requires cgo and a platform build with task gpu")
 }

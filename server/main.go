@@ -49,7 +49,7 @@ func main() {
 	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address, no authentication")
 	flag.StringVar(&opts.Backend, "backend", "cpu", "cpu, metal or cuda")
 	flag.IntVar(&opts.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
-	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8); defaults to 0 for embedding and ranking models")
+	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8); defaults to 0 for embedding, ranking and speech models")
 	imageBits := flag.Int("image-bits", 0, "GPU diffusion weight bits (0 for source, 4 or 8)")
 	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "routed expert bits (4 or 8, 0 inherits -bits)")
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
@@ -103,6 +103,9 @@ func main() {
 		api = imageHandler(*name, local.NewRenderer(*model, opts.Backend, *imageBits))
 	case err != nil:
 		log.Fatal(err)
+	case e.Task() == "speech" || e.Task() == "transcribe":
+		defer e.Close()
+		api = audioHandler(*name, e)
 	case e.Task() != "generate":
 		defer e.Close()
 		api = jinaHandler(*name, e)

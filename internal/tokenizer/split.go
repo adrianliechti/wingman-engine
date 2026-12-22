@@ -24,6 +24,10 @@ func WordSplitter(withContractions bool) func(string) int {
 	words := regexp.MustCompile(`^(?:` + prefix + upper + "*" + lower + "+" + suffix + "|" + prefix + upper + "+" + lower + "*" + suffix +
 		`|\pN{1,3}| ?[^` + space + `\pL\pN]+[\r\n/]*|[` + space + `]*[\r\n]+)`)
 
+	return withSpaces(words)
+}
+
+func withSpaces(words *regexp.Regexp) func(string) int {
 	return func(s string) int {
 		if m := words.FindStringIndex(s); m != nil {
 			return m[1]
@@ -39,5 +43,4 @@ func WordSplitter(withContractions bool) func(string) int {
 		}
 		return len(s)
 	}
-
 }

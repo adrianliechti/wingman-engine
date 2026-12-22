@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
+	"github.com/adrianliechti/wingman-engine/internal/whisper"
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
@@ -38,6 +40,12 @@ func readConfig(dir string) (config, error) {
 	var c config
 	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if os.IsNotExist(err) {
+		// Chatterbox distributes independent T3, S3Gen and speaker
+		// checkpoints without a top-level Transformers config.
+		if _, e := os.Stat(filepath.Join(dir, chatterbox.Checkpoint)); e == nil {
+			c.Type = chatterbox.Architecture
+			return c, nil
+		}
 		if data, e := os.ReadFile(filepath.Join(dir, "params.json")); e == nil {
 			c.Config, c.M5, err = mistral.Parse(data)
 			if c.M5 != nil {
@@ -61,6 +69,10 @@ func readConfig(dir string) (config, error) {
 	}
 	if err = json.Unmarshal(raw, &header); err != nil {
 		return c, err
+	}
+	if header.Type == whisper.Architecture {
+		c.Type = header.Type
+		return c, nil
 	}
 	if len(header.Architectures) == 1 {
 		switch arch := header.Architectures[0]; arch {
@@ -147,7 +159,7 @@ func (c config) validate() error {
 	} else if c.Type == "muse_glimmer" {
 		return errors.New("muse_glimmer requires packed fractional_q4 INT4 or ModelOpt NVFP4 weights")
 	} else {
-		return fmt.Errorf("unsupported architecture %q (expected Gemma 4, Jina, qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
+		return fmt.Errorf("unsupported architecture %q (expected Chatterbox Turbo, Whisper large-v3-turbo, Gemma 4, Jina, qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
 	}
 	if c.Hidden <= 0 || c.Hidden > 65536 || c.Intermediate <= 0 || c.Intermediate > 262144 ||
 		c.Heads <= 0 || c.Heads > 512 || c.KVHeads <= 0 || c.Heads%c.KVHeads != 0 ||
@@ -161,6 +173,8 @@ func (c config) validate() error {
 // Report describes a local snapshot without allocating weights. Estimates
 // cover eligible matrices only and exclude activations and device overhead.
 type Report struct {
+	SpeechGeneration, Transcription, Watermark               bool     `json:",omitempty"`
+	SampleRate                                               int      `json:",omitempty"`
 	Embeddings, Reranking, Decisions, Audio                  bool     `json:",omitempty"`
 	Dimensions                                               int      `json:",omitempty"`
 	Tasks                                                    []string `json:",omitempty"`
@@ -202,6 +216,9 @@ func Inspect(dir string) (Report, error) {
 	}
 	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
 		return inspectJina(dir, c.Jina)
+	}
+	if c.Type == chatterbox.Architecture || c.Type == whisper.Architecture {
+		return inspectAudio(dir, c.Type), nil
 	}
 	s, err := checkpoint.Open(dir)
 	if err != nil {

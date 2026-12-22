@@ -6,7 +6,14 @@ backend=$2
 tags=""
 export CGO_ENABLED=1
 case "$backend" in
-  cpu) export CGO_ENABLED=0 ;;
+  cpu)
+    # Enable Accelerate for the large speech matrix products on macOS.
+    # task cli and task build-server still produce pure Go binaries.
+    case "$(uname -s)/${WM_CHECKPOINT:-}" in
+      Darwin/chatterbox-turbo|Darwin/whisper-large-v3-turbo) ;;
+      *) export CGO_ENABLED=0 ;;
+    esac
+    ;;
   metal)
     [ "$(uname -s)" = Darwin ] || { echo "Metal requires macOS" >&2; exit 1; }
     if [ "$target" = test ]; then

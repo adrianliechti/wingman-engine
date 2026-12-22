@@ -1,8 +1,8 @@
 # Wingman Engine
 
-Go inference from raw Hugging Face safetensors. Generate text and images, embed multimodal inputs, rerank passages and score decisions. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
+Go inference from raw Hugging Face safetensors. Generate text, images and speech, transcribe recordings, embed multimodal inputs, rerank passages and score decisions. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
 
-[Supported models](#supported-models) · [Setup](#setup) · [Gemma 4](#gemma-4) · [Jina](#jina) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
+[Supported models](#supported-models) · [Setup](#setup) · [Gemma 4](#gemma-4) · [Jina](#jina) · [Speech](#speech) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
 
 ## Supported models
 
@@ -17,7 +17,7 @@ Go inference from raw Hugging Face safetensors. Generate text and images, embed 
 | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c) | Original NVFP4 and MXFP8 experts, BF16 dense weights | 20.19 GB including DSpark | DGX Spark |
 | [Tiny Qwen4 fixture](internal/testmodel/write.go) | Deterministic chat reply of `OK` | Generated offline | `task demo` |
 
-The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Gemma 4, Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. The [Jina models](#jina) have separate inference methods for embeddings, reranking and decisions.
+The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Gemma 4, Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. [Chatterbox Turbo and Whisper large-v3-turbo](#speech) synthesize and transcribe speech. The [Jina models](#jina) have separate inference methods for embeddings, reranking and decisions.
 
 On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. The Qwen4, Mistral 5 and Inkling snapshots include a predictor. Each Muse variant has a separate DFlash-2 assistant. The CPU reference supports ordinary decoding.
 
@@ -101,6 +101,43 @@ JSON
 ```
 
 Use `task verify REPO=jinaai/jina-reranker-v3.5` to check a download and `task test-model REPO=jinaai/jina-reranker-v3.5 BACKEND=cpu` to check inference. Substitute any checkpoint above. See [Jina HTTP requests](#jina-http-requests) for server examples.
+
+### Speech
+
+Both models run locally on CPU, Metal and CUDA with source weights (`BITS=0`). Choose `BACKEND=cpu` on any host, `BACKEND=metal` on macOS or `BACKEND=cuda` on Linux with NVIDIA CUDA. Task selects source weights and the matching command automatically.
+
+| Checkpoint | Command | Audio | Download |
+| --- | --- | --- | ---: |
+| [ResembleAI/chatterbox-turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | `speech` | English text to mono 24 kHz WAV | 3.03 GB including Perth |
+| [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | `transcribe` | Multilingual speech to text, with optional segment times | 1.62 GB |
+
+Generate a recording and transcribe it on the same machine.
+
+```sh
+task run REPO=ResembleAI/chatterbox-turbo BACKEND=metal \
+  PROMPT='The train to Paris leaves at nine.' -- -output /tmp/train.wav
+task run REPO=openai/whisper-large-v3-turbo BACKEND=metal -- \
+  -input /tmp/train.wav -timestamps
+```
+
+The CLI accepts a local WAV file or `-` for stdin. It mixes channels and resamples PCM and floating-point WAV in Go. Compressed input such as MP3, FLAC, Opus and M4A uses FFmpeg on `PATH`. The CLI accepts up to 256 MiB per file and one hour of audio for transcription. The binaries also work in a pipe after both snapshots are installed.
+
+```sh
+bin/wingman speech -backend metal -input 'Good morning! [chuckle] How are you?' -output - | \
+  bin/wingman transcribe -backend metal -input - -language en
+```
+
+**Chatterbox Turbo** uses its built-in voice by default. Add `-reference voice.wav` to condition one request on a recording you have permission to use. Supply more than five seconds of clear speech. The CLI and server accept up to one minute and the model uses the first 15 seconds. The CLI and server use temperature 0.8, top-k 1,000, top-p 0.95 and repetition penalty 1.2. Set `-temperature 0` for greedy speech codes. The seed also controls the waveform noise.
+
+The text limit is 1,024 GPT-2 tokens per request. The engine divides longer paragraphs into passages of about 72 tokens, preferring sentence boundaries. Each passage uses the same voice and has a limit of 1,000 speech codes, about 40 seconds. Set `-max-tokens` to limit speech codes across the whole request. The model produces 25 codes per second and adds 120 ms of silence to each passage.
+
+The [Chatterbox manifest](scripts/chatterbox-turbo-files.txt) selects the T3 Turbo, S3Gen MeanFlow and speaker checkpoints, the tokenizer and built-in voice. It also downloads the [Perth watermark encoder](https://github.com/resemble-ai/Perth) from a pinned Resemble AI revision. The engine verifies the two PyTorch archive hashes and reads only the required tensor data. A standalone Hugging Face snapshot lacks the separate Perth checkpoint. In that case the CLI and server warn that audio is unwatermarked. Use `task download REPO=ResembleAI/chatterbox-turbo MODEL=/path/to/snapshot` to add missing files. `task inspect` reports `Watermark` when Perth is available. See the [Resemble AI license](internal/chatterbox/LICENSE).
+
+**Whisper** detects the language by default. Set `-language de` for German or supply another Whisper language code. Use `-prompt` for a short prior transcript or spellings of names. Output defaults to plain text. `-json` adds language and duration in seconds. `-timestamps` also returns segment start and end times. The decoder uses greedy transcription and 30-second windows, revisiting an unfinished segment at the next window. It does not perform translation, speaker identification or word alignment.
+
+The [Whisper manifest](scripts/whisper-large-v3-turbo-files.txt) uses OpenAI's original safetensors and tokenizer. The implementation requires no GGML conversion or external inference process. The GPU backends run Whisper encoder and decoder projections and attention, the T3 decoder, S3Gen attention, convolution and vocoder projections, and Perth convolutions. Go handles file decoding, spectral transforms, sampling, reference preprocessing and some normalization and speaker operations. Floating-point differences can change sampled speech.
+
+Use `task verify REPO=...` to verify either download and `task test-model REPO=... BACKEND=...` to check it against a [synthetic recording](testdata/speech.wav). Both checks run independently for each model. See [speech HTTP requests](#speech-http-requests) and [speech in Go](#speech-in-go).
 
 ### Text to image
 
@@ -1157,7 +1194,7 @@ Both reference servers used a temporary GGUF converted locally from the same wei
 
 ## Native backends
 
-Models choose operations and supply their parameters. The [CPU](internal/cpu) and [GPU](internal/gpu) packages manage execution, caches and device buffers. Implementations of an operation live together under [internal/kernels](internal/kernels/README.md). For example, [grouped attention](internal/kernels/attention) serves text, vision and diffusion.
+Models choose operations and supply their parameters. The [CPU](internal/cpu) and [GPU](internal/gpu) packages manage execution, caches and device buffers. Implementations of an operation live together under [internal/kernels](internal/kernels/README.md). For example, [grouped attention](internal/kernels/attention) serves text, vision, speech and diffusion.
 
 `task gpu` and `task gpu-server` use cgo for GPU inference. On macOS the bridge calls the Objective-C Metal host. On Linux it calls the CUDA library built by `nvcc`. The CPU engine works with `CGO_ENABLED=0`. `task cli` and `task build-server` use that setting to build CPU-only binaries. Explicit GPU requests fail if the device is unavailable.
 
@@ -1274,6 +1311,28 @@ In Go, set `Request.JSONSchema` to a schema map. An empty map accepts any JSON v
 * A strict function (`Request.StrictTools`) or a response schema alongside tools allows one constrained call or a direct answer. Ordinary automatic tool selection keeps the model's native syntax. The engine never executes the function.
 * Supported constraints include JSON types and type unions, nested objects and arrays, `properties`, `required`, `additionalProperties`, `items`, minimum and maximum item, property and string lengths, integer bounds, scalar `enum` and `const`, standalone `anyOf` and nonrecursive local definition references. Unsupported assertions such as `pattern` return an invalid request.
 * Constrained replies use direct target decoding with reasoning off. Omit stop strings. Streaming clients receive the complete value or call after validation. If the context or generation budget runs out first, the terminal chunk reports the limit and usage without exposing partial JSON.
+
+### Speech HTTP requests
+
+Start one server per checkpoint in separate terminals. Each registers its own model ID under `/v1/models` and accepts requests up to 25 MiB.
+
+```sh
+task server REPO=ResembleAI/chatterbox-turbo BACKEND=metal LISTEN=127.0.0.1:8082
+task server REPO=openai/whisper-large-v3-turbo BACKEND=metal LISTEN=127.0.0.1:8083
+```
+
+```sh
+curl -fSs http://127.0.0.1:8082/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"chatterbox-turbo","input":"Good morning!","voice":"default","response_format":"wav"}' \
+  -o /tmp/greeting.wav
+
+curl -fSs http://127.0.0.1:8083/v1/audio/transcriptions \
+  -F model=whisper-large-v3-turbo -F file=@/tmp/greeting.wav \
+  -F language=en -F response_format=verbose_json
+```
+
+Speech defaults to WAV. Request `pcm` for raw signed little-endian 16-bit mono audio at 24 kHz. MP3, AAC, FLAC and Opus output require FFmpeg. Use `voice: "default"` or an inline `data:audio/wav;base64,...` reference. The server accepts normal speed and no extra voice instructions. Transcription supports `json`, `text`, `verbose_json`, `srt` and `vtt`. Send `prompt` as an optional multipart field. The server returns each completed inference as a single result, including when using the streaming response envelope.
 
 ### Jina HTTP requests
 
@@ -1653,9 +1712,47 @@ Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs 
 
 For [multiple conversations](#prompt-reuse), set `Options.SessionCacheBytes` when opening the model (for example, `1 << 30` for 1 GiB). Set `req.Cache.Key` to the conversation ID on each request. With caching enabled, the terminal chunk reports the cost of retaining the current session in `SessionBytes`. Use `CachedTokens` to check how much of the prompt was reused.
 
-### Jina in Go
+Use `model.Task()` to select the operation for a loaded checkpoint. It returns `"embed"`, `"rerank"`, `"decide"`, `"speech"`, `"transcribe"` or `"generate"`. Each method accepts a context for cancellation. Use `errors.Is(err, engine.ErrInvalidRequest)` to detect invalid inputs and calls to the wrong operation.
 
-Use `model.Task()` to select the operation for a loaded checkpoint. It returns `"embed"`, `"rerank"`, `"decide"` or `"generate"`. Each method accepts a context for cancellation. Use `errors.Is(err, engine.ErrInvalidRequest)` to detect invalid inputs and calls to the wrong operation.
+### Speech in Go
+
+`Synthesize` accepts an optional `Reference` of normalized mono 24 kHz samples. The Go API uses greedy speech codes by default. Set `ModelSampling: true` for the CLI preset. The result includes `Samples`, `SampleRate` and `Watermarked` and can be encoded with `WAV()` or `PCM()`.
+
+```go
+speaker, err := engine.Open("chatterbox-turbo", engine.Options{Backend: "cpu"})
+if err != nil {
+    return err
+}
+speech, err := speaker.Synthesize(ctx, engine.SpeechRequest{
+    Input: "The train to Paris leaves at nine.", ModelSampling: true, Seed: 42,
+})
+speaker.Close()
+if err != nil {
+    return err
+}
+
+listener, err := engine.Open("whisper-large-v3-turbo", engine.Options{Backend: "cpu"})
+if err != nil {
+    return err
+}
+defer listener.Close()
+const rate = engine.TranscriptionSampleRate
+samples, err := engine.DecodeWAV(speech.WAV(), rate, 60*rate)
+if err != nil {
+    return err
+}
+transcript, err := listener.Transcribe(ctx, engine.TranscribeRequest{
+    Audio: samples, Timestamps: true,
+})
+if err != nil {
+    return err
+}
+fmt.Println(transcript.Language, transcript.Text)
+```
+
+`Transcribe` accepts normalized mono 16 kHz samples directly. The last argument to `DecodeWAV` caps the number of output samples. Reuse each open engine to keep its weights resident across requests.
+
+### Jina in Go
 
 ```go
 model, err := engine.Open("jina-embeddings-v5.1-omni-small", engine.Options{Backend: "cpu"})

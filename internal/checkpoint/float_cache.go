@@ -14,10 +14,12 @@ type floatKey struct {
 // FloatCache expands source weights on demand. One serialized model shares
 // the cache between host preprocessing and CPU projections.
 type FloatCache struct {
-	values  map[floatKey][]float32
-	bytes   int64
-	raw     []byte
-	scratch []float32
+	// MaxBytes limits expanded matrices. Zero selects the 2 GiB default.
+	MaxBytes int64
+	values   map[floatKey][]float32
+	bytes    int64
+	raw      []byte
+	scratch  []float32
 }
 
 // Read returns a view that may be reused by the next large read.
@@ -37,7 +39,11 @@ func (c *FloatCache) Read(p Visual) ([]float32, error) {
 	}
 	raw := c.raw[:p.Bytes()]
 	size := int64(p.Count) * 4
-	if ok && (p.Count <= 8192 || c.bytes+size <= 2<<30) {
+	limit := c.MaxBytes
+	if limit == 0 {
+		limit = 2 << 30
+	}
+	if ok && (p.Count <= 8192 || c.bytes+size <= limit) {
 		x := make([]float32, p.Count)
 		if err := p.Read(x, raw); err != nil {
 			return nil, err
