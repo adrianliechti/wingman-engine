@@ -82,7 +82,8 @@ func (b *Executor) Commit(used, written int) error {
 		b.table.Rewind(written - used)
 	}
 	for _, s := range b.snapshots {
-		if C.wm_copy(b.device, s.live, s.offset, s.live, s.offset+C.size_t(used)*s.bytes, s.bytes) != 0 {
+		live := b.history[s.slot].ptr
+		if C.wm_copy(b.device, live, s.offset, live, s.offset+C.size_t(used)*s.bytes, s.bytes) != 0 {
 			return errors.New("cannot rewind rejected MTP token")
 		}
 	}

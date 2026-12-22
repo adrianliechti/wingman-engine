@@ -132,7 +132,7 @@ func TestBatchedNgrams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	table := e.run.(*cpuRunner).p.Table
+	table := e.run.(*cpuRunner).p.Table.NewSession()
 	// Exercise serial reads, a full 128-reader batch, EOS resets and
 	// partial batches starting with a non-empty history.
 	ids := []int{10, 36, 52, 257, 11, 99, 123, 83, 92, 100, 111, 70, 64, 17, 8}
@@ -166,7 +166,7 @@ func TestNgramRewind(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	table := e.run.(*cpuRunner).p.Table
+	table := e.run.(*cpuRunner).p.Table.NewSession()
 	fetch := func(pos int, ids ...int) []float32 {
 		t.Helper()
 		out := make([]float32, len(ids)*e.cfg.Hidden)

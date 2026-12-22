@@ -59,6 +59,9 @@ func newCPU(p *graph.Program, o Options) (graph.Executor, error) {
 }
 
 func (b *cpuRunner) Close() {
+	if b.Executor != nil {
+		b.Session().Close()
+	}
 	if b.p.Table != nil {
 		b.p.Table.Close()
 	}

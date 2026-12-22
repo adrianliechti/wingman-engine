@@ -142,7 +142,12 @@ int wm_write(void *device, void *buffer, const void *data, size_t bytes) {
 
 void *wm_buffer(void *device, const void *data, size_t bytes) {
     char *buf = nullptr;
-    if (cudaMalloc(&buf, (bytes + 3) & ~(size_t)3) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&buf, (bytes + 3) & ~(size_t)3) != cudaSuccess) {
+        // Optional session and window allocations may fail. Consume the
+        // reported error here so the next kernel can still run.
+        cudaGetLastError();
+        return nullptr;
+    }
     if (data && wm_write(device, buf, data, bytes) != 0) {
         cudaFree(buf);
         return nullptr;

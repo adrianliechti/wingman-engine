@@ -33,7 +33,8 @@ type deviceWeight struct {
 }
 
 type stateCopy struct {
-	live, saved   buffer
+	slot          int
+	saved         buffer
 	offset, bytes C.size_t
 }
 
@@ -43,24 +44,23 @@ type kvStorage struct {
 
 const kvPageRows = 4096
 
-// Executor owns the bound commands, weights and attention caches for one program.
+// Executor owns the shared commands, weights and workspace for one program.
 type Executor struct {
+	*session
+	bindings                 []historyBinding
 	mediaRows                map[int][]float32
 	inkling, visionAttention bool
 	draft                    *graph.Draft
 	draftOps, verifyOps      []C.wm_op
-	draftReady               int
 	many                     []float32
-	snapshots                []stateCopy
-	rings                    []stateCopy
 	device                   buffer
 	buffers                  []buffer
 	kv                       []kvStorage
-	kvRows, kvLimit          int
+	kvLimit                  int
 	commands                 []C.wm_op
 	historyOps, minTail      int
 	logits                   []float32
-	table                    graph.Table
+	tableSource              graph.Table
 	mapped                   []*checkpoint.Weight
 	ple                      buffer
 	lexical                  []float32
@@ -110,7 +110,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &Executor{device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
 		return nil, err
@@ -119,9 +119,10 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 }
 
 func (b *Executor) Close() {
-	if b.table != nil {
-		b.table.Close()
+	if b.tableSource != nil {
+		b.tableSource.Close()
 	}
+	b.session.Close()
 	for _, p := range b.buffers {
 		C.wm_release(p)
 	}
