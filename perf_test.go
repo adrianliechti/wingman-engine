@@ -131,8 +131,8 @@ func TestThroughput(t *testing.T) {
 	}
 	// Starting at position zero rebuilds all state, including the recurrent
 	// layers. The second pass can reuse OS pages but no completed prefix.
-	if profiler, ok := e.run.(interface{ benchmarkStats(int) string }); ok {
-		profiler.benchmarkStats(0)
+	if profiler, ok := e.run.(interface{ BenchmarkStats(int) string }); ok {
+		profiler.BenchmarkStats(0)
 	}
 	if e.draftTokens > 0 {
 		fmt.Printf("up to %d draft tokens per check, tree=%t, including predictor history setup in decode time\n", e.draftTokens, e.draftTree)
@@ -159,7 +159,7 @@ func TestThroughput(t *testing.T) {
 // Token IDs shown are the greedy choices at the end of each phase.
 func compareMetal(t *testing.T, e *Engine, ids []int, prefill, decode int) {
 	t.Helper()
-	gpu, ok := e.run.(interface{ benchmarkMode(int, int) })
+	gpu, ok := e.run.(interface{ BenchmarkMode(int, int) })
 	if !ok {
 		t.Fatal("comparison requires Metal")
 	}
@@ -179,12 +179,12 @@ func compareMetal(t *testing.T, e *Engine, ids []int, prefill, decode int) {
 		order = []int{0, 2, 1, 1, 2, 0}
 	}
 	fmt.Println("warming up")
-	gpu.benchmarkMode(64, 3)
+	gpu.BenchmarkMode(64, 3)
 	timeForward(t, e, ids, prefill, decode, false)
 	fmt.Println("kernel     chunk  prefill tok/s  decode tok/s   top IDs after prompt/decode")
 	for _, i := range order {
 		v := modes[i]
-		gpu.benchmarkMode(v.chunk, v.level)
+		gpu.BenchmarkMode(v.chunk, v.level)
 		pp, tg, a, b := timeForward(t, e, ids, prefill, decode, false)
 		fmt.Printf("%-10s %5d %14.2f %13.2f   %d/%d\n", v.name, v.chunk, pp, tg, a, b)
 	}
@@ -197,7 +197,7 @@ func timeForward(t *testing.T, e *Engine, ids []int, prefill, decode int, verbos
 // Teacher forcing and KV comparisons measure the complete output
 // distribution even when greedy generation would need only its maximum.
 func (e *Engine) fullLogits(ctx context.Context, ids []int, pos int) ([]float32, error) {
-	logits, err := e.run.forward(ctx, ids, pos)
+	logits, err := e.run.Forward(ctx, ids, pos)
 	if err == nil && e.Task() != "decide" {
 		e.softcap(logits)
 	}
@@ -225,8 +225,8 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 		return best
 	}
 	report := func(tokens int) {
-		if profiler, ok := e.run.(interface{ benchmarkStats(int) string }); ok {
-			stats := profiler.benchmarkStats(tokens)
+		if profiler, ok := e.run.(interface{ BenchmarkStats(int) string }); ok {
+			stats := profiler.BenchmarkStats(tokens)
 			if verbose {
 				fmt.Print(stats)
 			}
@@ -243,14 +243,14 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 	}
 	report(prefill - pos)
 	if save {
-		if err := e.run.checkpoint(true); err != nil {
+		if err := e.run.Checkpoint(true); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if greedy && e.draftTokens > 0 {
 		tg, last := timeDraftDecode(t, e, ids[:prefill], logits, decode)
 		if save {
-			if err := e.run.checkpoint(false); err != nil {
+			if err := e.run.Checkpoint(false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -301,7 +301,7 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 			digest.Sum(nil), sha256.Sum256([]byte(fmt.Sprint(generated))))
 	}
 	if save {
-		if err := e.run.checkpoint(false); err != nil {
+		if err := e.run.Checkpoint(false); err != nil {
 			t.Fatal(err)
 		}
 	}

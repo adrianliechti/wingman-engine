@@ -81,16 +81,15 @@ type Model struct {
 	Tasks                          []string
 	Device                         Device
 
-	cfg        config
-	tok        *tokenizer.BPE
-	embedding  checkpoint.Tensor
-	layers     []block
-	norm       param
-	projector  [2]param
-	tasks      map[string]*task
-	audio      *audioEncoder
-	cache      map[weightKey][]float32
-	cacheBytes int
+	cfg       config
+	tok       *tokenizer.BPE
+	embedding checkpoint.Tensor
+	layers    []block
+	norm      param
+	projector [2]param
+	tasks     map[string]*task
+	audio     *audioEncoder
+	Weights   checkpoint.FloatCache
 }
 
 type task struct {
@@ -99,10 +98,7 @@ type task struct {
 	adapters                 map[weightKey]Adapter
 }
 
-type Adapter struct {
-	A, B param
-	Rank int
-}
+type Adapter = checkpoint.Adapter
 
 type weightKey struct {
 	file   string
@@ -302,7 +298,7 @@ func (m *Model) bindAdapter(dir string, t *task, s *checkpoint.Snapshot) error {
 		if err != nil {
 			return err
 		}
-		t.adapters[weightKey{w.File, w.Offset}] = Adapter{x, y, cfg.Rank}
+		t.adapters[weightKey{w.File, w.Offset}] = Adapter{A: x, B: y, Rank: cfg.Rank}
 	}
 	if len(t.adapters)*2 != len(a.Tensors) {
 		return fmt.Errorf("unmatched LoRA weights")

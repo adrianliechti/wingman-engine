@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
@@ -85,15 +86,6 @@ type Chunk struct {
 // ErrInvalidRequest identifies input that the selected model cannot accept.
 var ErrInvalidRequest = model.ErrInvalidRequest
 
-type runner interface {
-	// forward overwrites the cache from pos and returns the last token's
-	// raw projection for both greedy and temperature-based requests.
-	forward(ctx context.Context, ids []int, pos int) ([]float32, error)
-	close()
-	checkpoint(save bool) error
-	windowCheckpoint(save bool) bool
-}
-
 type Engine struct {
 	encoder                    *jina.Model
 	vision                     *vision.Encoder
@@ -109,7 +101,7 @@ type Engine struct {
 	tok                        *tokenizer.BPE
 	limit                      int
 	slot                       chan struct{}
-	run                        runner
+	run                        graph.Executor
 	draftTokens                int
 	draftTree                  bool
 	prefix                     []int
@@ -191,7 +183,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	opts.DraftTokens = drafts
 	if c.Muse != nil && opts.Backend == "cuda" {
 		// Both KV rings need space for a whole batch before the first read.
-		c.PromptBatch, err = configuredBatch("WINGMAN_CUDA_BATCH", muse.CUDABatch, muse.CUDABatch)
+		c.PromptBatch, err = gpu.ConfiguredBatch("WINGMAN_CUDA_BATCH", muse.CUDABatch, muse.CUDABatch)
 		if err != nil {
 			return nil, err
 		}
@@ -305,9 +297,6 @@ func (e *Engine) acquire(ctx context.Context, task string) error {
 }
 
 func (e *Engine) release() {
-	if e.encoder != nil && e.encoder.Device != nil {
-		e.encoder.Device.SetContext(context.Background())
-	}
 	<-e.slot
 }
 
@@ -326,7 +315,7 @@ func (e *Engine) Close() {
 		e.encoder = nil
 	}
 	if e.run != nil {
-		e.run.close()
+		e.run.Close()
 		e.run = nil
 		e.resetPrefix()
 	}

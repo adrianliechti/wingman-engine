@@ -6,6 +6,9 @@ import (
 	"slices"
 
 	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/activation"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/attention"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
 )
 
 type workspace struct {
@@ -61,7 +64,7 @@ func (w *workspace) normalize(n norm, x []float32) []float32 {
 	}
 	gain := slices.Clone(w.read(n.gain))
 	out := make([]float32, len(x))
-	dense.Normalize(out, x, gain, w.read(n.bias), w.hidden, w.epsilon)
+	normalization.Rows(out, x, gain, w.read(n.bias), w.hidden, w.epsilon)
 	return out
 }
 
@@ -90,7 +93,7 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 	if b.gate.in != 0 {
 		gate := w.apply(b.gate, x)
 		if w.kind == Gemma {
-			dense.GELU(gate, true)
+			activation.GELU(gate, true)
 			for i, g := range gate {
 				y[i] *= g
 			}
@@ -100,7 +103,7 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 			}
 		}
 	} else {
-		dense.GELU(y, w.kind == Qwen)
+		activation.GELU(y, w.kind == Qwen)
 	}
 	return w.apply(b.down, y)
 }
@@ -244,7 +247,7 @@ func (w *workspace) attend(q, k, v []float32, rot []rotation, regions [][]int) [
 				}
 				w.rotatePair(qr, kr, rot[row*(d/2):][:d/2])
 			}
-			dense.Attention(w.ctx, queries, keys, values, d, false)
+			attention.Single(w.ctx, queries, keys, values, d, false)
 			for i, row := range region {
 				copy(out[row*h+head*d:][:d], queries[i*d:][:d])
 			}
@@ -378,12 +381,12 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 			return nil
 		}
 		if w.kind == Gemma {
-			dense.Normalize(q, q, w.read(b.qNorm), nil, d, w.epsilon)
-			dense.Normalize(k, k, w.read(b.kNorm), nil, d, w.epsilon)
+			normalization.Rows(q, q, w.read(b.qNorm), nil, d, w.epsilon)
+			normalization.Rows(k, k, w.read(b.kNorm), nil, d, w.epsilon)
 			if w.err != nil {
 				return nil
 			}
-			dense.Normalize(v, v, nil, nil, d, w.epsilon)
+			normalization.Rows(v, v, nil, nil, d, w.epsilon)
 			scale := float32(math.Sqrt(float64(d)))
 			for i := range q {
 				q[i] *= scale
@@ -426,7 +429,7 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 	for i, l := range w.project {
 		merged = w.apply(l, merged)
 		if i+1 < len(w.project) && !(w.kind == Mistral && i == 0) {
-			dense.GELU(merged, w.kind == Mistral)
+			activation.GELU(merged, w.kind == Mistral)
 		}
 	}
 	return merged
@@ -454,6 +457,6 @@ func (w *workspace) poolGemma(x []float32, merge []int) []float32 {
 			row[j] = (v*root - bias[j]) * scale[j]
 		}
 	})
-	dense.Normalize(pooled, pooled, nil, nil, h, w.epsilon)
+	normalization.Rows(pooled, pooled, nil, nil, h, w.epsilon)
 	return w.apply(w.project[0], pooled)
 }

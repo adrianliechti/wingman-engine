@@ -1,16 +1,18 @@
 // Wide projections may use one FP16 plane. Compare each packed format
 // against a host reference with FP16 operands and FP32 accumulation.
 #include <cuda_runtime.h>
-#include "../native/gpu.h"
-#include "../native/kernels.metal"
-#include "../native/qwen4.metal"
-#include "../native/mistral.metal"
-#include "../native/prefill.cuh"
-#include "../native/muse_int24.cuh"
-#include "../native/scan.cuh"
-#include "../native/tensor.cuh"
-#include "../native/experts.cuh"
-#include "../native/route_bf.cuh"
+#include "../internal/gpu/gpu.h"
+#include "../internal/kernels/portable.h"
+#include "../internal/kernels/projection/prefill.cuh"
+#include "../internal/kernels/projection/muse_int24.cuh"
+#include "../internal/kernels/convolution/causal.cuh"
+#include "../internal/kernels/recurrent/delta.cuh"
+#include "../internal/kernels/normalization/rms.cuh"
+#include "../internal/kernels/residual/mistral.cuh"
+#include "../internal/kernels/residual/streams.cuh"
+#include "../internal/kernels/projection/tensor.cuh"
+#include "../internal/kernels/experts/route.cuh"
+#include "../internal/kernels/experts/tensor.cuh"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,8 +44,8 @@ static void bf16Projections() {
     wm_params p={};
     p.format=1; p.elements=count; p.width=width; p.groups=rows;
     p.batch=batch; p.xStep=xp; p.outStep=pitch;
-    wm_run_tensor<1>(nullptr,ref,x,w,p,0);
-    wm_run_bf_tile(nullptr,out,x,w,p,scratch);
+    wm_launch_projection_tensor<1>(nullptr,ref,x,w,p,0);
+    wm_launch_projection_bf16_tile(nullptr,out,x,w,p,scratch);
     check(cudaDeviceSynchronize());
     for (uint t=0;t<batch;t++) for (uint r=0;r<rows;r++) {
         if (out[t*pitch+r]!=ref[t*pitch+r]) {
@@ -54,8 +56,8 @@ static void bf16Projections() {
     p.groups=4;
     for (uint n : {1u,2u,7u}) {
         p.first=batch-n; p.batch=n;
-        wm_project<<<dim3(4,n),32>>>(ref,x,nullptr,w,p,nullptr);
-        wm_cuda_bf_gate<<<dim3(4,n),256>>>(out,x,w,p);
+        wm_projection_dense<<<dim3(4,n),32>>>(ref,x,nullptr,w,p,nullptr);
+        wm_projection_bf16_gate<<<dim3(4,n),256>>>(out,x,w,p);
         check(cudaDeviceSynchronize());
         for (uint t=p.first;t<batch;t++) for (uint r=0;r<4;r++) {
             if (out[t*pitch+r]!=ref[t*pitch+r]) {
@@ -67,9 +69,9 @@ static void bf16Projections() {
     p.width=2048; p.batch=batch; p.first=0;
     for (uint n : {1u,32u}) {
         p.groups=n;
-        wm_project<<<dim3(n,batch),32>>>(ref,x,nullptr,w,p,nullptr);
-        if (n==1) wm_cuda_bf_narrow<1,8><<<dim3(1,(batch+7)/8),32>>>(out,x,w,p);
-        else wm_cuda_bf_narrow<8,2><<<dim3(4,(batch+7)/8),dim3(32,4)>>>(out,x,w,p);
+        wm_projection_dense<<<dim3(n,batch),32>>>(ref,x,nullptr,w,p,nullptr);
+        if (n==1) wm_projection_bf16_narrow<1,8><<<dim3(1,(batch+7)/8),32>>>(out,x,w,p);
+        else wm_projection_bf16_narrow<8,2><<<dim3(4,(batch+7)/8),dim3(32,4)>>>(out,x,w,p);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<batch;t++) for (uint r=0;r<n;r++) {
             if (out[t*pitch+r]!=ref[t*pitch+r]) {
@@ -96,8 +98,8 @@ static void normalization() {
     p.eps=1e-5f; p.groups=1; p.width=p.xStep=p.outStep=Width;
     for (uint n : {1u,2u,batch}) for (uint mode : {0u,1u,2u}) {
         p.first=batch-n; p.batch=n; p.headsPerKV=mode;
-        wm_rms<<<dim3(1,n),32>>>(ref,x,gain,nullptr,p,nullptr);
-        wm_cuda_rms<Width><<<n,256>>>(out,x,gain,p);
+        wm_normalization_rms<<<dim3(1,n),32>>>(ref,x,gain,nullptr,p,nullptr);
+        wm_normalization_rms_wide<Width><<<n,256>>>(out,x,gain,p);
         check(cudaDeviceSynchronize());
         for (uint i=p.first*Width;i<batch*Width;i++) {
             if (out[i]!=ref[i]) {
@@ -121,7 +123,7 @@ static void packedRows() {
     for (uint i=0;i<batch*pitch;i++) x[i]=float(int(i%8191)-4095)/523.f;
     wm_params p={};
     p.width=width; p.xStep=pitch; p.batch=batch;
-    wm_prepare_half<<<dim3((width+2047)/2048,batch),256>>>(reinterpret_cast<uint4 *>(packed),x,p);
+    wm_projection_prepare_half<<<dim3((width+2047)/2048,batch),256>>>(reinterpret_cast<uint4 *>(packed),x,p);
     check(cudaDeviceSynchronize());
     for (uint t=0;t<batch;t++) for (uint j=0;j<width;j++) {
         uint offset=(j/32*batch+t)*32+j%32;
@@ -140,10 +142,10 @@ static void packedRows() {
     check(cudaMallocManaged(&ref,bytes));
     for (uint i=0;i<batch*pitch;i++) up[i]=float(int(i%997)-498)/131.f;
     p.groups=width/32; p.yStep=p.outStep=pitch;
-    wm_gate<<<dim3(p.groups,batch),32>>>(ff,x,up,nullptr,p,nullptr);
+    wm_activation_gate<<<dim3(p.groups,batch),32>>>(ff,x,up,nullptr,p,nullptr);
     dim3 grid((width+2047)/2048,batch);
-    wm_prepare_half<<<grid,256>>>(ref,ff,p);
-    wm_prepare_half<true><<<grid,256>>>(reinterpret_cast<uint4 *>(packed),x,p,up);
+    wm_projection_prepare_half<<<grid,256>>>(ref,ff,p);
+    wm_projection_prepare_half<true><<<grid,256>>>(reinterpret_cast<uint4 *>(packed),x,p,up);
     check(cudaDeviceSynchronize());
     if (std::memcmp(packed,ref,bytes)) {
         std::fprintf(stderr,"Muse gated FP16 packing differs\n");
@@ -221,11 +223,11 @@ static void project() {
         p.position=ring ? offset : 0;
         for (uint i=0;i<slots*pitch;i++) out[i]=guard;
         auto packed=reinterpret_cast<uint4 *>(scratch);
-        wm_prepare_half<<<dim3((width+2047)/2048,batch),256>>>(packed,x,p);
+        wm_projection_prepare_half<<<dim3((width+2047)/2048,batch),256>>>(packed,x,p);
         if (mode==2) {
             wm_projection_tile<Format><<<dim3((batch+63)/64,rows/64),32>>>(out,packed,w,p);
         } else {
-            wm_run_half(nullptr,out,packed,w,p,ring ? 1 : count);
+            wm_launch_projection_half(nullptr,out,packed,w,p,ring ? 1 : count);
         }
         check(cudaDeviceSynchronize());
         for (uint slot=0;slot<slots;slot++) for (uint r=0;r<pitch;r++) {
@@ -287,11 +289,11 @@ static void mixer() {
     p.format=Format; p.elements=n; p.width=p.xStep=width; p.batch=batch; p.groups=p.outStep=rows;
     for (uint bits : {8u,4u}) {
         p.kvBits=bits;
-        wm_run_tensor<Format>(nullptr,high,low,w,p,0);
+        wm_launch_projection_tensor<Format>(nullptr,high,low,w,p,0);
         wm_params m={};
         m.width=m.outStep=hidden; m.stride=4; m.xStep=m.yStep=rows; m.groups=hidden/32; m.batch=batch;
-        wm_mix_streams<<<dim3(m.groups,batch),32>>>(ref,norm,high,nullptr,m,nullptr);
-        wm_tensor_product<Format,2,false,true>(nullptr,dim3(hidden/32,(batch+63)/64),out,low,w,p,false,norm);
+        wm_residual_streams_mix<<<dim3(m.groups,batch),32>>>(ref,norm,high,nullptr,m,nullptr);
+        wm_launch_projection_tensor_product<Format,2,false,true>(nullptr,dim3(hidden/32,(batch+63)/64),out,low,w,p,false,norm);
         check(cudaDeviceSynchronize());
         for (uint i=0;i<batch*hidden;i++) {
             if (out[i]!=ref[i] || !std::isfinite(ref[i])) {
@@ -363,12 +365,12 @@ static void experts() {
         p.batch=n;
         *used=0;
         uint nt=(n+15)/16;
-        wm_route_tiles<<<1,32>>>(used,list,y,n);
-        wm_pack_expert_inputs<<<dim3((width+511)/512,n),128>>>(packed,x,p);
+        wm_experts_route_tiles<<<1,32>>>(used,list,y,n);
+        wm_experts_pack_inputs<<<dim3((width+511)/512,n),128>>>(packed,x,p);
         constexpr uint Warps=wm_up_warps<Format>, Rows=Warps*(Format==WM_MXFP4 ? 16 : 8);
-        wm_expert_bf<true,Format><<<dim3(width/Rows,nt),dim3(32,Warps)>>>(
+        wm_experts_tensor_bf16<true,Format><<<dim3(width/Rows,nt),dim3(32,Warps)>>>(
             (float *)hidden,packed,w,p,used,list);
-        wm_expert_in<<<dim3(width,n),32>>>(ref,x,y,w,p,nullptr);
+        wm_experts_project_in<<<dim3(width,n),32>>>(ref,x,y,w,p,nullptr);
         check(cudaDeviceSynchronize());
         if (*used!=nt) {
             std::fprintf(stderr,"expected %u expert tiles, got %u\n",nt,*used);
@@ -421,9 +423,9 @@ static void museInt24() {
     p.xStep=xp; p.outStep=pitch; p.batch=16;
     wm_op op={};
     op.weight=w; op.x=x; op.out=ref;
-    wm_run_mv<WM_FRACTIONAL>(nullptr,op,p);
+    wm_launch_projection_mv<WM_FRACTIONAL>(nullptr,op,p);
     op.out=out;
-    wm_launch_s24(nullptr,op,p,scratch);
+    wm_launch_projection_muse_int24(nullptr,op,p,scratch);
     check(cudaDeviceSynchronize());
     double err=0, energy=0;
     for (uint t=0;t<16;t++) for (uint r=0;r<rows;r++) {
@@ -448,7 +450,7 @@ static void museInt24() {
     for (uint n : {1u,3u,7u,8u,9u,15u,16u}) {
         p.first=16-n; p.batch=n; p.outStep=n==1 ? 0 : pitch;
         check(cudaMemset(ref,0,16*pitch*sizeof(float)));
-        wm_launch_s24(nullptr,op,p,scratch);
+        wm_launch_projection_muse_int24(nullptr,op,p,scratch);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<n;t++) {
             if (std::memcmp(ref+t*pitch,out+(t+p.first)*pitch,rows*sizeof(float))) {
@@ -481,9 +483,9 @@ static void convolution() {
     op.out=out; op.x=x;
     for (uint n : {24u,25u,25u,26u,rows}) {
         p.batch=n;
-        wm_conv<<<32,32>>>(ref,x,taps,nullptr,p,nullptr);
+        wm_convolution_causal<<<32,32>>>(ref,x,taps,nullptr,p,nullptr);
         dim3 grid((width+127)/128,wm_conv_tiles(&op,p));
-        wm_cuda_conv<Stride><<<grid,128>>>(out,x,taps,p);
+        wm_convolution_causal_strip<Stride><<<grid,128>>>(out,x,taps,p);
         check(cudaDeviceSynchronize());
         if (std::memcmp(out,ref,count*sizeof(float))) {
             std::fprintf(stderr,"convolution stride %u differs at position %u batch %u\n",Stride,p.position,n);
@@ -511,11 +513,11 @@ static void mistralResidual() {
     std::memcpy(residual,ref,n*pitch*sizeof(float));
     wm_op ops[3]={};
     auto &w=ops[0], &r=ops[1], &norm=ops[2];
-    w.kind=M_WRITE; w.groups=streams; w.out=residual; w.x=x;
+    w.kind=RESIDUAL_MISTRAL_WRITE; w.groups=streams; w.out=residual; w.x=x;
     w.params.xStep=w.params.width=width; w.params.outStep=pitch;
-    r.kind=M_READ; r.groups=1; r.out=out; r.x=residual;
+    r.kind=RESIDUAL_MISTRAL_READ; r.groups=1; r.out=out; r.x=residual;
     r.params.outStep=r.params.width=width; r.params.xStep=pitch; r.params.stride=streams;
-    norm.kind=Q_RMS; norm.groups=1; norm.x=norm.out=out;
+    norm.kind=NORMALIZATION_RMS; norm.groups=1; norm.x=norm.out=out;
     norm.params.width=norm.params.xStep=norm.params.outStep=width;
     norm.params.eps=1.e-5f; norm.params.headsPerKV=2;
     if (wm_mistral_residual(ops,3)!=3 || wm_mistral_residual(ops+1,2)!=2 ||
@@ -526,15 +528,15 @@ static void mistralResidual() {
     norm.output=1;
     if (wm_mistral_residual(ops+1,2)) std::exit(1);
     norm.output=0;
-    wm_m_write<<<dim3(streams,n),256>>>(ref,x,write,(const uint *)retain,w.params,nullptr);
+    wm_residual_mistral_write<<<dim3(streams,n),256>>>(ref,x,write,(const uint *)retain,w.params,nullptr);
     for (uint j=0;j<2;j++) {
         auto g=read+j*streams;
-        wm_m_read<<<dim3(1,n),256>>>(want,ref,g,nullptr,r.params,nullptr);
-        wm_cuda_rms<width><<<n,256>>>(want,want,gain,norm.params);
+        wm_residual_mistral_read<<<dim3(1,n),256>>>(want,ref,g,nullptr,r.params,nullptr);
+        wm_normalization_rms_wide<width><<<n,256>>>(want,want,gain,norm.params);
         if (!j)
-            wm_mistral_residual_norm<true><<<n,256>>>(residual,x,write,retain,g,out,gain,norm.params.eps);
+            wm_residual_mistral_norm<true><<<n,256>>>(residual,x,write,retain,g,out,gain,norm.params.eps);
         else
-            wm_mistral_residual_norm<false><<<n,256>>>(residual,nullptr,nullptr,nullptr,g,out,gain,norm.params.eps);
+            wm_residual_mistral_norm<false><<<n,256>>>(residual,nullptr,nullptr,nullptr,g,out,gain,norm.params.eps);
         check(cudaDeviceSynchronize());
         if (std::memcmp(ref,residual,n*pitch*sizeof(float)) || std::memcmp(want,out,n*width*sizeof(float))) {
             std::fprintf(stderr,"Mistral residual or normalized reader %u differs\n",j);
@@ -566,15 +568,15 @@ static void injectDecode() {
         size_t bytes=n*pitch*sizeof(float);
         std::memcpy(reference,residual,bytes);
         std::memcpy(fused,residual,bytes);
-        wm_cuda_inject_rms<false><<<n,dim3(32,4)>>>(reference,x,gates,expected,gain,p);
-        wm_project<<<dim3(streams,n),32>>>(next,expected,nullptr,weights,q,nullptr);
-        wm_cuda_inject_decode<<<dim3(n,4),256>>>(residual,x,gates,norm,gain,p);
+        wm_residual_streams_inject_rms<false><<<n,dim3(32,4)>>>(reference,x,gates,expected,gain,p);
+        wm_projection_dense<<<dim3(streams,n),32>>>(next,expected,nullptr,weights,q,nullptr);
+        wm_residual_streams_inject_decode<<<dim3(n,4),256>>>(residual,x,gates,norm,gain,p);
         check(cudaDeviceSynchronize());
         if (std::memcmp(reference,residual,bytes) || std::memcmp(expected,norm,bytes)) {
             std::fprintf(stderr,"residual or normalization differs for batch %u\n",n);
             std::exit(1);
         }
-        wm_cuda_inject_rms<true><<<n,dim3(32,4)>>>(fused,x,gates,norm,gain,p,weights,gates);
+        wm_residual_streams_inject_rms<true><<<n,dim3(32,4)>>>(fused,x,gates,norm,gain,p,weights,gates);
         check(cudaDeviceSynchronize());
         if (std::memcmp(reference,fused,bytes) || std::memcmp(expected,norm,bytes) ||
             std::memcmp(next,gates,n*streams*sizeof(float))) {
@@ -595,7 +597,7 @@ int main() {
     normalization<3072>();
     normalization<6656>();
     cudaFuncAttributes attr={};
-    check(cudaFuncGetAttributes(&attr,wm_cuda_tensor<WM_FRACTIONAL,2,true>));
+    check(cudaFuncGetAttributes(&attr,wm_projection_dense_tensor<WM_FRACTIONAL,2,true>));
     if (attr.binaryVersion<80 || attr.ptxVersion<80) return 0;
     bf16Projections();
     museInt24();

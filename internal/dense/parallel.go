@@ -1,4 +1,4 @@
-// Package dense implements CPU matrix operations shared by the vision and diffusion models.
+// Package dense implements shared CPU matrix and vector operations.
 package dense
 
 import (

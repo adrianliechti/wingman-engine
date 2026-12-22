@@ -7,6 +7,9 @@ import (
 	"math"
 	"math/rand/v2"
 	"strings"
+
+	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/residual"
 )
 
 type scheduler struct {
@@ -146,20 +149,20 @@ func (w *workspace) transform(x []float32, rot []rotation, cache []kv, sigma flo
 			return nil
 		}
 		if done {
-			norm(x, x, out, w.dit.Epsilon, true)
+			normalization.Image(x, x, out, w.dit.Epsilon, true)
 			return w.project(w.imageOut, x)
 		}
 	}
 	buf := make([]float32, len(x))
 	for i, b := range w.diffusion {
-		norm(buf, x, mod[:h], w.dit.Epsilon, true)
+		normalization.Image(buf, x, mod[:h], w.dit.Epsilon, true)
 		y, keys := w.attention(b, buf, rot, cache[i], prefix, true)
 		if prefix {
 			cache[i] = keys
 		}
-		residual(x, y, mod[h:2*h])
-		norm(buf, x, mod[2*h:3*h], w.dit.Epsilon, true)
-		residual(x, w.mlp(b, buf), mod[3*h:])
+		residual.GatedAdd(x, y, mod[h:2*h])
+		normalization.Image(buf, x, mod[2*h:3*h], w.dit.Epsilon, true)
+		residual.GatedAdd(x, w.mlp(b, buf), mod[3*h:])
 		if w.err != nil {
 			return nil
 		}
@@ -167,7 +170,7 @@ func (w *workspace) transform(x []float32, rot []rotation, cache []kv, sigma flo
 	if prefix {
 		return nil
 	}
-	norm(buf, x, out, w.dit.Epsilon, true)
+	normalization.Image(buf, x, out, w.dit.Epsilon, true)
 	return w.project(w.imageOut, buf)
 }
 
@@ -176,7 +179,7 @@ func (w *workspace) condition(x []float32) []kv {
 	for i := range gain {
 		gain[i]++
 	}
-	norm(x, x, gain, w.dit.Epsilon, false)
+	normalization.Image(x, x, gain, w.dit.Epsilon, false)
 	x = w.project(w.textIn, x)
 	for i, v := range x {
 		z := float64(v)

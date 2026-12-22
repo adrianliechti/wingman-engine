@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
 )
 
@@ -188,7 +189,7 @@ func TestGPU(t *testing.T) {
 	checkFixture(t, nvFixture(t), backend, 1e-3, []int{4})
 }
 
-func checkDevice(t *testing.T, device, ref runner, cfg config, bits int, tolerance float64, kv int) {
+func checkDevice(t *testing.T, device, ref graph.Executor, cfg config, bits int, tolerance float64, kv int) {
 	t.Helper()
 	// Compare complete model logits, including Muse's output scaling.
 	cpu, gpu := Engine{cfg: cfg, run: ref}, Engine{cfg: cfg, run: device}

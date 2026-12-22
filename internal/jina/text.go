@@ -4,7 +4,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/attention"
 )
 
 const batchSize = 2048
@@ -32,28 +32,6 @@ func (r *run) tokens(ids []int) ([]float32, error) {
 	return x, nil
 }
 
-func rotate(q, k []float32, b block, heads, pos int) {
-	d := b.dim
-	freq := make([]float64, d/2)
-	for i := range freq {
-		freq[i] = math.Pow(b.theta, -2*float64(i)/float64(d))
-	}
-	dense.Parallel(len(q)/(heads*d), heads*d, func(i int) {
-		qr := q[i*heads*d:][:heads*d]
-		kr := k[i*b.kvHeads*d:][:b.kvHeads*d]
-		for j, f := range freq {
-			s, c := math.Sincos(float64(pos+i) * f)
-			sn, cs := float32(s), float32(c)
-			for _, row := range [][]float32{qr, kr} {
-				for a := j; a < len(row); a += d {
-					z := a + d/2
-					row[a], row[z] = row[a]*cs-row[z]*sn, row[a]*sn+row[z]*cs
-				}
-			}
-		}
-	})
-}
-
 type history struct{ k, v []float32 }
 
 func (r *run) attention(x []float32, b block, lengths []int, pos int, past *history) []float32 {
@@ -76,17 +54,12 @@ func (r *run) attention(x []float32, b block, lengths []int, pos int, past *hist
 			return nil
 		}
 		qr, kr, vr := query[:n*t.Heads*b.dim], k[:n*stride], v[:n*stride]
-		rotate(qr, kr, b, t.Heads, pos)
+		attention.RoPEBatch(qr, kr, t.Heads, b.kvHeads, b.dim, pos, b.theta)
 		if past != nil {
 			past.k, past.v = append(past.k, kr...), append(past.v, vr...)
 			kr, vr = past.k, past.v
 		}
-		if r.Device != nil {
-			r.err = r.Device.Causal(qr, kr, vr, t.Heads, b.kvHeads, b.dim, b.window, scale)
-		} else {
-			dense.GroupedAttention(r.ctx, qr, kr, vr, t.Heads, b.kvHeads, b.dim, b.window, scale, true)
-			r.err = r.ctx.Err()
-		}
+		r.err = r.Device.GroupedAttention(qr, kr, vr, t.Heads, b.kvHeads, b.dim, b.window, scale, true)
 		if past != nil && b.window > 0 {
 			keep := min(len(kr), (b.window-1)*stride)
 			past.k = past.k[:copy(past.k, kr[len(kr)-keep:])]

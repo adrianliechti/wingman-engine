@@ -209,11 +209,6 @@ func (m mediaPrompt) key(ctx context.Context) ([32]byte, error) {
 	return key, nil
 }
 
-type mediaInput struct {
-	rows      map[int][]float32
-	positions [][3]uint32
-}
-
 // Qwen interleaves temporal, height and width rotary pairs. Text resumes
 // after the larger grid dimension. KV addresses remain ordinary token offsets.
 func (m mediaPrompt) positions(limit int) [][3]uint32 {
@@ -252,33 +247,34 @@ func (e *Engine) bindMedia(ctx context.Context, m mediaPrompt, shared int) (func
 	}
 	var device vision.Device
 	if gpu, ok := e.run.(interface {
-		visionDevice(context.Context) vision.Device
+		VisionDevice(context.Context) vision.Device
 	}); ok && len(frames) > 0 {
-		device = gpu.visionDevice(ctx)
+		device = gpu.VisionDevice(ctx)
 		defer device.Close()
 	}
 	embeddings, err := e.vision.EncodeWithDevice(ctx, frames, device)
 	if err != nil {
 		return nil, err
 	}
-	input := mediaInput{rows: make(map[int][]float32)}
+	rows := make(map[int][]float32)
+	var positions [][3]uint32
 	for i, s := range spans {
 		data := embeddings[i]
 		for y := range s.Height {
 			for x := range s.Width {
-				input.rows[s.start+y*s.stride+x] = data[:e.cfg.Hidden]
+				rows[s.start+y*s.stride+x] = data[:e.cfg.Hidden]
 				data = data[e.cfg.Hidden:]
 			}
 		}
 	}
 	if e.cfg.Q4 != nil {
-		input.positions = m.positions(e.limit)
+		positions = m.positions(e.limit)
 	}
 	run, ok := e.run.(interface {
-		bindMedia(mediaInput) (func(), error)
+		BindMedia(map[int][]float32, [][3]uint32) (func(), error)
 	})
 	if !ok {
 		return nil, errors.New("backend does not support vision")
 	}
-	return run.bindMedia(input)
+	return run.BindMedia(rows, positions)
 }

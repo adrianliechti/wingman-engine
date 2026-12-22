@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
-	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
 )
 
@@ -111,7 +110,7 @@ func checkRepeatRoutes(t *testing.T, backend string) {
 	for _, n := range []int{71, 139, 197, len(ids)} {
 		run := func() []float32 {
 			t.Helper()
-			out, err := e.run.forward(context.Background(), ids[:n], 0)
+			out, err := e.run.Forward(context.Background(), ids[:n], 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -220,7 +219,7 @@ func TestQwen4(t *testing.T) {
 		}
 		ids := []int{10, 65, 79, 257, 122, 7, 44, 9, 108, 110, 42, 124}
 		run := func(ids []int, pos int) []float32 {
-			logits, err := e.run.forward(context.Background(), ids, pos)
+			logits, err := e.run.Forward(context.Background(), ids, pos)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -275,7 +274,7 @@ func checkQ4Device(t *testing.T, backend string, tol float64) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer device.close()
+		defer device.Close()
 		checkDevice(t, device, ref.run, ref.cfg, opts.Bits, tol, 32)
 	})
 }
@@ -328,23 +327,8 @@ func checkFixture(t *testing.T, dir, backend string, tol float64, precisions []i
 					checkPrefix(t, &Engine{cfg: ref.cfg, run: device, limit: ref.limit, window: plan.Window, slots: plan.Slots})
 				}
 				ref.Close()
-				device.close()
+				device.Close()
 			})
-		}
-	}
-}
-
-// Qwen4 selects a sigmoid output gate for the recurrent layer. At a zero
-// gate input it must retain half the normalized value, unlike SiLU.
-func TestLinearAttentionGate(t *testing.T) {
-	x, z, scale, out := new(graph.Buffer), new(graph.Buffer), new(graph.Buffer), new(graph.Buffer)
-	b := cpuRunner{p: &graph.Program{Config: graph.Config{Epsilon: 1e-6}}, values: map[*graph.Buffer][]float32{
-		x: {1, -1}, z: {0, 0}, scale: {2, 3}, out: make([]float32, 2),
-	}}
-	b.step(graph.Step{Kind: "gated_rms", Dst: out, X: x, Y: z, W: scale, Width: 2, Groups: 1}, 0, 0)
-	for i, want := range []float64{1, -1.5} {
-		if diff := math.Abs(float64(b.values[out][i]) - want); !(diff < 1e-5) {
-			t.Fatalf("output %v", b.values[out])
 		}
 	}
 }

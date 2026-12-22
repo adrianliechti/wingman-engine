@@ -12,7 +12,7 @@ case "$backend" in
     if [ "$target" = test ]; then
       mkdir -p .cache
       clang -O3 -framework Foundation -framework Metal -framework MetalPerformanceShaders testdata/attention.m -o .cache/test-attention
-      .cache/test-attention
+      go run ./testdata/metal.go | .cache/test-attention
     fi
     ;;
   cuda)
@@ -42,9 +42,12 @@ case "$backend" in
       .cache/test-inkling
     fi
     lib=.cache/libwingman_cuda.a
-    for input in native/*.h native/*.metal native/*.cu native/*.cuh scripts/build.sh; do
-      if [ "$input" -nt "$lib" ] || [ ! -s "$lib" ] || [ "$(cat .cache/cuda-arch 2>/dev/null || true)" != "$arch" ]; then
-        nvcc --lib -O3 $gpu_flags -Xcompiler -fPIC native/cuda.cu -o "$lib.tmp.a"
+    built_arch=$(cat .cache/cuda-arch 2>/dev/null || true)
+    for input in internal/gpu/*.h internal/gpu/ops.def internal/gpu/*.cu \
+        internal/kernels/*.h internal/kernels/*/*.h internal/kernels/*/*.inc \
+        internal/kernels/*/*.cuh scripts/build.sh; do
+      if [ "$input" -nt "$lib" ] || [ ! -s "$lib" ] || [ "$built_arch" != "$arch" ]; then
+        nvcc --lib -O3 $gpu_flags -Xcompiler -fPIC internal/gpu/cuda.cu -o "$lib.tmp.a"
         mv "$lib.tmp.a" "$lib"
         printf '%s\n' "$arch" > .cache/cuda-arch
         break
@@ -69,6 +72,6 @@ case "$target" in
     exec go test -tags "$tags" -count=1 -timeout "$timeout" -run '^TestThroughput$' -v .
     ;;
   model-test) export WINGMAN_TEST_GPU="$backend" WINGMAN_TEST_MODEL="$WM_MODEL"; exec go test -tags "$tags" -count=1 -timeout 60m -run '^TestPretrained$' -v . ;;
-  test) export WINGMAN_TEST_GPU="$backend"; exec go test -tags "$tags" -count=1 -run '^TestGPU' -v . ;;
+  test) export WINGMAN_TEST_GPU="$backend"; exec go test -tags "$tags" -count=1 -run '^TestGPU' -v . ./internal/gpu ;;
   *) exit 2 ;;
 esac

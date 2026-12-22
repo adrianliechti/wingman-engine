@@ -67,13 +67,13 @@ func TestGemma(t *testing.T) {
 		// The same prompt evaluated as a batch and one token at a time
 		// exercises the two CPU projection and expert implementations.
 		ctx := context.Background()
-		out, err := e.run.forward(ctx, chat, 0)
+		out, err := e.run.Forward(ctx, chat, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := slices.Clone(out)
 		for i := range chat {
-			out, err = e.run.forward(ctx, chat[i:i+1], i)
+			out, err = e.run.Forward(ctx, chat[i:i+1], i)
 			if err != nil {
 				t.Fatal(err)
 			}

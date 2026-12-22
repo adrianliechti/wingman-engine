@@ -137,7 +137,11 @@ func (m *Model) Rerank(ctx context.Context, req RerankRequest) (RerankResult, er
 	if req.Query == "" || len(req.Documents) == 0 || req.TopN < 0 {
 		return result, invalid("provide a query, documents and a nonnegative top_n")
 	}
-	r := m.start(ctx)
+	r, err := m.start(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer r.finish()
 	query, qlen := m.truncate(req.Query, 1024)
 	const maxDocs, maxDocLen = 125, 8192
 	var vectors [][]float32

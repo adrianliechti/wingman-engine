@@ -8,6 +8,10 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/attention"
+	conv "github.com/adrianliechti/wingman-engine/internal/kernels/convolution"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/residual"
 )
 
 type convolution struct {
@@ -119,15 +123,7 @@ func (w *workspace) convolve(x features, c convolution, step int) features {
 	if c.size == 1 {
 		dense.Multiply(y.data, x.data, weight, n, c.out, k)
 	} else {
-		// Convert the kernel from OIHW to OHWI once per convolution.
-		packed := make([]float32, len(weight))
-		dense.Parallel(c.out, k, func(o int) {
-			for i := range c.in {
-				for j, v := range weight[o*k+9*i:][:9] {
-					packed[o*k+j*c.in+i] = v
-				}
-			}
-		})
+		packed := conv.Pack3x3(weight, c.in, c.out)
 		const tile = 256
 		patches := make([]float32, min(tile, n)*k)
 		for start := 0; start < n; start += tile {
@@ -135,18 +131,7 @@ func (w *workspace) convolve(x features, c convolution, step int) features {
 				return features{}
 			}
 			count := min(tile, n-start)
-			for i := range count {
-				px, py := (start+i)%y.width, (start+i)/y.width
-				for j := range 9 {
-					sx, sy := px+j%3-1, py+j/3-1
-					dst := patches[i*k+j*c.in:][:c.in]
-					if sx < 0 || sx >= y.width || sy < 0 || sy >= y.height {
-						clear(dst)
-					} else {
-						copy(dst, x.data[((sy/step)*x.width+sx/step)*c.in:])
-					}
-				}
-			}
+			conv.Patches2D(patches[:count*k], x.data, x.width, x.height, c.in, step, start)
 			dense.Multiply(y.data[start*c.out:], patches, packed, count, c.out, k)
 		}
 	}
@@ -164,7 +149,7 @@ func (w *workspace) normalize(x features, p checkpoint.Visual, activate bool) fe
 		return features{}
 	}
 	y := features{make([]float32, len(x.data)), x.width, x.height}
-	norm(y.data, x.data, w.read(p), 0, false)
+	normalization.Image(y.data, x.data, w.read(p), 0, false)
 	if activate {
 		dense.Parallel(x.height, x.width*p.Count, func(i int) {
 			stride := x.width * p.Count
@@ -183,7 +168,7 @@ func (w *workspace) resnet(x features, b resnet) features {
 		x = w.convolve(x, b.shortcut, 1)
 	}
 	if w.err == nil {
-		residual(y.data, x.data, nil)
+		residual.GatedAdd(y.data, x.data, nil)
 	}
 	return y
 }
@@ -204,9 +189,9 @@ func (w *workspace) spatialAttention(x features) features {
 			vt[j*n+i] = v
 		}
 	}
-	dense.Attention(w.ctx, q, k, vt, h, false)
+	attention.Single(w.ctx, q, k, vt, h, false)
 	y := w.convolve(features{q, x.width, x.height}, d.proj, 1)
-	residual(x.data, y.data, nil)
+	residual.GatedAdd(x.data, y.data, nil)
 	return x
 }
 

@@ -84,7 +84,7 @@ func timeDraftDecode(t *testing.T, e *Engine, prompt []int, logits []float32, st
 		id = group[len(group)-1]
 	}
 	if left == 1 {
-		row, err := e.run.forward(ctx, []int{id}, len(e.prefix))
+		row, err := e.run.Forward(ctx, []int{id}, len(e.prefix))
 		if err != nil {
 			t.Fatal(err)
 		}

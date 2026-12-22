@@ -6,6 +6,9 @@ import (
 	"sync"
 
 	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/activation"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/convolution"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
 )
 
 type audioConfig struct {
@@ -155,31 +158,16 @@ func (r *run) affine(x []float32, p affine, in int) []float32 {
 func (r *run) layerNorm(dst, x []float32, p affine) {
 	w, b := r.read(p.w), r.read(p.b)
 	if r.err == nil {
-		dense.Normalize(dst, x, w, b, len(w), 1e-5)
+		normalization.Rows(dst, x, w, b, len(w), 1e-5)
 	}
 }
 
 // Convolutions operate independently on 2*window feature frames. Pack the
 // three neighboring samples per channel in checkpoint order.
 func (r *run) convolve(x []float32, p affine, channels, stride int) []float32 {
-	n := len(x) / channels
-	rows := (n + stride - 1) / stride
-	cols := make([]float32, rows*channels*3)
-	window := 2 * r.cfg.Audio.Window
-	for i := range rows {
-		center := i * stride
-		for j := range 3 {
-			t := center - 1 + j
-			if t < 0 || t >= n || t/window != center/window {
-				continue
-			}
-			for c, v := range x[t*channels:][:channels] {
-				cols[(i*channels+c)*3+j] = v
-			}
-		}
-	}
+	cols := convolution.Patches1D(x, channels, stride, 2*r.cfg.Audio.Window)
 	y := r.affine(cols, p, channels*3)
-	dense.GELU(y, false)
+	activation.GELU(y, false)
 	return y
 }
 
@@ -216,7 +204,7 @@ func (r *run) encodeAudio(samples []float32) ([]float32, error) {
 		add(x, r.affine(q, b.out, h))
 		r.layerNorm(buf, x, b.final)
 		z := r.affine(buf, b.fc1, h)
-		dense.GELU(z, false)
+		activation.GELU(z, false)
 		add(x, r.affine(z, b.fc2, c.MLP))
 		if r.err != nil {
 			return nil, r.err

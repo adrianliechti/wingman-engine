@@ -13,7 +13,8 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
-	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/gpu"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/attention"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
 )
 
@@ -235,7 +236,7 @@ func TestGPUJina(t *testing.T) {
 func checkJinaDevice(t *testing.T, backend string) {
 	ctx := context.Background()
 	checkAttention := func(t *testing.T) {
-		device, err := newJinaGPU(backend)
+		device, err := gpu.NewEncoderDevice(backend)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -260,8 +261,8 @@ func checkJinaDevice(t *testing.T, backend string) {
 			k := input((tc.past+tc.rows)*kv*tc.dim, .04)
 			v := input(len(k), .05)
 			want := slices.Clone(q)
-			dense.GroupedAttention(ctx, want, k, v, heads, kv, tc.dim, tc.window, scale, true)
-			if err := device.Causal(q, k, v, heads, kv, tc.dim, tc.window, scale); err != nil {
+			attention.Grouped(ctx, want, k, v, heads, kv, tc.dim, tc.window, scale, true)
+			if err := device.GroupedAttention(q, k, v, heads, kv, tc.dim, tc.window, scale, true); err != nil {
 				t.Fatal(err)
 			}
 			compareJina(t, want, q)
@@ -290,25 +291,25 @@ func checkJinaDevice(t *testing.T, backend string) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				gpu, err := newGPU(plan, Options{Backend: backend, Context: 64, CacheDir: "-"})
+				candidate, err := newGPU(plan, Options{Backend: backend, Context: 64, CacheDir: "-"})
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer gpu.close()
-				want, err := e.run.forward(ctx, ids, 0)
+				defer candidate.Close()
+				want, err := e.run.Forward(ctx, ids, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := gpu.forward(ctx, ids, 0)
+				got, err := candidate.Forward(ctx, ids, 0)
 				if err != nil || len(got) != 267 {
 					t.Fatal(len(got), err)
 				}
 				compareJina(t, want, got)
 				return
 			}
-			gpu := testJinaOpen(t, dir, Options{Context: 4096})
+			candidate := testJinaOpen(t, dir, Options{Context: 4096})
 			var err error
-			gpu.encoder.Device, err = newJinaGPU(backend)
+			candidate.encoder.Device, err = gpu.NewEncoderDevice(backend)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,7 +319,7 @@ func checkJinaDevice(t *testing.T, backend string) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := gpu.Rerank(ctx, req)
+				got, err := candidate.Rerank(ctx, req)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -353,7 +354,7 @@ func checkJinaDevice(t *testing.T, backend string) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := gpu.Embed(ctx, req)
+				got, err := candidate.Embed(ctx, req)
 				if err != nil {
 					t.Fatal(err)
 				}

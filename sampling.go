@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"slices"
 
+	"github.com/adrianliechti/wingman-engine/internal/kernels/sampling"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
@@ -219,19 +220,8 @@ func (e *Engine) draw(logits []float32, temperature float64, rng *rand.Rand) int
 }
 
 func sample(logits []float32, temperature float64, rng *rand.Rand) int {
-	best := 0
-	for i, x := range logits {
-		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 1) {
-			return -1
-		}
-		if x > logits[best] {
-			best = i
-		}
-	}
-	if math.IsInf(float64(logits[best]), -1) {
-		return -1
-	}
-	if temperature == 0 {
+	best := sampling.Greedy(logits)
+	if best < 0 || temperature == 0 {
 		return best
 	}
 	high := logits[best]

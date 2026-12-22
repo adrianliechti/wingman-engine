@@ -34,7 +34,7 @@ func TestInkling(t *testing.T) {
 	if err != nil || !slices.Equal(ids[:4], []int{258, 260, 97, 262}) || !slices.Equal(ids[len(ids)-4:], []int{256, 260, 266, 262}) {
 		t.Fatal(ids, err)
 	}
-	a, err := e.run.forward(context.Background(), ids, 0)
+	a, err := e.run.Forward(context.Background(), ids, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +42,10 @@ func TestInkling(t *testing.T) {
 		t.Fatal("invalid unpadded logits")
 	}
 	ref := slices.Clone(a)
-	if _, err = e.run.forward(context.Background(), ids[:9], 0); err != nil {
+	if _, err = e.run.Forward(context.Background(), ids[:9], 0); err != nil {
 		t.Fatal(err)
 	}
-	b, err := e.run.forward(context.Background(), ids[9:], 9)
+	b, err := e.run.Forward(context.Background(), ids[9:], 9)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -192,7 +192,11 @@ func (m *Model) Embed(ctx context.Context, req EmbedRequest) (EmbedResult, error
 	if d < 1 || d > m.Hidden || len(req.Inputs) == 0 {
 		return result, invalid("provide inputs and 1 to %d dimensions", m.Hidden)
 	}
-	r := m.start(ctx)
+	r, err := m.start(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer r.finish()
 	r.task = t
 	var batch []float32
 	var lengths []int

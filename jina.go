@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/adrianliechti/wingman-engine/internal/cpu"
+	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
 )
 
@@ -67,8 +69,9 @@ func openJina(dir string, c config, o Options) (*Engine, error) {
 	}
 	switch o.Backend {
 	case "", "cpu":
+		m.Device = cpu.NewEncoderDevice(&m.Weights)
 	case "metal", "cuda":
-		m.Device, err = newJinaGPU(o.Backend)
+		m.Device, err = gpu.NewEncoderDevice(o.Backend)
 		if err != nil {
 			return nil, err
 		}

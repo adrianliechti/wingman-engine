@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
@@ -30,18 +29,6 @@ type config struct {
 	M5           *mistral.Config   `json:"-"`
 	Muse         *muse.Config      `json:"-"`
 	Q4           *qwen.Config      `json:"-"`
-}
-
-func configuredBatch(key string, fallback, limit int) (int, error) {
-	s := os.Getenv(key)
-	if s == "" {
-		return fallback, nil
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 1 || n > limit {
-		return 0, fmt.Errorf("%s must be in 1..%d", key, limit)
-	}
-	return n, nil
 }
 
 // ErrImageModel is returned by Open for diffusion snapshots.
