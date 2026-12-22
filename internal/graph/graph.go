@@ -28,8 +28,14 @@ type Config struct {
 type Table interface {
 	Open() error
 	Close()
-	Fetch(dst []float32, ids []int, pos int) error
 	Bytes() int64
+	NewSession() TableSession
+}
+
+// TableSession holds one conversation's token history over the open shards.
+type TableSession interface {
+	Fetch(dst []float32, ids []int, pos int) error
+	Resume(ids []int)
 	Checkpoint(save bool)
 	Rewind(count int)
 }

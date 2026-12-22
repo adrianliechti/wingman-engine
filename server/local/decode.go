@@ -18,6 +18,7 @@ type decoder struct {
 	required, single bool
 	calls            int
 	thinking, inCall bool
+	literal          bool
 	pending          string
 	payload          strings.Builder
 }
@@ -40,6 +41,9 @@ func newDecoder(o *provider.CompleteOptions, thinking bool) *decoder {
 // Delimiters may straddle tokens or stop-filter boundaries. Hold back
 // only their possible prefixes and unvalidated function arguments.
 func (d *decoder) push(chunk engine.Chunk) ([]provider.Content, error) {
+	if d.literal && chunk.Text != "" {
+		return []provider.Content{provider.TextContent(chunk.Text)}, nil
+	}
 	var content []provider.Content
 	d.pending += chunk.Text
 scan:

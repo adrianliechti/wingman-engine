@@ -14,7 +14,7 @@ import (
 )
 
 type tracedTable struct {
-	graph.Table
+	graph.TableSession
 	calls  [][2]int
 	second func() error
 }
@@ -26,7 +26,7 @@ func (r *tracedTable) Fetch(dst []float32, ids []int, pos int) error {
 			return err
 		}
 	}
-	return r.Table.Fetch(dst, ids, pos)
+	return r.TableSession.Fetch(dst, ids, pos)
 }
 
 func TestNgramReadAhead(t *testing.T) {
@@ -36,13 +36,14 @@ func TestNgramReadAhead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reads := &tracedTable{Table: program.Table}
-	program.Table = reads
 	r, err := New(program, Options{Backend: Backend, Context: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	gpu := r.(*Executor)
+	reads := &tracedTable{TableSession: gpu.table}
+	gpu.table = reads
 
 	ids := []int{10, 11, 15, 16, 17, 23, 28, 57, 76}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -72,7 +73,6 @@ func TestNgramReadAhead(t *testing.T) {
 	// The asynchronous read needs to use the next chunk's size.
 	want := slices.Clone(logits)
 	reads.calls = nil
-	gpu := r.(*Executor)
 	gpu.scoreSpace = 15 * gpu.scoreHeads
 	got, err := r.Forward(context.Background(), ids, 0)
 	if err != nil {

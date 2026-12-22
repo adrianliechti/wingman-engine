@@ -42,7 +42,10 @@
 #include "../kernels/residual/streams.cuh"
 #include "../kernels/residual/inkling.cuh"
 
+#include "graph.cuh"
+
 struct Device {
+    DecodeGraph graph;
     cudaStream_t stream;
     int *tokens;
     int l2;
@@ -61,6 +64,8 @@ struct Device {
 // The stream serializes projections, so all layers can share one workspace.
 static cudaError_t reserve(Device *d, size_t bytes) {
     if (bytes<=d->capacity) return cudaSuccess;
+    if (d->graph.capturing) return cudaErrorMemoryAllocation;
+    d->graph.clear();
     if (d->packed) cudaFree(d->packed);
     d->packed=nullptr;
     d->capacity=0;
@@ -118,6 +123,7 @@ void *wm_open(const char *, char *error) {
 void wm_close(void *device) {
     Device *d=(Device *)device;
     if (!d) return;
+    d->graph.clear();
     if (d->tokens) cudaFree(d->tokens);
     if (d->folded) cudaFree(d->folded);
     if (d->packed) cudaFree(d->packed);
@@ -142,7 +148,12 @@ int wm_write(void *device, void *buffer, const void *data, size_t bytes) {
 
 void *wm_buffer(void *device, const void *data, size_t bytes) {
     char *buf = nullptr;
-    if (cudaMalloc(&buf, (bytes + 3) & ~(size_t)3) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&buf, (bytes + 3) & ~(size_t)3) != cudaSuccess) {
+        // Optional session and window allocations may fail. Consume the
+        // reported error here so the next kernel can still run.
+        cudaGetLastError();
+        return nullptr;
+    }
     if (data && wm_write(device, buf, data, bytes) != 0) {
         cudaFree(buf);
         return nullptr;
@@ -155,6 +166,14 @@ int wm_copy(void *device, void *dst, size_t d, void *src, size_t s, size_t bytes
 }
 
 void *wm_contents(void *buffer) { return nullptr; }
+
+int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore) {
+    cudaStream_t stream = ((Device *)device)->stream;
+    char *gpu = (char *)buffer + offset;
+    cudaError_t rc = restore ? cudaMemcpyAsync(gpu, host, bytes, cudaMemcpyHostToDevice, stream)
+                             : cudaMemcpyAsync(host, gpu, bytes, cudaMemcpyDeviceToHost, stream);
+    return cudaStreamSynchronize(stream) == cudaSuccess && rc == cudaSuccess ? 0 : -1;
+}
 
 void *wm_mapped(void *, void *, size_t) { return nullptr; }
 
@@ -304,53 +323,91 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
 }
 
 
+static float *wm_sample(cudaStream_t stream,const float *scores,wm_sampling p,void *work) {
+    wm_sample_plan b=wm_sample_buffers(p);
+    char *base=(char *)work;
+    wm_choice *src=(wm_choice *)(base+b.src), *dst=(wm_choice *)(base+b.dst);
+    float *weights=(float *)(base+b.mass), *result=(float *)(base+b.result);
+    uint tiles=b.tiles, count=p.count;
+    for (uint initial=1;;initial=0) {
+        wm_sampling_top<<<tiles,32,0,stream>>>(dst,scores,src,(uint *)work,p,initial);
+        std::swap(src,dst);
+        if (tiles==1) break;
+        p.count=tiles*b.k;
+        tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    }
+    p.count=count;
+    if (!p.k) wm_sampling_mass<<<b.tiles,32,0,stream>>>(weights,src,p);
+    wm_sampling_draw<<<1,32,0,stream>>>(result,src,p,weights);
+    return result;
+}
+
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
-           float *logits, size_t bytes, char *error) {
+           float *logits, size_t bytes, char *error,const wm_sampling *sample=nullptr,void *work=nullptr,bool graphs=false) {
     if (n<1 || (ids && n>WM_CUDA_MAX_BATCH)) {
         snprintf(error, WM_ERROR_SIZE, "CUDA batch of %d tokens is outside 1..%d", n, WM_CUDA_MAX_BATCH);
         return -1;
     }
-    cudaStream_t stream = ((Device *)device)->stream;
-    cudaError_t rc = cudaSetDevice(0);
-    int *tokens=((Device *)device)->tokens;
+    Device *d=(Device *)device;
+    cudaStream_t stream=d->stream;
+    cudaError_t rc=cudaSetDevice(0);
+    int *tokens=d->tokens;
     if (rc==cudaSuccess && ids && n>1) rc=cudaMemcpyAsync(tokens,ids,n*sizeof(int),cudaMemcpyHostToDevice,stream);
     // Layer-major execution. Stateful scans consume all token rows in order.
-    for (int j=0; j<count && rc==cudaSuccess; j++) {
-        const wm_op &op=ops[j];
-        if (op.output && !logits) break;
-        if (uint(pos+n)<=op.minPosition) continue;
-        wm_params p=wm_batch(&op,pos,n);
-        p.token=ids ? ids[0] : 0;
-        Launch launch=wm_launch((Device *)device,ops,j,count,p,n,tree);
-        if (launch.status!=cudaSuccess) {
-            rc=launch.status;
-            break;
-        }
-        if (launch.consumed) {
-            j+=launch.consumed-1;
-        } else {
-            dim3 grid(wm_groups(&op,p),wm_rows(&op,p));
-            dim3 threads(32);
-            if (op.kind==RESIDUAL_STREAMS_INJECT || op.kind==RESIDUAL_MISTRAL_READ || op.kind==RESIDUAL_MISTRAL_WRITE || op.kind==RECURRENT_GDP_QKV)
-                threads.x=256;
+    auto emit=[&](int pos) -> cudaError_t {
+        cudaError_t rc=cudaSuccess;
+        for (int j=0; j<count && rc==cudaSuccess; j++) {
+            const wm_op &op=ops[j];
+            if (op.output && !logits) break;
+            if (uint(pos+n)<=op.minPosition) continue;
+            wm_params p=wm_batch(&op,pos,n);
+            p.token=ids ? ids[0] : 0;
+            p.decode=d->graph.capturing ? tokens : nullptr;
+            Launch launch=wm_launch(d,ops,j,count,p,n,tree);
+            if (launch.status!=cudaSuccess) {
+                rc=launch.status;
+                break;
+            }
+            if (launch.consumed) {
+                j+=launch.consumed-1;
+            } else {
+                dim3 grid(wm_groups(&op,p),wm_rows(&op,p));
+                dim3 threads(32);
+                if (op.kind==RESIDUAL_STREAMS_INJECT || op.kind==RESIDUAL_MISTRAL_READ || op.kind==RESIDUAL_MISTRAL_WRITE || op.kind==RECURRENT_GDP_QKV)
+                    threads.x=256;
 #define LAUNCH(kind, name) case kind: name<<<grid,threads,0,stream>>>((float *)op.out, \
-    (const float *)op.x, (const float *)op.y, (const uint *)op.weight, p, \
-    (kind==EMBEDDING_STREAMS || kind==DRAFT_DFLASH_TOP) && n>1 ? tokens : nullptr); break
-            switch (op.kind) {
+        (const float *)op.x, (const float *)op.y, (const uint *)op.weight, p, \
+        (kind==EMBEDDING_STREAMS || kind==DRAFT_DFLASH_TOP) && n>1 ? tokens : nullptr); break
+                switch (op.kind) {
 #define WM_OP(kind, fn, graph) LAUNCH(kind, fn);
 #include "ops.def"
 #undef WM_OP
-                default: break;
-            }
+                    default: break;
+                }
 #undef LAUNCH
+            }
+            rc=cudaGetLastError();
         }
-        rc=cudaGetLastError();
+        return rc;
+    };
+    // Keep both copies and the request-specific draw outside capture.
+    bool replayed=false;
+    int step[2]={ids ? ids[0] : 0,pos};
+    if (rc==cudaSuccess && graphs) {
+        rc=cudaMemcpyAsync(tokens,step,sizeof(step),cudaMemcpyHostToDevice,stream);
+        if (rc==cudaSuccess) rc=d->graph.run(stream,ops,count,pos,replayed,emit);
+    } else if (rc==cudaSuccess) rc=emit(pos);
+    if (logits && rc==cudaSuccess) {
+        const float *scores=(const float *)ops[count-1].out;
+        if (sample) {
+            scores=wm_sample(stream,scores,*sample,work);
+            rc=cudaGetLastError();
+        }
+        if (rc==cudaSuccess) rc=cudaMemcpyAsync(logits,scores,bytes,cudaMemcpyDeviceToHost,stream);
     }
-    if (logits && rc==cudaSuccess)
-        rc = cudaMemcpyAsync(logits, ops[count-1].out, bytes, cudaMemcpyDeviceToHost, stream);
     cudaError_t sync = cudaStreamSynchronize(stream);
     if (rc==cudaSuccess) rc = sync;
-    if (rc==cudaSuccess) return 0;
+    if (rc==cudaSuccess) return replayed ? 1 : 0;
     snprintf(error, WM_ERROR_SIZE, "CUDA execution failed: %s", cudaGetErrorString(rc));
     return -1;
 }
@@ -358,6 +415,11 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
 int wm_run(void *device,const wm_op *ops,int count,const int *ids,int n,int pos,
            float *logits,size_t bytes,char *error) {
     return wm_dispatch(device,nullptr,ops,count,ids,n,pos,logits,bytes,error);
+}
+
+int wm_decode(void *device,const wm_op *ops,int count,const int *id,int pos,
+                 float *out,size_t bytes,const wm_sampling *sample,void *work,int graph,char *error) {
+    return wm_dispatch(device,nullptr,ops,count,id,1,pos,out,bytes,error,sample,work,graph);
 }
 
 extern "C" int wm_verify_tree(void *device,const wm_op *ops,int count,const int *ids,int n,int pos,

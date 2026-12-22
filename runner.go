@@ -32,6 +32,7 @@ func newGPU(p *graph.Program, o Options) (graph.Executor, error) {
 	return gpu.New(p, gpu.Options{
 		WeightOptions: o.weightOptions(), Backend: o.Backend, Context: o.Context, KVBits: o.KVBits,
 		MTP: o.MTP, DraftTree: o.DraftTree, DraftTokens: o.DraftTokens,
+		GPUSampling: o.GPUSampling, CUDAGraphs: o.CUDAGraphs,
 	})
 }
 
@@ -68,11 +69,14 @@ func newCPU(p *graph.Program, o Options) (graph.Executor, error) {
 			b.values[v] = data
 		}
 	}
-	b.Executor = cpu.New(p, b.values, b.weights)
+	b.Executor = cpu.New(p, b.values, b.weights, o.Context)
 	return b, nil
 }
 
 func (b *cpuRunner) Close() {
+	if b.Executor != nil {
+		b.Session().Close()
+	}
 	if b.p.Table != nil {
 		b.p.Table.Close()
 	}

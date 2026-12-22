@@ -164,10 +164,15 @@ func (e *embeddings) Open() error {
 	}
 	return nil
 }
-func (e *embeddings) Close()          { *e = embeddings{} }
-func (e *embeddings) Bytes() int64    { return e.text.Size }
-func (e *embeddings) Checkpoint(bool) {}
-func (e *embeddings) Rewind(int)      {}
+func (e *embeddings) Close()       { *e = embeddings{} }
+func (e *embeddings) Bytes() int64 { return e.text.Size }
+
+// Speech fetches rows by absolute position in the active voice and text
+// prefix. There is no token history to checkpoint or rewind in the table.
+func (e *embeddings) NewSession() graph.TableSession { return e }
+func (e *embeddings) Resume([]int)                   {}
+func (e *embeddings) Checkpoint(bool)                {}
+func (e *embeddings) Rewind(int)                     {}
 
 func (e *embeddings) prepare(v *voice, text []int) (int, error) {
 	rows, err := e.text.ReadRows(text)

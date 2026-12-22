@@ -63,7 +63,7 @@ func (g *gemmaBatch) matrixRows(b *graph.Buffer, rows int) []float32 {
 func (g *gemmaBatch) batch(ids []int, pos int, visual bool, steps []graph.Step) error {
 	n := len(ids)
 	if g.p.Lexical != nil {
-		if err := g.p.Table.Fetch(g.matrixRows(g.p.Lexical, n), ids, pos); err != nil {
+		if err := g.table.Fetch(g.matrixRows(g.p.Lexical, n), ids, pos); err != nil {
 			return err
 		}
 	}

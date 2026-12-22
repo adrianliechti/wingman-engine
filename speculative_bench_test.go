@@ -259,13 +259,15 @@ func TestSampledThroughput(t *testing.T) {
 	runs := benchmarkNumber(t, "WM_RUNS", 1, 100)
 	retry := benchmarkFlag(t, "WM_RETRY")
 	opts := generationOptions(t, modelOptions(t, backend))
+	opts.GPUSampling = benchmarkFlag(t, "WM_GPU_SAMPLING")
+	opts.CUDAGraphs = benchmarkFlag(t, "WM_CUDA_GRAPHS")
 	e, err := Open(os.Getenv("WM_MODEL"), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
 	defaults := e.samplingDefaults(Request{})
-	fmt.Printf("backend=%s model=%s kv=%d drafts=%d tree=%t temperature=%g top_k=%d top_p=%g min_p=%g presence=%g\n", backend, os.Getenv("WM_MODEL"), opts.KVBits, e.draftTokens, e.draftTree, defaults.Temperature, defaults.TopK, defaults.TopP, defaults.MinP, defaults.PresencePenalty)
+	fmt.Printf("backend=%s model=%s kv=%d drafts=%d tree=%t gpu_sampling=%t cuda_graphs=%t temperature=%g top_k=%d top_p=%g min_p=%g presence=%g\n", backend, os.Getenv("WM_MODEL"), opts.KVBits, e.draftTokens, e.draftTree, opts.GPUSampling, opts.CUDAGraphs, defaults.Temperature, defaults.TopK, defaults.TopP, defaults.MinP, defaults.PresencePenalty)
 	var duration time.Duration
 	var tokens, steps int
 	run := func(text string, seed, n int) (Chunk, time.Duration, time.Duration, []byte) {
@@ -308,6 +310,9 @@ func TestSampledThroughput(t *testing.T) {
 			// single-token step can run without the predictor.
 			calls := max(n-end.Speculation.Accepted, end.Speculation.Verifications)
 			fmt.Printf("%q %d %d %.4f %d %.2f %.2f %08x\n", p.Name, seed, end.InputTokens, first.Seconds(), end.OutputTokens, float64(n)/decode.Seconds(), float64(n)/float64(max(calls, 1)), crc32.ChecksumIEEE(ids))
+			if opts.CUDAGraphs {
+				fmt.Printf("cuda_graph_replays=%d\n", end.CUDAGraphReplays)
+			}
 			if n > 0 {
 				tokens += n
 				steps += calls

@@ -3,6 +3,7 @@
 template<uint Layout=0>
 __global__ void wm_attention_mix_decode(float *out,const float *prob,const float *values,wm_params p,
                                        const float *list=nullptr) {
+    wm_decode_params(p);
     __shared__ float partial[8][32];
     uint lane=threadIdx.x, warp=threadIdx.y, t=blockIdx.y;
     uint channel=blockIdx.x*32+lane, h=channel/p.width;
@@ -38,6 +39,7 @@ __global__ void wm_attention_mix_decode(float *out,const float *prob,const float
 // halve the query registers and overlap more independent key reads.
 template<bool Tree=false, bool Linear=false>
 __global__ void wm_attention_score_gqa(float *out,const float *q,const float *keys,wm_params p,const wm_tree *tree=nullptr) {
+    wm_decode_params(p);
     constexpr uint Lanes=Linear ? 16 : 8, Columns=128/Lanes, Parts=32/Lanes;
     constexpr int Unroll=Linear ? 4 : 1;
     const uint t=blockIdx.z, h=blockIdx.y*4, lane=threadIdx.x%Lanes;
@@ -81,6 +83,7 @@ __global__ void wm_attention_score_gqa(float *out,const float *q,const float *ke
 // Four heads share each value vector and each reads its own probabilities.
 template<bool Tree=false, bool Linear=false>
 __global__ void wm_attention_mix_decode_gqa(float *out,const float *prob,const float *values,wm_params p,const wm_tree *tree=nullptr) {
+    wm_decode_params(p);
     __shared__ float4 parts[8][4][32];
     uint lane=threadIdx.x, warp=threadIdx.y, t=blockIdx.y, h=blockIdx.x*4;
     p.position+=Tree ? tree->depth[t] : t;

@@ -228,6 +228,8 @@ tasks:
   bench-sampled:
     desc: Time the first token and sampled generation separately for a prompt or JSON prompt file
     env:
+      WM_GPU_SAMPLING: '{{default "0" .GPU_SAMPLING}}'
+      WM_CUDA_GRAPHS: '{{default "0" .CUDA_GRAPHS}}'
       WM_MTP: '{{default "0" .MTP}}'
       WM_ASSISTANT: '{{default "" .ASSISTANT}}'
       WM_DRAFT_TOKENS: '{{default "0" .DRAFT_TOKENS}}'

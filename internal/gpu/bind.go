@@ -142,10 +142,11 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 	storage := make(map[*graph.RecurrentStorage]buffer)
 	verifyRows := max(1, block)
 	if p.Lexical != nil {
-		b.table = p.Table
-		if err := b.table.Open(); err != nil {
+		b.tableSource = p.Table
+		if err := b.tableSource.Open(); err != nil {
 			return err
 		}
+		b.table = b.tableSource.NewSession()
 	}
 	var upload []byte
 	weights := prefetchWeights(p.Buffers, opt.WeightOptions)
@@ -170,8 +171,8 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 					return fmt.Errorf("cannot allocate %d bytes of recurrent storage", 4*n)
 				}
 				storage[block] = ptr
-				b.buffers = append(b.buffers, ptr)
-				b.snapshots = append(b.snapshots, stateCopy{live: ptr, offset: C.size_t(4 * block.Rows), bytes: C.size_t(4 * block.History)})
+				slot := b.addHistory(ptr, 4*n)
+				b.snapshots = append(b.snapshots, stateCopy{slot: slot, offset: C.size_t(4 * block.Rows), bytes: C.size_t(4 * block.History)})
 			}
 			bound[v] = deviceWeight{ptr: ptr}
 			continue
@@ -210,12 +211,12 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 		}
 		size *= 4
 		if Backend == "metal" && v.KVRows > kvPageRows {
-			if v.KVRows != opt.Context || size%v.KVRows != 0 {
+			if v.KVRows != opt.Context || size%v.KVRows != 0 || !p.IsHistory(v, step[v]) {
 				return errors.New("invalid linear KV layout")
 			}
 			b.kvRows, b.kvLimit = kvPageRows, v.KVRows
 			rowBytes := size / v.KVRows
-			b.kv = append(b.kv, kvStorage{slot: len(b.buffers), rowBytes: rowBytes})
+			b.kv = append(b.kv, kvStorage{slot: len(b.history), rowBytes: rowBytes})
 			size = b.kvRows * rowBytes
 		}
 		var data unsafe.Pointer
@@ -276,13 +277,12 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 		if slot := slots[v]; slot != nil {
 			scratch[slot] = ptr
 		}
-		b.buffers = append(b.buffers, ptr)
-		bound[v] = deviceWeight{ptr: ptr, format: C.uint(format), elements: C.uint(v.N), q4Group64: q4Group64}
-	}
-	if (p.Config.Type == "muse_glimmer" || p.Config.Type == "gemma4") && p.Slots < opt.Context {
-		for _, v := range p.SlidingKV() {
-			b.rings = append(b.rings, stateCopy{live: bound[v].ptr, bytes: C.size_t(v.N * 4)})
+		if p.IsHistory(v, step[v]) {
+			b.addHistory(ptr, size)
+		} else {
+			b.buffers = append(b.buffers, ptr)
 		}
+		bound[v] = deviceWeight{ptr: ptr, format: C.uint(format), elements: C.uint(v.N), q4Group64: q4Group64}
 	}
 	if p.Lexical != nil {
 		b.ple = bound[p.Lexical].ptr
@@ -376,6 +376,27 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 				cmd.params.undo = C.uint(view.Storage.History)
 			}
 			b.verifyOps = append(b.verifyOps, cmd)
+		}
+	}
+	index := b.linkHistory()
+	b.layout = p.HistoryLayout(opt.Context)
+	for i, r := range b.layout {
+		slot, ok := index[bound[r.Buffer].ptr]
+		if !ok {
+			return errors.New("unbound decoder history")
+		}
+		b.layout[i].Slot = slot
+		if view := views[r.Buffer]; view.Storage != nil {
+			b.layout[i].Offset = view.Offset
+		}
+	}
+	if (p.Config.Type == "muse_glimmer" || p.Config.Type == "gemma4") && p.Slots < opt.Context {
+		for _, v := range p.SlidingKV() {
+			slot, ok := index[bound[v].ptr]
+			if !ok {
+				return errors.New("sliding KV missing from session history")
+			}
+			b.rings = append(b.rings, stateCopy{slot: slot, bytes: C.size_t(v.N * 4)})
 		}
 	}
 	b.updatePitch()

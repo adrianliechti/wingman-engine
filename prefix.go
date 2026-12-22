@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -8,19 +9,37 @@ import (
 	"unicode/utf8"
 )
 
-// The live cache represents the current conversation. A single checkpoint
-// at the end of the last prompt lets an agent retry or rewrite the response
-// (for example, after serializing tool arguments) without replaying the prompt.
-func (e *Engine) resetPrefix() {
-	e.mediaKey = [32]byte{}
-	e.prefix = nil
-	e.reuseLimit = 0
-	e.promptLogits = nil
-	e.savedAt, e.rewindFloor = 0, 0
-	e.savedWindow = false
+type promptCheckpoint struct {
+	at, floor int
+	logits    []float32
+	state     []byte
 }
 
-func (e *Engine) resume(ids []int) (int, error) {
+func (e *Engine) savePrompt(ctx context.Context, logits []float32) error {
+	n := len(e.prefix)
+	if e.checkpoints > 1 {
+		// Linear KV and predictor taps before n are immutable on this
+		// branch. Only mutable state and the boundary logits need copies.
+		state := bytes.NewBuffer(make([]byte, 0, e.run.HistoryBytes(n, false)))
+		if err := e.run.SaveHistory(ctx, state, n, false); err != nil {
+			return err
+		}
+		if len(e.points) == e.checkpoints {
+			e.points = slices.Delete(e.points, 0, 1)
+		}
+		e.promptLogits = slices.Clone(logits)
+		e.points = append(e.points, promptCheckpoint{n, e.rewindFloor, e.promptLogits, state.Bytes()})
+	} else {
+		if err := e.run.Checkpoint(true); err != nil {
+			return err
+		}
+		e.promptLogits = append(e.promptLogits[:0], logits...)
+	}
+	e.savedAt, e.savedWindow = n, false
+	return nil
+}
+
+func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
@@ -31,11 +50,35 @@ func (e *Engine) resume(ids []int) (int, error) {
 	if e.reuseLimit > 0 {
 		shared = min(shared, e.reuseLimit)
 	}
+	if e.checkpoints > 1 {
+		// An edit invalidates all later checkpoints because their linear
+		// KV rows will be overwritten by the new branch.
+		n := len(e.points)
+		for n > 0 && e.points[n-1].at > shared {
+			n--
+		}
+		e.points = slices.Delete(e.points, n, len(e.points))
+		e.savedAt, e.promptLogits = 0, nil
+		if n > 0 {
+			p := e.points[n-1]
+			e.savedAt, e.promptLogits = p.at, p.logits
+		}
+	}
 	// Other than the prompt boundary, recompute the last row for its logits.
 	if shared == len(ids) && shared != e.savedAt {
 		shared--
 	}
-	if (e.cfg.Ink != nil || e.cfg.Q4 != nil || e.cfg.M5 != nil) && shared != len(e.prefix) {
+	recurrent := e.cfg.Ink != nil || e.cfg.Q4 != nil || e.cfg.M5 != nil
+	if e.checkpoints > 1 && (shared < e.rewindFloor || recurrent && shared != len(e.prefix)) {
+		shared = 0
+		if len(e.points) > 0 {
+			p := e.points[len(e.points)-1]
+			if err := e.run.LoadHistory(ctx, bytes.NewReader(p.state), e.prefix[:p.at], false); err != nil {
+				return 0, err
+			}
+			shared, e.rewindFloor = p.at, p.floor
+		}
+	} else if recurrent && shared != len(e.prefix) {
 		// An arbitrary KV prefix does not restore a recurrent decoder.
 		if e.savedAt > 0 && shared >= e.savedAt {
 			if err := e.run.Checkpoint(false); err != nil {
@@ -68,6 +111,36 @@ func (e *Engine) resume(ids []int) (int, error) {
 	return shared, nil
 }
 
+func (e *Engine) prefill(ctx context.Context, ids []int, mark int, textOnly bool, ttl time.Duration, usage *Chunk) ([]float32, error) {
+	shared := len(e.prefix)
+	if e.interval > 0 && mark > shared && textOnly {
+		// Only materialize boundaries that will survive the prompt.
+		last := (mark - 1) / e.interval
+		for i := max(shared/e.interval+1, last-e.checkpoints+2); i <= last; i++ {
+			end := i * e.interval
+			if _, err := e.advance(ctx, ids[shared:end], true); err != nil {
+				return nil, err
+			}
+			shared = end
+		}
+	}
+	var logits []float32
+	if mark > 0 {
+		var err error
+		logits, err = e.advance(ctx, ids[shared:mark], true)
+		if err != nil {
+			return nil, err
+		}
+		if e.disk != nil {
+			usage.DiskWriteBytes = e.persistDisk(ctx, ttl, usage.CacheWriteTokens == 0)
+		}
+	}
+	if mark < len(ids) {
+		return e.advance(ctx, ids[mark:], false)
+	}
+	return logits, ctx.Err()
+}
+
 func (e *Engine) advance(ctx context.Context, input []int, prompt bool) ([]float32, error) {
 	if len(input) == 0 {
 		// Sampling with temperature mutates its input.
@@ -82,17 +155,15 @@ func (e *Engine) advance(ctx context.Context, input []int, prompt bool) ([]float
 	}
 	e.record(input, len(input))
 	if prompt {
-		if err := e.run.Checkpoint(true); err != nil {
+		if err := e.savePrompt(ctx, logits); err != nil {
 			return nil, err
 		}
-		e.promptLogits = append(e.promptLogits[:0], logits...)
-		e.savedAt = len(e.prefix)
-		e.savedWindow = false
 	}
 	return logits, nil
 }
 
-// CacheControl scopes reuse to a single in-memory conversation. Explicit
+// CacheControl selects an in-memory conversation by Key. An empty key
+// selects the default conversation. All reuse requires matching tokens. Explicit
 // mode saves through a one-based message number, optionally stopping at a
 // byte offset in its text. With no marker, explicit mode bypasses the cache.
 type CacheControl struct {
@@ -158,7 +229,7 @@ func (e *Engine) rewindAfter(written int) int {
 // Only copy sliding KV when the next write would first evict
 // history needed to retry this prompt. Short replies incur no copy.
 func (e *Engine) protectWindow(written int) {
-	if (e.cfg.Muse != nil || e.cfg.Gemma != nil) && e.savedAt > 0 && !e.savedWindow &&
+	if e.checkpoints <= 1 && (e.cfg.Muse != nil || e.cfg.Gemma != nil) && e.savedAt > 0 && !e.savedWindow &&
 		e.rewindFloor <= e.savedAt && e.rewindAfter(written) > e.savedAt {
 		e.savedWindow = e.run.WindowCheckpoint(true)
 	}

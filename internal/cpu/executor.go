@@ -10,12 +10,13 @@ import (
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 )
 
-// Executor keeps the scratch space and cached state for one program.
+// Executor keeps the weights and scratch space for one program.
 type Executor struct {
+	*session
 	mediaRows map[int][]float32
 	positions [][3]uint32
-	snapshots map[*graph.Buffer][]float32
 	p         *graph.Program
+	layout    graph.HistoryLayout
 	values    map[*graph.Buffer][]float32
 	weights   map[*graph.Buffer]*checkpoint.Weight
 	rows      [][]float32
@@ -23,8 +24,14 @@ type Executor struct {
 
 // New binds a program to the caller's activation buffers and weights.
 // The caller keeps the weights and any on-demand embedding table open.
-func New(p *graph.Program, values map[*graph.Buffer][]float32, weights map[*graph.Buffer]*checkpoint.Weight) *Executor {
-	b := &Executor{p: p, values: values, weights: weights}
+func New(p *graph.Program, values map[*graph.Buffer][]float32, weights map[*graph.Buffer]*checkpoint.Weight, limit int) *Executor {
+	s := newSession(p)
+	for v, pitch := range p.Pitches() {
+		if p.IsHistory(v, pitch) {
+			s.history[v] = values[v]
+		}
+	}
+	b := &Executor{session: s, p: p, values: values, weights: weights, layout: p.HistoryLayout(limit)}
 	width := 0
 	for _, w := range weights {
 		width = max(width, w.Cols)
@@ -72,7 +79,7 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 	}
 	for i, id := range ids {
 		if p.Lexical != nil {
-			if err := p.Table.Fetch(b.values[p.Lexical], ids[i:i+1], pos+i); err != nil {
+			if err := b.table.Fetch(b.values[p.Lexical], ids[i:i+1], pos+i); err != nil {
 				return nil, err
 			}
 		}
@@ -104,8 +111,8 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 
 // Checkpoint saves or restores the recurrent state and embedding history.
 func (b *Executor) Checkpoint(save bool) error {
-	if b.p.Table != nil {
-		b.p.Table.Checkpoint(save)
+	if b.table != nil {
+		b.table.Checkpoint(save)
 	}
 	if b.snapshots == nil {
 		b.snapshots = make(map[*graph.Buffer][]float32)

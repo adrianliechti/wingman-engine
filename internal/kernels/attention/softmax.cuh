@@ -4,6 +4,7 @@
 // row of intermediate probabilities on the Spark.
 __global__ void __launch_bounds__(1024) wm_attention_softmax_long(
         float *out,const float *x,wm_params p,const wm_tree *tree) {
+    wm_decode_params(p);
     __shared__ float peaks[32], total;
     uint tid=threadIdx.x, lane=tid%32, t=blockIdx.y;
     p.position+=tree ? tree->depth[t] : t;
@@ -35,6 +36,7 @@ __global__ void __launch_bounds__(1024) wm_attention_softmax_long(
 template<int Items,bool Compact=false>
 __global__ void wm_attention_softmax_block(float *out,const float *x,wm_params p,
                                 const float *blocks=nullptr,uint pitch=0) {
+    wm_decode_params(p);
     __shared__ float values[Items*256], peaks[8], sum;
     constexpr uint Stripes=WM_QWEN_BUDGET/(32*4);
     __shared__ uint masks[Compact ? Stripes*8 : 1];

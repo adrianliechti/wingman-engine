@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"iter"
 	"strings"
 	"time"
@@ -51,6 +50,12 @@ func (c *Completer) complete(ctx context.Context, messages []provider.Message, o
 			thinking = thinking && g.StreamsThinking()
 		}
 		decoder := newDecoder(opts, thinking)
+		if req.JSONSchema != nil || req.StrictTools || req.RequireTool {
+			decoder.thinking = false
+			// Structured text is already a complete validated answer. A
+			// literal tool delimiter inside it must remain ordinary text.
+			decoder.literal = !req.RequireTool
+		}
 		for chunk, err := range c.Engine.Generate(ctx, req) {
 			if err != nil {
 				if errors.Is(err, engine.ErrInvalidRequest) {
@@ -126,27 +131,22 @@ func request(messages []provider.Message, o *provider.CompleteOptions) (engine.R
 	}
 	var system strings.Builder
 	if o.Schema != nil {
-		system.WriteString("Return only a JSON object.")
-		if o.Schema.Properties != nil {
-			schema, err := json.Marshal(o.Schema.Properties)
-			if err != nil {
-				return r, err
-			}
-			fmt.Fprintf(&system, " Follow this JSON schema.\n%s", schema)
+		r.JSONSchema = o.Schema.Properties
+		if r.JSONSchema == nil {
+			r.JSONSchema = map[string]any{"type": "object"}
 		}
 	}
+	r.RequireTool = o.ToolOptions != nil && o.ToolOptions.Choice == provider.ToolChoiceAny
 	if len(o.Tools) > 0 && (o.ToolOptions == nil || o.ToolOptions.Choice != provider.ToolChoiceNone) {
 		for _, t := range provider.FlattenTools(o.Tools) {
 			if t.Kind != provider.ToolKindFunction {
 				return r, provider.UnsupportedToolError(t)
 			}
 			r.Tools = append(r.Tools, engine.Tool{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
+			r.StrictTools = r.StrictTools || t.Strict != nil && *t.Strict
 		}
 		if o.ToolOptions != nil {
-			if o.ToolOptions.Choice == provider.ToolChoiceAny {
-				system.WriteString("\nYou must call a function.")
-			}
-			if o.ToolOptions.DisableParallelToolCalls {
+			if o.ToolOptions.DisableParallelToolCalls && !r.RequireTool && !r.StrictTools && r.JSONSchema == nil {
 				system.WriteString("\nCall at most one function.")
 			}
 		}

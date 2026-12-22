@@ -142,11 +142,13 @@ func checkAudioKernels(t *testing.T, backend string) {
 
 type speechTable []float32
 
-func (s speechTable) Open() error     { return nil }
-func (s speechTable) Close()          {}
-func (s speechTable) Bytes() int64    { return int64(4 * len(s)) }
-func (s speechTable) Rewind(int)      {}
-func (s speechTable) Checkpoint(bool) {}
+func (s speechTable) Open() error                    { return nil }
+func (s speechTable) Close()                         {}
+func (s speechTable) Bytes() int64                   { return int64(4 * len(s)) }
+func (s speechTable) NewSession() graph.TableSession { return s }
+func (s speechTable) Resume([]int)                   {}
+func (s speechTable) Rewind(int)                     {}
+func (s speechTable) Checkpoint(bool)                {}
 func (s speechTable) Fetch(dst []float32, ids []int, pos int) error {
 	copy(dst, s[pos*3*64:][:len(ids)*3*64])
 	return nil

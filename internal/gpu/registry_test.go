@@ -13,12 +13,10 @@ import (
 func TestKernelRegistry(t *testing.T) {
 	entry := regexp.MustCompile(`^WM_(?:OP|METAL)\(([A-Z0-9_]+),\s*(wm_[a-z0-9_]+),`)
 	registered := make(map[string]string)
-	for _, tc := range []struct{ registry, ext string }{
-		{"ops.def", ".inc"}, {"metal.def", ".metal"},
-	} {
-		t.Run(tc.registry, func(t *testing.T) {
-			declared := kernelDeclarations(t, tc.ext)
-			data, err := os.ReadFile(tc.registry)
+	for _, registry := range []string{"ops.def", "metal.def"} {
+		t.Run(registry, func(t *testing.T) {
+			declared := kernelDeclarations(t, registry == "metal.def")
+			data, err := os.ReadFile(registry)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -38,7 +36,7 @@ func TestKernelRegistry(t *testing.T) {
 				if other := registered[id]; other != "" {
 					t.Errorf("%s already registered in %s", id, other)
 				}
-				registered[id] = tc.registry
+				registered[id] = registry
 				if declared[fn] == "" {
 					t.Errorf("missing implementation of %s", fn)
 				}
@@ -51,21 +49,29 @@ func TestKernelRegistry(t *testing.T) {
 	}
 }
 
-func kernelDeclarations(t *testing.T, ext string) map[string]string {
+func kernelDeclarations(t *testing.T, metal bool) map[string]string {
 	t.Helper()
+	// A shared .inc can also declare Metal entry points for operations
+	// outside the graph, such as sampling. Classify by declaration.
 	decl := regexp.MustCompile(`(?m)^(?:kernel void |WM_[A-Z_]+\()(wm_[a-z0-9_]+)`)
-	files, err := filepath.Glob(filepath.Join("..", "kernels", "*", "*"+ext))
+	files, err := filepath.Glob(filepath.Join("..", "kernels", "*", "*.*"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	declared := make(map[string]string)
 	for _, path := range files {
+		if ext := filepath.Ext(path); ext != ".inc" && ext != ".metal" {
+			continue
+		}
 		src, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		family := filepath.Base(filepath.Dir(path))
 		for _, m := range decl.FindAllStringSubmatch(string(src), -1) {
+			if (filepath.Ext(path) == ".metal" || strings.HasPrefix(m[0], "kernel void ")) != metal {
+				continue
+			}
 			fn := m[1]
 			if !strings.HasPrefix(fn, "wm_"+family+"_") {
 				t.Errorf("%s: %s has the wrong family", path, fn)

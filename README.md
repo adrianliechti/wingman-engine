@@ -1274,7 +1274,43 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{"model":"qwen","input":"Hello!"}'
 ```
 
-The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. Tool use and JSON formatting are prompted. The engine has no grammar-constrained decoder. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
+The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
+
+For CUDA and Metal, `-gpu-sampling` (`Options.GPUSampling`) moves greedy selection, full-vocabulary temperature sampling and top-k sampling up to 128 candidates onto the device after prefill. It supports all model presets, presence penalties, min-p and top-p within a top-k shortlist. Built-in autoregressive predictors can also select greedy proposals on the device.
+
+The engine keeps the first draw on the host for prompt reuse. It also uses the host for larger shortlists, top-p without a shortlist, constrained replies and speculative verification. Device math can change a draw close to a cutoff, so the option defaults to off.
+
+On CUDA, `-cuda-graphs` (`Options.CUDAGraphs`) captures the kernels for single-token target decoding and replays them with the current token and position. The first decode in each position range pays the capture cost. Switching history buffers also requires a new capture. Multi-token prefill, media-bound commands and speculative verification use ordinary dispatch. If capture is unavailable the engine falls back to ordinary decoding. The final Go chunk reports `CUDAGraphReplays`, excluding initial captures.
+
+Both flags work independently in `wingman run` and the server. For example, to try both on the server, run
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 -- -gpu-sampling -cuda-graphs
+```
+
+To compare sampled decode throughput on the same prompt, run the following command with and without `GPU_SAMPLING=1 CUDA_GRAPHS=1`. Check the token checksum across runs. `RETRY=1` also checks that the cached retry returns exactly the same token IDs. On Metal, omit `CUDA_GRAPHS`.
+
+```sh
+task bench-sampled MODEL=Qwen4-35B-A3B BACKEND=cuda PROMPT="Write a Go Markdown renderer with unit tests." \
+  GENERATE=96 RUNS=2 RETRY=1 GPU_SAMPLING=1 CUDA_GRAPHS=1
+```
+
+### Structured output
+
+Use `response_format` in Chat Completions or `text.format` in Responses. Both support `json_object` and `json_schema`. The engine checks each candidate token against the grammar before sampling.
+
+```sh
+curl http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen","input":"What is the capital of France?","text":{"format":{"type":"json_schema","name":"answer","strict":true,"schema":{"type":"object","properties":{"capital":{"type":"string"}},"required":["capital"],"additionalProperties":false}}}}'
+```
+
+In Go, set `Request.JSONSchema` to a schema map. An empty map accepts any JSON value. For chat, the engine adds the schema to the instructions. A raw prompt stays unchanged.
+
+* `tool_choice: "required"` (`Request.RequireTool`) selects one declared function and constrains its arguments to that function's object schema.
+* A strict function (`Request.StrictTools`) or a response schema alongside tools allows one constrained call or a direct answer. Ordinary automatic tool selection keeps the model's native syntax. The engine never executes the function.
+* Supported constraints include JSON types and type unions, nested objects and arrays, `properties`, `required`, `additionalProperties`, `items`, minimum and maximum item, property and string lengths, integer bounds, scalar `enum` and `const`, standalone `anyOf` and nonrecursive local definition references. Unsupported assertions such as `pattern` return an invalid request.
+* Constrained replies use direct target decoding with reasoning off. Omit stop strings. Streaming clients receive the complete value or call after validation. If the context or generation budget runs out first, the terminal chunk reports the limit and usage without exposing partial JSON.
 
 ### Speech HTTP requests
 
@@ -1323,13 +1359,37 @@ Reranking also accepts `instruction`, `return_documents` and `return_embeddings`
 
 ### Prompt reuse
 
-Send the full history on each turn. The engine compares rendered token IDs automatically, even when the client omits `prompt_cache_key`. It retains one active conversation per engine. A different key replaces the previous conversation. A key alone can never bypass token matching. The default idle lifetime is 30 minutes, checked on the next request.
+Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.
+
+To switch between coding sessions without replaying each prompt, give the server a memory budget for idle conversations. Use a stable, distinct `prompt_cache_key` for each conversation in Chat or Responses.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-cache-mib 1024
+```
+
+The budget is **in addition to the active session**. Weights and temporary workspaces are shared. Each session keeps its own decoder history, checkpoints, token IDs and prompt logits. Switching rebinds the buffers on the same device. Requests still run one at a time. The engine discards expired sessions on the next request (default lifetime 30 minutes) and evicts the least recently used idle sessions first. If a session exceeds the budget, switching away discards it. Closing the engine releases all sessions.
+
+When sizing the budget, allow for the configured context, KV precision, predictor and any saved sliding windows. With 4,096 tokens of context and FP32 KV on the Spark, a short conversation used about 661 MiB for Qwen4 INT4 with two MTP proposals and 459 MiB for Muse INT4 with DFlash-2 tree decoding. The budget counts allocated buffers and cache keys. Allocator overhead and runtime bookkeeping are separate.
 
 For an explicit boundary, send `"prompt_cache_options":{"mode":"explicit","ttl":"30m"}` and mark a text content part with `"prompt_cache_breakpoint":{"mode":"explicit"}`. Without a marked part, explicit mode bypasses reuse. The response reports hits under `usage.prompt_tokens_details.cached_tokens` for chat and `usage.input_tokens_details.cached_tokens` for Responses.
 
-In a Qwen4 4-bit API test on the Spark with `-mtp`, the model requested an `inventory` function. Sending its call and the simulated result back with the original messages and tool definition reused 151 of 189 input tokens, with no cache key. An explicit breakpoint on a shared question reused 39 of 49 tokens when the last word changed. Switching keys dropped the hit count to zero.
+In a Qwen4 4-bit API test on the Spark with `-mtp`, the model requested an `inventory` function. Sending its call and the simulated result back with the original messages and tool definition reused 151 of 189 input tokens, with no cache key. An explicit breakpoint on a shared question reused 39 of 49 tokens when the last word changed.
 
-The engine can resume a matching extension or restore one saved prompt boundary for a retry or edited response. Muse reserves one prompt batch of spare sliding cache rows, with a minimum of 512. If the next batch would evict history needed for a retry, it makes one in-memory copy of the target and assistant rings. With FP32 KV the target copy costs 195 MiB on Metal and 234 MiB on CUDA at the default batch sizes. DFlash-2 adds 100 MiB and 120 MiB respectively. Short replies need no extra copy. A branch before the saved recurrent state or a rewind beyond all retained windows requires a replay.
+By default the engine can resume a matching extension or restore one saved prompt boundary for a retry or edited response. Muse reserves one prompt batch of spare sliding cache rows, with a minimum of 512. If the next batch would evict history needed for a retry, it makes one in-memory copy of the target and assistant rings. With FP32 KV the target copy costs 195 MiB on Metal and 234 MiB on CUDA at the default batch sizes. DFlash-2 adds 100 MiB and 120 MiB respectively. Short replies need no extra copy.
+
+For edits further back in the conversation, use `-checkpoints 3` (`Options.Checkpoints`) to keep the last three prompt boundaries per session. Add `-checkpoint-interval 2048` (`Options.CheckpointInterval`) to include intermediate boundaries in long text prompts. These count toward the same limit. The engine skips intervals for media prompts and never checkpoints past an explicit marker.
+
+With multiple checkpoints enabled, each boundary copies its logits, recurrent state and live sliding windows to host memory. Linear KV rows stay shared. Allow for the extra copies in the idle budget and for additional prefill time, especially on CUDA. An edit discards later checkpoints. A branch before the oldest usable recurrent state or beyond all retained windows requires replay.
+
+To restore prompts after restarting the server, set a separate disk budget. For example, this allows 2 GiB of snapshots and three in-memory checkpoints per session.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-disk-mib 2048 -checkpoints 3
+```
+
+Persistence is off by default. `-session-disk-mib` (`Options.SessionDiskBytes` in bytes) enables it under `$WINGMAN_HOME/cache/sessions`. Use `-session-cache-dir` (`Options.SessionCacheDir`) for a different private directory. **Snapshots contain sensitive model state derived from your prompts.** Files are unencrypted and created with mode 0600. Use a trusted local directory. Use explicit mode without a marker to bypass storage and discard a key.
+
+The engine writes the latest complete prompt boundary per key, including the default key, before decoding. A write adds latency and temporarily needs space for a second file during replacement. Matching extensions reuse the snapshot after restart. Changes to the model files, assistant, backend, context, precision, media or prefix prevent a hit. The engine checks file size and checksum and recomputes on damaged or missing snapshots. It prunes expired and least recently used files on open and after writes. Oversized snapshots are skipped. The terminal Go chunk reports `DiskReadBytes` and `DiskWriteBytes` for successful transfers.
 
 Run `task bench-chat` to compare the full token sequence and measure time to first visible text, including any private reasoning first. It tests a follow-up, a simulated tool exchange rendered as text and a retry. Each measurement is a single request on a warm engine. These results use Qwen4 4-bit with ordinary decoding.
 
@@ -1649,6 +1709,8 @@ for chunk, err := range model.Generate(ctx, req) {
 ```
 
 Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs synchronously. Breaking the loop releases the generation slot. Each engine serializes requests. It continues an exact extension of the cached sequence and replays a changed prefix to rebuild the recurrent state. See [images and video](#images-and-video) for mixed content. Continuous batching and paged attention are outside this implementation.
+
+For [multiple conversations](#prompt-reuse), set `Options.SessionCacheBytes` when opening the model (for example, `1 << 30` for 1 GiB). Set `req.Cache.Key` to the conversation ID on each request. With caching enabled, the terminal chunk reports the cost of retaining the current session in `SessionBytes`. Use `CachedTokens` to check how much of the prompt was reused.
 
 Use `model.Task()` to select the operation for a loaded checkpoint. It returns `"embed"`, `"rerank"`, `"decide"`, `"speech"`, `"transcribe"` or `"generate"`. Each method accepts a context for cancellation. Use `errors.Is(err, engine.ErrInvalidRequest)` to detect invalid inputs and calls to the wrong operation.
 

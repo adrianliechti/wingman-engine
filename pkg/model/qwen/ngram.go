@@ -22,13 +22,23 @@ type ngramTable struct {
 	metadata                    [3]checkpoint.Tensor
 	files                       map[string]*os.File
 	multipliers, offsets, sizes []int64
-	history, saved              [2]int
-	previous                    [MaxDraftTokens][2]int
 	eos                         int
 	rowBytes                    int
 	scratch                     []byte
 	requests                    []ngramRead
 	readErrors                  [128]error
+}
+
+// Fetch finishes its reads before switching sessions, so only token
+// history is private. File handles and read scratch stay with the table.
+type ngramSession struct {
+	*ngramTable
+	history, saved [2]int
+	previous       [MaxDraftTokens][2]int
+}
+
+func (n *ngramTable) NewSession() graph.TableSession {
+	return &ngramSession{ngramTable: n}
 }
 
 func (q *Config) ngramLayout(s *checkpoint.Snapshot, prefix string, c graph.Config) (*ngramTable, error) {
@@ -97,7 +107,7 @@ type ngramRead struct {
 
 // Plan in token order so n-gram history and the lazy file map are only
 // accessed by the calling goroutine. Each read has a distinct output row.
-func (n *ngramTable) plan(id, pos int) error {
+func (n *ngramSession) plan(id, pos int) error {
 	if pos == 0 {
 		n.history = [2]int{n.eos, n.eos}
 	}
@@ -134,7 +144,7 @@ func (n *ngramTable) plan(id, pos int) error {
 	return nil
 }
 
-func (n *ngramTable) Fetch(dst []float32, ids []int, pos int) error {
+func (n *ngramSession) Fetch(dst []float32, ids []int, pos int) error {
 	n.requests = n.requests[:0]
 	for i, id := range ids {
 		if err := n.plan(id, pos+i); err != nil {
@@ -190,7 +200,7 @@ func (n *ngramTable) Bytes() int64 {
 	return total
 }
 
-func (n *ngramTable) Checkpoint(save bool) {
+func (n *ngramSession) Checkpoint(save bool) {
 	if save {
 		n.saved = n.history
 	} else {
@@ -198,6 +208,17 @@ func (n *ngramTable) Checkpoint(save bool) {
 	}
 }
 
+// Resume rebuilds the last two lexical IDs without reading any embeddings.
+func (n *ngramSession) Resume(ids []int) {
+	n.history = [2]int{n.eos, n.eos}
+	for _, id := range ids[max(0, len(ids)-2):] {
+		n.history = [2]int{id, n.history[0]}
+		if id == n.eos {
+			n.history[1] = n.eos
+		}
+	}
+}
+
 // Rewind discards the rejected verification suffix without touching the
 // prompt checkpoint, including when the suffix contains an EOS.
-func (n *ngramTable) Rewind(count int) { n.history = n.previous[count-1] }
+func (n *ngramSession) Rewind(count int) { n.history = n.previous[count-1] }

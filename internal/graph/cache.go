@@ -2,6 +2,13 @@ package graph
 
 import "fmt"
 
+// IsHistory uses the row pitch from Pitches. A temporary occupies exactly
+// one row. KV, indexes and draft taps use absolute positions (zero pitch),
+// and recurrent state follows the row. The output projection is shared.
+func (p *Program) IsHistory(v *Buffer, pitch int) bool {
+	return v.Name == "" && v != p.Steps[len(p.Steps)-1].Dst && pitch < v.N
+}
+
 // PrefillPrefix returns the number of steps needed to advance history
 // and the minimum number of later rows in this same forward pass. Only
 // its last batch needs logits. Earlier batches can stop at the last KV,

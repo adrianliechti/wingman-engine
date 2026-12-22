@@ -31,6 +31,12 @@ inline float wm_half(uint bits) { return float(as_type<half>(ushort(bits))); }
 #define wm_max simd_max
 #elif defined(__CUDACC__)
 #include <cuda_fp16.h>
+__device__ __forceinline__ void wm_decode_params(wm_params &p) {
+    if (p.decode) {
+        p.token=p.decode[0];
+        p.position=p.origin=p.decode[1];
+    }
+}
 #define WM_DEVICE
 #define WM_INLINE __device__ inline
 #define WM_LANES 32
@@ -38,6 +44,7 @@ inline float wm_half(uint bits) { return float(as_type<half>(ushort(bits))); }
     float *out, const float *x, const float *y, const uint *w, wm_params p, uint row, uint lane)
 #define WM_KERNEL(name) WM_BODY(name); __global__ void name( \
     float *out, const float *x, const float *y, const uint *w, wm_params p, const int *ids) { \
+    wm_decode_params(p); \
     uint t=p.first+blockIdx.y; p.position+=p.bidirectional ? p.batch-1 : t; p.token=ids ? ids[p.streams>1 ? t/p.streams : t] : p.token; \
     name##_body(out+t*p.outStep,x+t*p.xStep,y+t*p.yStep,w+t*p.wStep,p,blockIdx.x,threadIdx.x); \
 } WM_BODY(name)

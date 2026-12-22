@@ -27,7 +27,7 @@ func (b *Executor) growKV(ctx context.Context, end int) error {
 	}
 	rows := min(b.kvLimit, (max(end, b.kvRows+b.kvRows/2)+kvPageRows-1)/kvPageRows*kvPageRows)
 	for _, v := range b.kv {
-		old := b.buffers[v.slot]
+		old := b.history[v.slot].ptr
 		next := C.wm_buffer(b.device, nil, C.size_t(rows*v.rowBytes))
 		if next == nil {
 			return fmt.Errorf("cannot allocate %d KV rows on GPU", rows)
@@ -36,17 +36,8 @@ func (b *Executor) growKV(ctx context.Context, end int) error {
 			C.wm_release(next)
 			return errors.New("cannot copy KV history on GPU")
 		}
-		for _, list := range [][]C.wm_op{b.commands, b.verifyOps, b.draftOps} {
-			for i := range list {
-				op := &list[i]
-				for _, binding := range []*buffer{&op.out, &op.x, &op.y, &op.weight} {
-					if *binding == old {
-						*binding = next
-					}
-				}
-			}
-		}
-		b.buffers[v.slot] = next
+		b.history[v.slot] = deviceBuffer{ptr: next, bytes: rows * v.rowBytes}
+		b.bindings[v.slot].bind(next)
 		C.wm_release(old)
 	}
 	b.kvRows = rows
@@ -78,9 +69,8 @@ func (b *Executor) copyState(states []stateCopy, save bool) error {
 			if s.saved == nil {
 				return errors.New("cannot allocate state checkpoint")
 			}
-			b.buffers = append(b.buffers, s.saved)
 		}
-		dst, src, d, o := s.live, s.saved, s.offset, C.size_t(0)
+		dst, src, d, o := b.history[s.slot].ptr, s.saved, s.offset, C.size_t(0)
 		if save {
 			dst, src, d, o = src, dst, o, d
 		}

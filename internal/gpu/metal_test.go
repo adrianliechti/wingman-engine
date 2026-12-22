@@ -81,7 +81,24 @@ func TestGPUCacheGrowth(t *testing.T) {
 				}
 				return append(result, next...)
 			}
-			if !slices.Equal(run(), run()) {
+			initialBytes := r.Session().Bytes()
+			want := run()
+			grown := r.Session()
+			small, err := r.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer small.Close()
+			r.BindSession(small)
+			defer r.BindSession(grown)
+			if small.Bytes() != initialBytes || grown.Bytes() <= initialBytes || b.kvRows != kvPageRows {
+				t.Fatal("new session inherited the grown KV allocation")
+			}
+			if _, err := r.Forward(context.Background(), []int{65, 66}, 0); err != nil {
+				t.Fatal(err)
+			}
+			r.BindSession(grown)
+			if b.kvRows != limit || !slices.Equal(want, run()) {
 				t.Fatal("KV growth changed verification or retry logits")
 			}
 			if err := b.growKV(ctx, limit+1); err == nil {

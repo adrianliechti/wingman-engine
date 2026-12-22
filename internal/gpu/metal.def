@@ -63,3 +63,7 @@ WM_METAL(RESIDUAL_STREAMS_INJECT_RMS,     wm_residual_streams_inject_rms,     tr
 
 WM_METAL(RESIDUAL_STREAMS_NORM,           wm_residual_streams_norm,           experiments, 0)
 WM_METAL(PROJECTION_WIDE_BF16,            wm_projection_wide_bf16,            experiments, 0)
+
+WM_METAL(SAMPLING_TOP,                     wm_sampling_top,                    true,        32)
+WM_METAL(SAMPLING_MASS,                    wm_sampling_mass,                   true,        32)
+WM_METAL(SAMPLING_DRAW,                    wm_sampling_draw,                   true,        32)

@@ -33,7 +33,8 @@ type deviceWeight struct {
 }
 
 type stateCopy struct {
-	live, saved   buffer
+	slot          int
+	saved         buffer
 	offset, bytes C.size_t
 }
 
@@ -43,24 +44,27 @@ type kvStorage struct {
 
 const kvPageRows = 4096
 
-// Executor owns the bound commands, weights and attention caches for one program.
+// Executor owns the shared commands, weights and workspace for one program.
 type Executor struct {
+	*session
+	bindings                 []historyBinding
+	layout                   graph.HistoryLayout
 	mediaRows                map[int][]float32
 	inkling, visionAttention bool
 	draft                    *graph.Draft
 	draftOps, verifyOps      []C.wm_op
-	draftReady               int
 	many                     []float32
-	snapshots                []stateCopy
-	rings                    []stateCopy
 	device                   buffer
 	buffers                  []buffer
 	kv                       []kvStorage
-	kvRows, kvLimit          int
+	kvLimit                  int
 	commands                 []C.wm_op
 	historyOps, minTail      int
 	logits                   []float32
-	table                    graph.Table
+	sampleWork               buffer
+	cudaGraphs               bool
+	graphReplays             int
+	tableSource              graph.Table
 	mapped                   []*checkpoint.Weight
 	ple                      buffer
 	lexical                  []float32
@@ -110,18 +114,28 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &Executor{device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
 		return nil, err
+	}
+	if opt.GPUSampling {
+		b.sampleWork = C.wm_buffer(device, nil, C.wm_sampling_bytes(C.size_t(len(b.logits))))
+		if b.sampleWork == nil {
+			b.Close()
+			return nil, errors.New("cannot allocate GPU sampling workspace")
+		}
+		b.buffers = append(b.buffers, b.sampleWork)
 	}
 	return b, nil
 }
 
 func (b *Executor) Close() {
-	if b.table != nil {
-		b.table.Close()
+	if b.tableSource != nil {
+		b.tableSource.Close()
 	}
+	b.session.Close()
 	for _, p := range b.buffers {
 		C.wm_release(p)
 	}
@@ -131,12 +145,19 @@ func (b *Executor) Close() {
 	}
 }
 
+// GraphReplays counts reuses of an existing single-token CUDA graph.
+func (b *Executor) GraphReplays() int { return b.graphReplays }
+
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	b.rewindDraft(max(0, pos-1))
 	return b.execute(ctx, b.commands, ids, pos, b.logits, true)
 }
 
 func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool) ([]float32, error) {
+	return b.dispatch(ctx, commands, ids, pos, scores, target, nil)
+}
+
+func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool, pick *C.wm_sampling) ([]float32, error) {
 	var msg [C.WM_ERROR_SIZE]C.char
 	if err := b.growKV(ctx, pos+len(ids)); err != nil {
 		return nil, err
@@ -217,7 +238,19 @@ func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, p
 			next := ids[first : first+nextSize]
 			go func() { reads <- b.table.Fetch(b.lexical[:len(next)*width], next, pos+first) }()
 		}
-		rc := C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
+		var rc, replay C.int
+		if b.cudaGraphs && prompt && len(ids) == 1 && out != nil && len(b.mediaRows) == 0 && len(ops) == len(b.commands) {
+			replay = 1
+		}
+		if pick != nil || replay != 0 {
+			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, b.sampleWork, replay, &msg[0])
+			if rc == 1 {
+				b.graphReplays++
+				rc = 0
+			}
+		} else {
+			rc = C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
+		}
 		// Join even on cancellation or a GPU error. The next request
 		// and Close must have exclusive access to the table's history.
 		if prefetch {

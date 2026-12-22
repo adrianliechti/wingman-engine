@@ -1,12 +1,45 @@
 package graph
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
-// Executor owns the state for repeated evaluations of one program.
+// Session owns one decoder's history and checkpoints. The executor closes
+// its bound session. The caller closes any sessions it keeps unbound.
+type Session interface {
+	Bytes() int64
+	Close()
+}
+
+// Sampling describes a single draw from a device-resident projection.
+// Reset starts a new completion's presence set with the input token.
+type Sampling struct {
+	TopK                             int
+	Temperature, TopP, MinP, Uniform float64
+	Scale, Cap, Penalty              float32
+	Reset                            bool
+}
+
+type TokenSampler interface {
+	ForwardToken(ctx context.Context, token, pos int, sample Sampling) (int, error)
+}
+
+// Executor shares a program, weights and workspace across sessions. Only
+// one session can be bound at a time, including during speculative decoding.
 type Executor interface {
+	Session() Session
+	NewSession() (Session, error)
+	BindSession(Session)
+
 	// Forward overwrites the cache from pos and returns the last token's raw projection.
 	Forward(ctx context.Context, ids []int, pos int) ([]float32, error)
 	Checkpoint(save bool) error
 	WindowCheckpoint(save bool) bool
+	// Prompt checkpoints share linear history until the branch point.
+	// Full snapshots also include those rows for use after a restart.
+	HistoryBytes(tokens int, full bool) int64
+	SaveHistory(ctx context.Context, w io.Writer, tokens int, full bool) error
+	LoadHistory(ctx context.Context, r io.Reader, ids []int, full bool) error
 	Close()
 }

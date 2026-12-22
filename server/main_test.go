@@ -67,7 +67,7 @@ func TestCacheControl(t *testing.T) {
 	if err := testmodel.Write(dir); err != nil {
 		t.Fatal(err)
 	}
-	e, err := engine.Open(dir, engine.Options{})
+	e, err := engine.Open(dir, engine.Options{SessionCacheBytes: 32 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,12 +121,16 @@ func TestCacheControl(t *testing.T) {
 	if got := chat(start+`one"}]}`, explicit); got != 0 {
 		t.Fatal(got)
 	}
-	if got := chat(start+`two"}]}`, explicit); got < 1 || got >= 63 {
-		t.Fatalf("explicit cache hit %d", got)
+	shared := chat(start+`two"}]}`, explicit)
+	if shared < 1 || shared >= 63 {
+		t.Fatalf("explicit cache hit %d", shared)
 	}
 	const resp = `{"model":"tiny","input":"hello","prompt_cache_key":"responses"}`
 	if got := send("responses", resp); got != 0 {
 		t.Fatal(got)
+	}
+	if got := chat(start+`three"}]}`, explicit); got != shared {
+		t.Fatalf("returning to chat reused %d, want %d", got, shared)
 	}
 	if got := send("responses", resp); got != 63 {
 		t.Fatalf("Responses retry hit %d", got)
@@ -148,5 +152,40 @@ func TestCacheControl(t *testing.T) {
 	}
 	if got := edit("changed", "two"); got != 0 {
 		t.Fatalf("restored stale recurrent state for a changed project, reused %d", got)
+	}
+}
+
+// Both OpenAI handlers must reach the token constraints, including when the
+// tiny fixture would otherwise return the same unstructured "OK" every time.
+func TestStructuredAPI(t *testing.T) {
+	dir := t.TempDir()
+	if err := testmodel.Write(dir); err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.Open(dir, engine.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	h := handler("tiny", &local.Completer{Model: "tiny", Engine: e})
+	const chat = `"model":"tiny","messages":[{"role":"user","content":"go"}]`
+	const response = `"model":"tiny","input":"go"`
+	const schema = `{"type":"object","properties":{"tag":{"enum":["done"]}},"additionalProperties":false,"required":["tag"]}`
+	const params = `{"type":"object","additionalProperties":false}`
+	for _, tc := range []struct{ name, path, body, contains string }{
+		{"chat JSON", "chat/completions", "{" + chat + `,"response_format":{"type":"json_schema","json_schema":{"name":"result","strict":true,"schema":` + schema + `}}}`, "done"},
+		{"response JSON", "responses", "{" + response + `,"text":{"format":{"type":"json_schema","name":"result","strict":true,"schema":` + schema + `}}}`, "done"},
+		{"chat tool", "chat/completions", "{" + chat + `,"tools":[{"type":"function","function":{"name":"ping","parameters":` + params + `,"strict":true}}],"tool_choice":"required"}`, `"name":"ping"`},
+		{"response tool", "responses", "{" + response + `,"tools":[{"type":"function","name":"ping","parameters":` + params + `,"strict":true}],"tool_choice":"required"}`, `"name":"ping"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/v1/"+tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != 200 || !json.Valid(w.Body.Bytes()) || !strings.Contains(w.Body.String(), tc.contains) {
+				t.Fatalf("got %d %s", w.Code, w.Body.String())
+			}
+		})
 	}
 }

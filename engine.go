@@ -1,5 +1,6 @@
 // Package engine runs a local Hugging Face checkpoint. Generate is synchronous,
-// lazy and cancelable. Each engine owns a single reusable KV cache.
+// lazy and cancelable. An engine runs one request at a time and can retain
+// independent conversation histories over the same weights and workspace.
 package engine
 
 import (
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
@@ -30,17 +30,24 @@ import (
 )
 
 type Options struct {
-	MTP             bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
-	DFlash2         string // directory containing the paired Muse assistant
-	DraftTree       bool   // verify alternative DFlash-2 branches on CUDA or Metal
-	DraftTokens     int    // maximum speculative tokens per verification, 0 for model default
-	KVBits          int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
-	Backend         string // cpu (default), metal or cuda
-	Bits            int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
-	ExpertBits      int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
-	ExpertGroupSize int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
-	CacheDir        string // defaults to WeightsDir(), "-" disables disk caching
-	Context         int    // defaults to min(4096, model limit), full limit for embedding and ranking, fixed for speech
+	MTP                bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
+	GPUSampling        bool   // sample decode tokens on CUDA or Metal when supported
+	CUDAGraphs         bool   // capture and replay single-token target decoding on CUDA
+	DFlash2            string // directory containing the paired Muse assistant
+	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal
+	DraftTokens        int    // maximum speculative tokens per verification, 0 for model default
+	KVBits             int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
+	Backend            string // cpu (default), metal or cuda
+	Bits               int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
+	ExpertBits         int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
+	ExpertGroupSize    int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
+	CacheDir           string // packed weights, defaults to WeightsDir(), "-" disables disk caching
+	SessionCacheBytes  int64  // extra memory for idle generation sessions, zero keeps only the active session
+	SessionDiskBytes   int64  // maximum on-disk prompt history, zero disables persistence
+	SessionCacheDir    string // defaults to WINGMAN_HOME/cache/sessions when persistence is enabled
+	Checkpoints        int    // prompt boundaries retained per session, defaults to one
+	CheckpointInterval int    // optional token interval for additional checkpoints during text prefill
+	Context            int    // defaults to min(4096, model limit), full limit for embedding and ranking, fixed for speech
 }
 
 type Message = model.Message
@@ -52,8 +59,11 @@ type Request struct {
 	Cache           CacheControl
 	Prompt          string // raw completion, mutually exclusive with Messages
 	Messages        []Message
-	Tools           []Tool // functions available in this chat
-	MaxTokens       int    // zero defaults to 256, or 1024 for Mistral and high-effort Inkling
+	Tools           []Tool         // functions available in this chat
+	JSONSchema      map[string]any // constrain the response to a JSON Schema, {} accepts any JSON value
+	RequireTool     bool           // return exactly one schema-constrained function call
+	StrictTools     bool           // constrain function calls while allowing a direct answer
+	MaxTokens       int            // zero defaults to 256, or 1024 for Mistral and high-effort Inkling
 	Stop            []string
 	Temperature     float64 // zero for greedy decoding
 	TopK            int     // zero leaves the vocabulary unrestricted
@@ -83,6 +93,9 @@ type Chunk struct {
 	Stop                                    string
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
+	CUDAGraphReplays                        int   // launches that reused a captured target decode
+	SessionBytes                            int64 // cost to retain this conversation when the session cache is enabled
+	DiskReadBytes, DiskWriteBytes           int64 // successfully restored or persisted prompt snapshots
 }
 
 // ErrInvalidRequest identifies input that the selected model cannot accept.
@@ -92,31 +105,45 @@ var ErrInvalidRequest = model.ErrInvalidRequest
 var ErrSourceWeights = errors.New("model requires source weights (bits=0)")
 
 type Engine struct {
-	speech                     *chatterbox.Model
-	transcriber                *whisper.Model
-	encoder                    *jina.Model
-	vision                     *vision.Encoder
-	visionErr                  error
-	mediaKey                   [32]byte
-	cacheKey                   string
-	expires                    time.Time
-	reuseLimit                 int
-	savedAt                    int
-	savedWindow                bool
-	promptLogits               []float32
-	cfg                        config
-	tok                        *tokenizer.BPE
-	limit                      int
-	slot                       chan struct{}
-	run                        graph.Executor
-	draftTokens                int
-	draftTree                  bool
-	prefix                     []int
-	window, slots, rewindFloor int
+	session
+	sessions      sessionCache
+	disk          *sessionDisk
+	checkpoints   int
+	interval      int
+	speech        *chatterbox.Model
+	transcriber   *whisper.Model
+	encoder       *jina.Model
+	vision        *vision.Encoder
+	visionErr     error
+	cfg           config
+	tok           *tokenizer.BPE
+	language      []grammarToken
+	limit         int
+	slot          chan struct{}
+	run           graph.Executor
+	draftTokens   int
+	draftTree     bool
+	gpuSampling   bool
+	window, slots int
 }
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.CUDAGraphs && opts.Backend != "cuda" {
+		return nil, errors.New("CUDA graphs require a CUDA backend")
+	}
+	if opts.GPUSampling && opts.Backend != "cuda" && opts.Backend != "metal" {
+		return nil, errors.New("GPU sampling requires a CUDA or Metal backend")
+	}
+	if opts.SessionCacheBytes < 0 || opts.SessionDiskBytes < 0 {
+		return nil, errors.New("session cache size must be non-negative")
+	}
+	if opts.SessionCacheDir != "" && opts.SessionDiskBytes == 0 {
+		return nil, errors.New("session cache directory requires a positive session disk budget")
+	}
+	if opts.Checkpoints < 0 || opts.CheckpointInterval < 0 || opts.CheckpointInterval > 0 && opts.Checkpoints < 2 {
+		return nil, errors.New("checkpoint count and interval must be non-negative and an interval requires at least two checkpoints")
+	}
 	if opts.Bits != 0 && opts.Bits != 4 && opts.Bits != 8 {
 		return nil, errors.New("bits must be 0, 4 or 8")
 	}
@@ -249,6 +276,15 @@ func Open(dir string, opts Options) (*Engine, error) {
 		}
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
+	e.sessions.budget = opts.SessionCacheBytes
+	e.gpuSampling = opts.GPUSampling
+	e.checkpoints, e.interval = max(1, opts.Checkpoints), opts.CheckpointInterval
+	if opts.SessionDiskBytes > 0 && c.Jina == "" {
+		e.disk, err = openSessionDisk(dir, opts)
+		if err != nil {
+			return nil, fmt.Errorf("session disk cache: %w", err)
+		}
+	}
 	if c.Jina == "" {
 		e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
 	}
@@ -339,8 +375,10 @@ func (e *Engine) Close() {
 		e.encoder = nil
 	}
 	if e.run != nil {
+		e.sessions.close()
 		e.run.Close()
 		e.run = nil
+		e.language = nil
 		e.resetPrefix()
 	}
 }
@@ -393,6 +431,9 @@ func (e *Engine) encodePrompt(r Request, media *mediaPrompt) ([]int, error) {
 }
 
 func (r Request) effort() string {
+	if r.JSONSchema != nil || r.RequireTool || r.StrictTools {
+		return "off"
+	}
 	switch r.ReasoningEffort {
 	case "":
 		if r.Thinking {
@@ -478,13 +519,19 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 
 // Benchmarks observe the complete token stream before stop handling,
 // special-token removal and filtering of private reasoning.
-func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) iter.Seq2[Chunk, error] {
+func (e *Engine) generate(ctx context.Context, request Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
 		if err := e.acquire(ctx, "generate"); err != nil {
 			yield(Chunk{}, err)
 			return
 		}
 		defer e.release()
+		r := request
+		constraint, err := e.constrain(&r)
+		if err != nil {
+			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			return
+		}
 		var media mediaPrompt
 		ids, err := e.encodePrompt(r, &media)
 		if err == nil && len(ids) >= e.limit {
@@ -512,23 +559,18 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			yield(Chunk{}, err)
 			return
 		}
-		if key != e.mediaKey || r.Cache.Key != e.cacheKey || (!e.expires.IsZero() && !time.Now().Before(e.expires)) || mark == 0 {
-			e.resetPrefix()
-		}
-		e.cacheKey = r.Cache.Key
-		e.mediaKey = key
-		defer func() {
+		e.beginSession(r.Cache.Key, key, mark)
+		defer e.endSession(r.Cache.TTL, mark)
+		shared, err := e.resume(ctx, ids[:mark])
+		var diskRead int64
+		if err == nil && e.disk != nil {
 			if mark == 0 {
-				e.resetPrefix()
-				return
+				e.disk.drop(r.Cache.Key)
+			} else if shared == 0 {
+				diskRead, err = e.restoreDisk(ctx, ids[:mark])
+				shared = len(e.prefix)
 			}
-			ttl := r.Cache.TTL
-			if ttl == 0 {
-				ttl = 30 * time.Minute
-			}
-			e.expires = time.Now().Add(ttl)
-		}()
-		shared, err := e.resume(ids[:mark])
+		}
 		if err != nil {
 			e.resetPrefix()
 			yield(Chunk{}, err)
@@ -547,25 +589,29 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		if r.Cache.Explicit {
 			e.reuseLimit = mark
 		}
-		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, Finish: MaxTokens}
-		if mark > shared && mark < len(ids) {
-			if _, err := e.advance(ctx, ids[shared:mark], true); err != nil {
-				e.resetPrefix()
-				yield(Chunk{}, err)
-				return
-			}
-			shared = mark
+		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, DiskReadBytes: diskRead, Finish: MaxTokens}
+		stats, _ := e.run.(interface{ GraphReplays() int })
+		var before int
+		if stats != nil {
+			before = stats.GraphReplays()
+		}
+		scores, err := e.prefill(ctx, ids, mark, len(media.spans) == 0, r.Cache.TTL, &final)
+		if err != nil {
+			e.resetPrefix()
+			yield(Chunk{}, err)
+			return
 		}
 		budget := min(maxTokens, e.limit-len(ids))
 		if budget < maxTokens {
 			final.Finish = ContextLimit
 		}
-		draw := e.sampler(r)
-		input := ids[shared:]
+		draw, deviceDraw := e.decodingSampler(r, constraint)
+		var input []int
 		pending := ""
 		recipient := e.recipient(r, thinking)
 		var verified []int
-		if e.draftTokens > 0 {
+		speculate := e.draftTokens > 0 && constraint == nil
+		if speculate {
 			defer func() {
 				// A stop string, cancellation or early iterator exit can leave
 				// verified tokens unconsumed. Limit reuse to the same boundary
@@ -583,16 +629,20 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			}
 			var id int
 			switch {
+			case final.OutputTokens == 0:
+				id = draw(scores)
+			case deviceDraw != nil:
+				id, err = deviceDraw(ctx, input[0])
 			case len(verified) > 0:
 				id, verified = verified[0], verified[1:]
-			case e.draftTokens > 0 && final.OutputTokens > 0 && budget-final.OutputTokens >= 2:
+			case speculate && budget-final.OutputTokens >= 2:
 				verified, err = e.speculate(ctx, input[0], budget-final.OutputTokens, draw, &final.Speculation)
 				if err == nil {
 					id, verified = verified[0], verified[1:]
 				}
 			default:
 				var logits []float32
-				logits, err = e.advance(ctx, input, final.OutputTokens == 0 && mark == len(ids))
+				logits, err = e.advance(ctx, input, false)
 				if err == nil {
 					id = draw(logits)
 				}
@@ -614,13 +664,28 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 				onToken(id)
 			}
 			final.OutputTokens++
+			input = []int{id}
+			if constraint != nil {
+				out, done, err := constraint.push(id, final.OutputTokens == budget)
+				if err != nil {
+					yield(Chunk{}, err)
+					return
+				}
+				if done {
+					if !yield(out, nil) {
+						return
+					}
+					final.Finish = EndTurn
+					break
+				}
+				continue
+			}
 			piece := e.tok.Piece(id)
 			end := e.isEnd(id, piece)
 			if piece == "" && !end {
 				yield(Chunk{}, fmt.Errorf("model selected undefined token %d", id))
 				return
 			}
-			input = []int{id}
 			if recipient != nil {
 				visible, call, err := recipient.Push(piece)
 				if err != nil {
@@ -658,6 +723,12 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		}
 		if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
 			return
+		}
+		if e.sessions.budget > 0 && mark > 0 {
+			final.SessionBytes = e.session.bytes(e.run.Session())
+		}
+		if stats != nil {
+			final.CUDAGraphReplays = stats.GraphReplays() - before
 		}
 		yield(final, nil)
 	}

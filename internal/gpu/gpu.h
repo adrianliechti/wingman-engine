@@ -168,6 +168,7 @@ void *wm_open(const char *source, char *error);
 void wm_close(void *device);
 void *wm_buffer(void *device, const void *data, size_t bytes);
 int wm_copy(void *device, void *dst, size_t dst_offset, void *src, size_t src_offset, size_t bytes);
+int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore);
 void *wm_contents(void *buffer);
 void *wm_mapped(void *device, void *page, size_t bytes);
 void wm_release(void *buffer);
@@ -176,6 +177,31 @@ int wm_write(void *device, void *buffer, const void *data, size_t bytes);
 // need the token staging buffer used by the text kernels.
 int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
            float *logits, size_t bytes, char *error);
+// A request shares one presence vector and two alternating shortlists.
+// An unrestricted draw uses a one-entry shortlist for the global maximum
+// and the remaining space for weights and per-tile sums in token ID order.
+typedef struct {
+    unsigned int tiles, k;
+    size_t mass, src, dst, result;
+} wm_sample_plan;
+static inline wm_sample_plan wm_sample_buffers(wm_sampling p) {
+    wm_sample_plan b;
+    b.tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    b.k=p.k ? p.k : 1;
+    b.mass=p.count*sizeof(unsigned int);
+    b.src=b.mass+(p.k ? 0 : (p.count+b.tiles)*sizeof(float));
+    b.dst=b.src+b.tiles*b.k*sizeof(wm_choice);
+    b.result=b.dst+b.tiles*b.k*sizeof(wm_choice);
+    return b;
+}
+static inline size_t wm_sampling_bytes(size_t vocab) {
+    size_t tiles=(vocab+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    return vocab*sizeof(unsigned int)+2*tiles*WM_SAMPLE_K*sizeof(wm_choice)+sizeof(float);
+}
+// Decode one token. Returns 1 for graph reuse, 0 for ordinary dispatch or
+// a new capture, and -1 on error. A null sample requests full logits.
+int wm_decode(void *device, const wm_op *ops, int count, const int *id, int pos,
+                 float *out, size_t bytes, const wm_sampling *sample, void *work, int graph, char *error);
 int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
                    const unsigned char *parent, float *logits, size_t bytes, char *error);
 int wm_keep_path(void *device, const wm_op *ops, int count, int pos, const unsigned char *path, int n);

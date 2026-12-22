@@ -1,0 +1,120 @@
+//go:build cgo && (darwin || (linux && cuda) || kerneltest)
+
+package gpu
+
+// #include "gpu.h"
+import "C"
+
+import (
+	"fmt"
+
+	"github.com/adrianliechti/wingman-engine/internal/graph"
+)
+
+type session struct {
+	history            []deviceBuffer
+	snapshots, rings   []stateCopy
+	kvRows, draftReady int
+	table              graph.TableSession
+}
+
+func (s *session) Bytes() int64 {
+	var n int64
+	for _, v := range s.history {
+		n += int64(v.bytes)
+	}
+	for _, states := range [][]stateCopy{s.snapshots, s.rings} {
+		for _, v := range states {
+			if v.saved != nil {
+				n += int64(v.bytes)
+			}
+		}
+	}
+	return n
+}
+
+func (s *session) Close() {
+	for i := range s.history {
+		s.history[i].release()
+	}
+	for _, states := range [][]stateCopy{s.snapshots, s.rings} {
+		for _, v := range states {
+			if v.saved != nil {
+				C.wm_release(v.saved)
+			}
+		}
+	}
+	*s = session{}
+}
+
+// The command slices are fixed after binding. Keep only the fields that
+// change on session switch or KV growth, including draft and verify commands.
+type historyBinding struct {
+	initial int
+	refs    []*buffer
+}
+
+func (h historyBinding) bind(ptr buffer) {
+	for _, ref := range h.refs {
+		*ref = ptr
+	}
+}
+
+func (b *Executor) addHistory(ptr buffer, size int) int {
+	b.history = append(b.history, deviceBuffer{ptr: ptr, bytes: size})
+	b.bindings = append(b.bindings, historyBinding{initial: size})
+	return len(b.history) - 1
+}
+
+func (b *Executor) linkHistory() map[buffer]int {
+	index := make(map[buffer]int, len(b.history))
+	for i, v := range b.history {
+		index[v.ptr] = i
+	}
+	for _, list := range [][]C.wm_op{b.commands, b.verifyOps, b.draftOps} {
+		for i := range list {
+			op := &list[i]
+			for _, ref := range []*buffer{&op.out, &op.x, &op.y, &op.weight} {
+				if slot, ok := index[*ref]; ok {
+					b.bindings[slot].refs = append(b.bindings[slot].refs, ref)
+				}
+			}
+		}
+	}
+	return index
+}
+
+func (b *Executor) Session() graph.Session { return b.session }
+
+func (b *Executor) NewSession() (graph.Session, error) {
+	s := &session{kvRows: min(kvPageRows, b.kvLimit)}
+	for _, binding := range b.bindings {
+		ptr := C.wm_buffer(b.device, nil, C.size_t(binding.initial))
+		if ptr == nil {
+			s.Close()
+			return nil, fmt.Errorf("cannot allocate %d bytes of session history on GPU", binding.initial)
+		}
+		s.history = append(s.history, deviceBuffer{ptr: ptr, bytes: binding.initial})
+	}
+	// Checkpoints are allocated lazily on first save, just as at open.
+	copyLayout := func(src []stateCopy) []stateCopy {
+		dst := make([]stateCopy, len(src))
+		for i, v := range src {
+			v.saved = nil
+			dst[i] = v
+		}
+		return dst
+	}
+	s.snapshots, s.rings = copyLayout(b.snapshots), copyLayout(b.rings)
+	if b.tableSource != nil {
+		s.table = b.tableSource.NewSession()
+	}
+	return s, nil
+}
+
+func (b *Executor) BindSession(next graph.Session) {
+	b.session = next.(*session)
+	for i, v := range b.history {
+		b.bindings[i].bind(v.ptr)
+	}
+}

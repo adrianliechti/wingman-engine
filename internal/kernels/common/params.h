@@ -24,6 +24,11 @@ typedef struct {
     unsigned int mrope; // Qwen temporal, height and width positions in the weight slot
     unsigned int gelu; // tanh GELU for shared and grouped expert kernels
     float eps, theta, queryScale;
+#if !defined(__APPLE__) && !defined(__METAL_VERSION__)
+    // CUDA graph nodes have fixed arguments. Read the current token and
+    // position from the stream's staging buffer only during graph replay.
+    const int *decode;
+#endif
 } wm_params;
 
 // Verification lays candidates out in topological order. RoPE and the
@@ -34,3 +39,15 @@ typedef struct {
     unsigned int count;
     unsigned char depth[WM_TREE_ROWS], path[WM_TREE_ROWS][WM_TREE_ROWS];
 } wm_tree;
+
+// Sampling uses one warp per tile. Each pass keeps k entries per 256
+// candidates, so even the widest shortlist shrinks by at least half.
+#define WM_SAMPLE_WIDTH 256u
+#define WM_SAMPLE_K 128u
+typedef struct {
+    unsigned int count, k, previous, reset;
+    float scale, cap, penalty, temperature, topP, minP, uniform, remainder;
+} wm_sampling;
+typedef struct {
+    unsigned int rank, id;
+} wm_choice;
