@@ -35,3 +35,25 @@ func TestHistoryLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSnapshotRing(t *testing.T) {
+	p := &Program{}
+	kv := p.Alloc(7)
+	p.Op("project", kv, nil, nil, nil, 1, 1, 1, 0).Slots = 7
+	op := p.Op("score", p.Alloc(5), nil, kv, nil, 1, 1, 1, 0)
+	op.Slots, op.Window = 7, 5
+	h := p.HistoryLayout(32)
+	if h.Bytes(9, false) != 28 || h.Bytes(9, true) != 16 {
+		t.Fatal("invalid ring sizes")
+	}
+	var blob bytes.Buffer
+	err := h.Transfer(context.Background(), 9, true, nil, &blob, func(_ HistoryRegion, offset int, b []byte, _ bool) error {
+		for i := range len(b) / 4 {
+			b[4*i] = byte(offset + i)
+		}
+		return nil
+	})
+	if err != nil || !bytes.Equal(blob.Bytes(), []byte{5, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0}) {
+		t.Fatal(blob.Bytes(), err)
+	}
+}

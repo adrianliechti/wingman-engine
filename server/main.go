@@ -55,6 +55,8 @@ func main() {
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	sessionMiB := flag.Int64("session-cache-mib", 0, "extra MiB for idle conversations selected by prompt_cache_key")
+	diskMiB := flag.Int64("session-disk-mib", 0, "MiB for persistent prompt snapshots (off by default)")
+	flag.StringVar(&opts.SessionCacheDir, "session-cache-dir", "", "private prompt snapshot directory (default WINGMAN_HOME/cache/sessions)")
 	flag.IntVar(&opts.Checkpoints, "checkpoints", 1, "prompt boundaries retained per conversation")
 	flag.IntVar(&opts.CheckpointInterval, "checkpoint-interval", 0, "extra checkpoint every N text prompt tokens (requires -checkpoints >= 2)")
 	flag.BoolVar(&opts.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
@@ -68,6 +70,10 @@ func main() {
 		log.Fatal("invalid -session-cache-mib")
 	}
 	opts.SessionCacheBytes = *sessionMiB << 20
+	if *diskMiB < 0 || *diskMiB > math.MaxInt64>>20 {
+		log.Fatal("invalid -session-disk-mib")
+	}
+	opts.SessionDiskBytes = *diskMiB << 20
 	if *model == "" {
 		*model = engine.DefaultModel
 	}

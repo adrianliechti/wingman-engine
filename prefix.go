@@ -111,6 +111,36 @@ func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	return shared, nil
 }
 
+func (e *Engine) prefill(ctx context.Context, ids []int, mark int, textOnly bool, ttl time.Duration, usage *Chunk) ([]float32, error) {
+	shared := len(e.prefix)
+	if e.interval > 0 && mark > shared && textOnly {
+		// Only materialize boundaries that will survive the prompt.
+		last := (mark - 1) / e.interval
+		for i := max(shared/e.interval+1, last-e.checkpoints+2); i <= last; i++ {
+			end := i * e.interval
+			if _, err := e.advance(ctx, ids[shared:end], true); err != nil {
+				return nil, err
+			}
+			shared = end
+		}
+	}
+	var logits []float32
+	if mark > 0 {
+		var err error
+		logits, err = e.advance(ctx, ids[shared:mark], true)
+		if err != nil {
+			return nil, err
+		}
+		if e.disk != nil {
+			usage.DiskWriteBytes = e.persistDisk(ctx, ttl, usage.CacheWriteTokens == 0)
+		}
+	}
+	if mark < len(ids) {
+		return e.advance(ctx, ids[mark:], false)
+	}
+	return logits, ctx.Err()
+}
+
 func (e *Engine) advance(ctx context.Context, input []int, prompt bool) ([]float32, error) {
 	if len(input) == 0 {
 		// Sampling with temperature mutates its input.

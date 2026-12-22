@@ -1286,6 +1286,16 @@ For edits further back in the conversation, use `-checkpoints 3` (`Options.Check
 
 With multiple checkpoints enabled, each boundary copies its logits, recurrent state and live sliding windows to host memory. Linear KV rows stay shared. Allow for the extra copies in the idle budget and for additional prefill time, especially on CUDA. An edit discards later checkpoints. A branch before the oldest usable recurrent state or beyond all retained windows requires replay.
 
+To restore prompts after restarting the server, set a separate disk budget. For example, this allows 2 GiB of snapshots and three in-memory checkpoints per session.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-disk-mib 2048 -checkpoints 3
+```
+
+Persistence is off by default. `-session-disk-mib` (`Options.SessionDiskBytes` in bytes) enables it under `$WINGMAN_HOME/cache/sessions`. Use `-session-cache-dir` (`Options.SessionCacheDir`) for a different private directory. **Snapshots contain sensitive model state derived from your prompts.** Files are unencrypted and created with mode 0600. Use a trusted local directory. Use explicit mode without a marker to bypass storage and discard a key.
+
+The engine writes the latest complete prompt boundary per key, including the default key, before decoding. A write adds latency and temporarily needs space for a second file during replacement. Matching extensions reuse the snapshot after restart. Changes to the model files, assistant, backend, context, precision, media or prefix prevent a hit. The engine checks file size and checksum and recomputes on damaged or missing snapshots. It prunes expired and least recently used files on open and after writes. Oversized snapshots are skipped. The terminal Go chunk reports `DiskReadBytes` and `DiskWriteBytes` for successful transfers.
+
 Run `task bench-chat` to compare the full token sequence and measure time to first visible text, including any private reasoning first. It tests a follow-up, a simulated tool exchange rendered as text and a retry. Each measurement is a single request on a warm engine. These results use Qwen4 4-bit with ordinary decoding.
 
 | Device | Request | Reused / input tokens | Cached | Empty cache |

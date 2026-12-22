@@ -15,11 +15,31 @@ type HistoryRegion struct {
 	Buffer             *Buffer
 	Slot, Offset       int // device binding and offset in 32-bit words
 	width, rows, group int
+	window             int
 	mutable            bool
 }
 
 func (p *Program) HistoryLayout(limit int) HistoryLayout {
 	pitch := p.Pitches()
+	// Spare ring slots can hold a discarded continuation. A disk snapshot
+	// must only contain the visible prompt. A bidirectional assistant can
+	// see a full preceding window before it injects its own block.
+	windows := make(map[*Buffer]int)
+	readers := func(ops []Step) {
+		for _, op := range ops {
+			if (op.Kind == "score" || op.Kind == "mix") && op.Slots > 0 && op.Window > 0 {
+				n := op.Window - 1
+				if op.Bidirectional {
+					n++
+				}
+				windows[op.Y] = max(windows[op.Y], n)
+			}
+		}
+	}
+	readers(p.Steps)
+	if p.Draft != nil {
+		readers(p.Draft.Steps)
+	}
 	var layout HistoryLayout
 	seen := make(map[*Buffer]bool)
 	for _, op := range p.Steps {
@@ -44,6 +64,9 @@ func (p *Program) HistoryLayout(limit int) HistoryLayout {
 			}
 			r.rows = v.N / r.width
 			r.mutable = op.Slots > 0 && (limit == 0 || op.Slots < limit)
+			if r.mutable {
+				r.window = windows[v]
+			}
 		} else {
 			continue
 		}
@@ -53,17 +76,21 @@ func (p *Program) HistoryLayout(limit int) HistoryLayout {
 	return layout
 }
 
-func (r HistoryRegion) words(tokens int, full bool) int {
+func (r HistoryRegion) span(tokens int, full bool) (start, words int) {
 	if !full && !r.mutable {
-		return 0
+		return 0, 0
 	}
-	return min(r.rows, tokens/r.group) * r.width
+	if full && r.window > 0 && tokens > r.window {
+		return (tokens - r.window) % r.rows * r.width, r.window * r.width
+	}
+	return 0, min(r.rows, tokens/r.group) * r.width
 }
 
 func (h HistoryLayout) Bytes(tokens int, full bool) int64 {
 	var n int64
 	for _, r := range h {
-		n += int64(r.words(tokens, full)) * 4
+		_, words := r.span(tokens, full)
+		n += int64(words) * 4
 	}
 	return n
 }
@@ -77,12 +104,12 @@ func (h HistoryLayout) Transfer(ctx context.Context, tokens int, full bool, src 
 	}
 	scratch := make([]byte, min(h.Bytes(tokens, full), 1<<20))
 	for _, r := range h {
-		words := r.words(tokens, full)
-		for start := 0; start < words; {
+		start, words := r.span(tokens, full)
+		for words > 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			data := scratch[:min(len(scratch), 4*(words-start))]
+			data := scratch[:min(len(scratch), 4*words, 4*(r.width*r.rows-start))]
 			if src != nil {
 				if _, err := io.ReadFull(src, data); err != nil {
 					return err
@@ -98,7 +125,8 @@ func (h HistoryLayout) Transfer(ctx context.Context, tokens int, full bool, src 
 					return io.ErrShortWrite
 				}
 			}
-			start += len(data) / 4
+			words -= len(data) / 4
+			start = (start + len(data)/4) % (r.width * r.rows)
 		}
 	}
 	return nil

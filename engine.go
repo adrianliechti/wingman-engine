@@ -39,6 +39,8 @@ type Options struct {
 	ExpertGroupSize    int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
 	CacheDir           string // packed weights, defaults to WeightsDir(), "-" disables disk caching
 	SessionCacheBytes  int64  // extra memory for idle generation sessions, zero keeps only the active session
+	SessionDiskBytes   int64  // maximum on-disk prompt history, zero disables persistence
+	SessionCacheDir    string // defaults to WINGMAN_HOME/cache/sessions when persistence is enabled
 	Checkpoints        int    // prompt boundaries retained per session, defaults to one
 	CheckpointInterval int    // optional token interval for additional checkpoints during text prefill
 	Context            int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
@@ -85,6 +87,7 @@ type Chunk struct {
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
 	SessionBytes                            int64 // cost to retain this conversation when the session cache is enabled
+	DiskReadBytes, DiskWriteBytes           int64 // successfully restored or persisted prompt snapshots
 }
 
 // ErrInvalidRequest identifies input that the selected model cannot accept.
@@ -93,6 +96,7 @@ var ErrInvalidRequest = model.ErrInvalidRequest
 type Engine struct {
 	session
 	sessions      sessionCache
+	disk          *sessionDisk
 	checkpoints   int
 	interval      int
 	encoder       *jina.Model
@@ -110,8 +114,11 @@ type Engine struct {
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
-	if opts.SessionCacheBytes < 0 {
+	if opts.SessionCacheBytes < 0 || opts.SessionDiskBytes < 0 {
 		return nil, errors.New("session cache size must be non-negative")
+	}
+	if opts.SessionCacheDir != "" && opts.SessionDiskBytes == 0 {
+		return nil, errors.New("session cache directory requires a positive session disk budget")
 	}
 	if opts.Checkpoints < 0 || opts.CheckpointInterval < 0 || opts.CheckpointInterval > 0 && opts.Checkpoints < 2 {
 		return nil, errors.New("checkpoint count and interval must be non-negative and an interval requires at least two checkpoints")
@@ -247,6 +254,12 @@ func Open(dir string, opts Options) (*Engine, error) {
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
 	e.sessions.budget = opts.SessionCacheBytes
 	e.checkpoints, e.interval = max(1, opts.Checkpoints), opts.CheckpointInterval
+	if opts.SessionDiskBytes > 0 && c.Jina == "" {
+		e.disk, err = openSessionDisk(dir, opts)
+		if err != nil {
+			return nil, fmt.Errorf("session disk cache: %w", err)
+		}
+	}
 	if c.Jina == "" {
 		e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
 	}
@@ -500,6 +513,15 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		e.beginSession(r.Cache.Key, key, mark)
 		defer e.endSession(r.Cache.TTL, mark)
 		shared, err := e.resume(ctx, ids[:mark])
+		var diskRead int64
+		if err == nil && e.disk != nil {
+			if mark == 0 {
+				e.disk.drop(r.Cache.Key)
+			} else if shared == 0 {
+				diskRead, err = e.restoreDisk(ctx, ids[:mark])
+				shared = len(e.prefix)
+			}
+		}
 		if err != nil {
 			e.resetPrefix()
 			yield(Chunk{}, err)
@@ -518,34 +540,19 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		if r.Cache.Explicit {
 			e.reuseLimit = mark
 		}
-		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, Finish: MaxTokens}
-		if e.interval > 0 && mark > shared && len(media.spans) == 0 {
-			// Only materialize boundaries that will survive the prompt.
-			last := (mark - 1) / e.interval
-			for i := max(shared/e.interval+1, last-e.checkpoints+2); i <= last; i++ {
-				end := i * e.interval
-				if _, err := e.advance(ctx, ids[shared:end], true); err != nil {
-					e.resetPrefix()
-					yield(Chunk{}, err)
-					return
-				}
-				shared = end
-			}
-		}
-		if mark > shared && mark < len(ids) {
-			if _, err := e.advance(ctx, ids[shared:mark], true); err != nil {
-				e.resetPrefix()
-				yield(Chunk{}, err)
-				return
-			}
-			shared = mark
+		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, DiskReadBytes: diskRead, Finish: MaxTokens}
+		scores, err := e.prefill(ctx, ids, mark, len(media.spans) == 0, r.Cache.TTL, &final)
+		if err != nil {
+			e.resetPrefix()
+			yield(Chunk{}, err)
+			return
 		}
 		budget := min(maxTokens, e.limit-len(ids))
 		if budget < maxTokens {
 			final.Finish = ContextLimit
 		}
 		draw := e.sampler(r)
-		input := ids[shared:]
+		var input []int
 		pending := ""
 		recipient := e.recipient(r, thinking)
 		var verified []int
@@ -567,6 +574,8 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			}
 			var id int
 			switch {
+			case final.OutputTokens == 0:
+				id = draw(scores)
 			case len(verified) > 0:
 				id, verified = verified[0], verified[1:]
 			case e.draftTokens > 0 && final.OutputTokens > 0 && budget-final.OutputTokens >= 2:
@@ -576,7 +585,7 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 				}
 			default:
 				var logits []float32
-				logits, err = e.advance(ctx, input, final.OutputTokens == 0 && mark == len(ids))
+				logits, err = e.advance(ctx, input, false)
 				if err == nil {
 					id = draw(logits)
 				}

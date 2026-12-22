@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -393,6 +394,28 @@ func checkMultipleCheckpoints(t *testing.T, backend string) {
 				tail[j] = (13*j + 21) % 251
 			}
 			advance(tail, false)
+			if e.slots > 0 && e.slots < e.limit && len(e.prefix) < e.limit {
+				var buf bytes.Buffer
+				ids := slices.Clone(e.prefix)
+				if err := e.run.SaveHistory(ctx, &buf, len(ids), true); err != nil {
+					t.Fatal(err)
+				}
+				next := []int{42}
+				score, err := e.run.Forward(ctx, next, len(ids))
+				if err != nil {
+					t.Fatal(err)
+				}
+				cold := slices.Clone(score)
+				withOtherSession(t, e.run, func() {
+					if err := e.run.LoadHistory(ctx, &buf, ids, true); err != nil {
+						t.Fatal(err)
+					}
+					got, err := e.run.Forward(ctx, next, len(ids))
+					if err != nil || !slices.Equal(cold, got) {
+						t.Fatal("wrapped ring changed after disk restore", err)
+					}
+				})
+			}
 			if n, err := e.resume(ctx, base); err != nil || n != len(base) || len(e.points) != 2 {
 				t.Fatal(n, err)
 			}

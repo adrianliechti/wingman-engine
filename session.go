@@ -92,10 +92,14 @@ func (e *Engine) endSession(ttl time.Duration, mark int) {
 		e.resetPrefix()
 		return
 	}
+	e.expires = time.Now().Add(cacheLifetime(ttl))
+}
+
+func cacheLifetime(ttl time.Duration) time.Duration {
 	if ttl == 0 {
-		ttl = 30 * time.Minute
+		return 30 * time.Minute
 	}
-	e.expires = time.Now().Add(ttl)
+	return ttl
 }
 
 func (e *Engine) switchSession(key string, now time.Time) {
