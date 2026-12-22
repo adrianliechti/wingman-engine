@@ -2,10 +2,12 @@ package engine
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"math/rand/v2"
 	"slices"
 
+	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/sampling"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
@@ -44,10 +46,52 @@ func (e *Engine) sampler(r Request) func([]float32) int {
 }
 
 func (e *Engine) newSampler(r Request, constraint *structured) func([]float32) int {
+	draw, _ := e.decodingSampler(r, constraint)
+	return draw
+}
+
+// The first draw uses the cached prompt logits. Subsequent target steps
+// share its random stream, consuming one uniform draw per sampled token.
+func (e *Engine) decodingSampler(r Request, constraint *structured) (func([]float32) int, func(context.Context, int) (int, error)) {
 	if r.ModelSampling {
 		r = e.samplingDefaults(r)
 	}
 	rng := rand.New(rand.NewPCG(r.Seed, r.Seed+1))
+	draw := e.hostSampler(r, constraint, rng)
+	device, ok := e.run.(graph.TokenSampler)
+	if !ok || !e.gpuSampling || constraint != nil || e.draftTokens > 0 {
+		return draw, nil
+	}
+	p := graph.Sampling{TopK: r.TopK, Temperature: r.Temperature, TopP: r.TopP, MinP: r.MinP, Penalty: float32(r.PresencePenalty), Reset: true}
+	if p.Temperature == 0 {
+		p.TopK = 1
+	} else if p.TopK < 1 || p.TopK > 128 || float32(p.Temperature) == 0 || p.Temperature > math.MaxFloat32 {
+		return draw, nil
+	}
+	if m := e.cfg.Muse; m != nil {
+		p.Cap, p.Scale = m.Cap, m.Multiplier/m.Cap
+	}
+	if g := e.cfg.Gemma; g != nil {
+		p.Cap, p.Scale = g.Cap, 1/g.Cap
+	}
+	if m := e.cfg.Ink; m != nil {
+		p.Cap, p.Scale = m.Cap, 1/m.Cap
+	}
+	return draw, func(ctx context.Context, token int) (int, error) {
+		if p.Temperature > 0 {
+			p.Uniform = rng.Float64()
+		}
+		e.protectWindow(1)
+		id, err := device.ForwardToken(ctx, token, len(e.prefix), p)
+		if err == nil {
+			e.record([]int{token}, 1)
+			p.Reset = false
+		}
+		return id, err
+	}
+}
+
+func (e *Engine) hostSampler(r Request, constraint *structured, rng *rand.Rand) func([]float32) int {
 	filtered := r.Temperature != 0 && (r.TopK > 0 || r.TopP > 0 && r.TopP < 1)
 	if constraint == nil && !filtered && r.PresencePenalty == 0 && r.MinP == 0 {
 		return func(logits []float32) int { return e.draw(logits, r.Temperature, rng) }

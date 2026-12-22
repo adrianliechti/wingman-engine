@@ -12,6 +12,19 @@ type Session interface {
 	Close()
 }
 
+// Sampling describes a single draw from a device-resident projection.
+// Reset starts a new completion's presence set with the input token.
+type Sampling struct {
+	TopK                             int
+	Temperature, TopP, MinP, Uniform float64
+	Scale, Cap, Penalty              float32
+	Reset                            bool
+}
+
+type TokenSampler interface {
+	ForwardToken(ctx context.Context, token, pos int, sample Sampling) (int, error)
+}
+
 // Executor shares a program, weights and workspace across sessions. Only
 // one session can be bound at a time, including during speculative decoding.
 type Executor interface {

@@ -901,8 +901,35 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
     return consumed;
 }
 
+static size_t wm_encode_sample(WMMetal *m,id<MTLComputeCommandEncoder> enc,id<MTLBuffer> scores,
+                               wm_sampling p,id<MTLBuffer> work) {
+    unsigned int tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    size_t src=p.count*sizeof(unsigned int),dst=src+tiles*p.k*sizeof(wm_choice);
+    size_t result=dst+tiles*p.k*sizeof(wm_choice);
+    [enc setComputePipelineState:m->pipeline[SAMPLING_TOP]];
+    [enc setBuffer:scores offset:0 atIndex:1];
+    [enc setBuffer:work offset:0 atIndex:3];
+    for (unsigned int initial=1;;initial=0) {
+        [enc setBuffer:work offset:dst atIndex:0];
+        [enc setBuffer:work offset:src atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc setBytes:&initial length:sizeof(initial) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(tiles,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        size_t swap=src;src=dst;dst=swap;
+        if (tiles==1) break;
+        p.count=tiles*p.k;
+        tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    }
+    [enc setComputePipelineState:m->pipeline[SAMPLING_DRAW]];
+    [enc setBuffer:work offset:result atIndex:0];
+    [enc setBuffer:work offset:src atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    return result;
+}
+
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
-                       float *logits, size_t bytes, char *error) {
+                       float *logits, size_t bytes, char *error,const wm_sampling *sample,void *work) {
     @autoreleasepool {
         WMMetal *m = device;
         uint64_t start = m->profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
@@ -942,6 +969,8 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
             }
             j += consumed;
         }
+        size_t result=0;
+        if (sample) result=wm_encode_sample(m,enc,(id<MTLBuffer>)ops[count-1].out,*sample,(id<MTLBuffer>)work);
         [enc endEncoding];
         if (m->profile) m->stats.encode_seconds += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9;
         [cb commit];
@@ -959,14 +988,20 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
                 m->stats.timed++;
             }
         }
-        if (logits) memcpy(logits, [(id<MTLBuffer>)ops[count-1].out contents], bytes);
+        if (sample) memcpy(logits,(char *)wm_contents(work)+result,sizeof(float));
+        else if (logits) memcpy(logits, [(id<MTLBuffer>)ops[count-1].out contents], bytes);
         return 0;
     }
 }
 
 int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
            float *logits, size_t bytes, char *error) {
-    return wm_dispatch(device,NULL,ops,count,ids,n,pos,logits,bytes,error);
+    return wm_dispatch(device,NULL,ops,count,ids,n,pos,logits,bytes,error,NULL,NULL);
+}
+
+int wm_run_token(void *device,const wm_op *ops,int count,const int *id,int pos,
+                 float *token,const wm_sampling *sample,void *work,char *error) {
+    return wm_dispatch(device,NULL,ops,count,id,1,pos,token,sizeof(float),error,sample,work);
 }
 
 int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
@@ -977,7 +1012,7 @@ int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, in
         snprintf(error,WM_ERROR_SIZE,"invalid Metal tree verification request");
         return -1;
     }
-    return wm_dispatch(device,&tree,ops,count,ids,n,pos,logits,bytes,error);
+    return wm_dispatch(device,&tree,ops,count,ids,n,pos,logits,bytes,error,NULL,NULL);
 }
 
 int wm_keep_path(void *device, const wm_op *ops, int count, int pos, const unsigned char *path, int n) {

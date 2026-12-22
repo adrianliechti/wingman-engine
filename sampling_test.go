@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -209,5 +211,68 @@ func TestFilteredVerification(t *testing.T) {
 				t.Fatalf("width %d, retry %d: %q vs %q, %+v", width, i, text, want, end)
 			}
 		}
+	}
+}
+
+func TestGPUGenerationSampling(t *testing.T) {
+	backend := os.Getenv("WINGMAN_TEST_GPU")
+	if backend == "" {
+		t.Skip("run task test-gpu")
+	}
+	for _, dir := range []string{qFixture(t), museFixture(t), gemmaFixture(t, true, false), inklingFixture(t)} {
+		e, err := Open(dir, Options{Backend: backend, GPUSampling: true, KVBits: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(e.cfg.Type, func(t *testing.T) {
+			defer e.Close()
+			for _, r := range []Request{
+				{}, {Temperature: 1, TopK: 3, TopP: .94, PresencePenalty: .7, MinP: .1, Seed: 98},
+				{Temperature: .7, TopK: 64, TopP: .9, Seed: 31}, {ModelSampling: true, Seed: 32},
+				{Temperature: .9, TopP: .97, Seed: 22},
+			} {
+				r.Prompt = "A few words about tests"
+				r.MaxTokens = 10
+				run := func(enabled bool) []int {
+					e.gpuSampling = enabled
+					// Some fixtures contain projection rows without tokenizer
+					// entries. Compare the raw model choices before detokenizing.
+					ctx := context.Background()
+					e.resetPrefix()
+					scores, err := e.advance(ctx, e.tok.Encode(r.Prompt), true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					draw, pick := e.decodingSampler(r, nil)
+					ids := []int{draw(scores)}
+					for len(ids) < r.MaxTokens {
+						last := ids[len(ids)-1]
+						var next int
+						if pick != nil {
+							next, err = pick(ctx, last)
+						} else {
+							scores, err = e.advance(ctx, []int{last}, false)
+							if err == nil {
+								next = draw(scores)
+							}
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						if next < 0 {
+							t.Fatal("invalid sampled token")
+						}
+						ids = append(ids, next)
+					}
+					return ids
+				}
+				want := run(false)
+				for range 2 {
+					if got := run(true); !slices.Equal(got, want) {
+						t.Fatalf("sample %+v: %v vs host %v", r, got, want)
+					}
+				}
+			}
+		})
 	}
 }

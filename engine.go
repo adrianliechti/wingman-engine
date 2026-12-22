@@ -29,6 +29,7 @@ import (
 
 type Options struct {
 	MTP                bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
+	GPUSampling        bool   // select greedy and top-k (up to 128) decode tokens on CUDA or Metal
 	DFlash2            string // directory containing the paired Muse assistant
 	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal
 	DraftTokens        int    // maximum speculative tokens per verification, 0 for model default
@@ -113,11 +114,15 @@ type Engine struct {
 	run           graph.Executor
 	draftTokens   int
 	draftTree     bool
+	gpuSampling   bool
 	window, slots int
 }
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.GPUSampling && opts.Backend != "cuda" && opts.Backend != "metal" {
+		return nil, errors.New("GPU sampling requires a CUDA or Metal backend")
+	}
 	if opts.SessionCacheBytes < 0 || opts.SessionDiskBytes < 0 {
 		return nil, errors.New("session cache size must be non-negative")
 	}
@@ -257,6 +262,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
 	e.sessions.budget = opts.SessionCacheBytes
+	e.gpuSampling = opts.GPUSampling
 	e.checkpoints, e.interval = max(1, opts.Checkpoints), opts.CheckpointInterval
 	if opts.SessionDiskBytes > 0 && c.Jina == "" {
 		e.disk, err = openSessionDisk(dir, opts)
@@ -565,7 +571,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		if budget < maxTokens {
 			final.Finish = ContextLimit
 		}
-		draw := e.newSampler(r, constraint)
+		draw, deviceDraw := e.decodingSampler(r, constraint)
 		var input []int
 		pending := ""
 		recipient := e.recipient(r, thinking)
@@ -591,6 +597,8 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			switch {
 			case final.OutputTokens == 0:
 				id = draw(scores)
+			case deviceDraw != nil:
+				id, err = deviceDraw(ctx, input[0])
 			case len(verified) > 0:
 				id, verified = verified[0], verified[1:]
 			case speculate && budget-final.OutputTokens >= 2:

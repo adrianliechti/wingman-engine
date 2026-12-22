@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/sampling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
 )
@@ -50,11 +51,19 @@ func (b *Executor) Propose(ctx context.Context, prefix []int, token, n int) ([]i
 	b.draftOps[len(b.draftOps)-1].groups = C.uint(rows)
 	guesses := make([]int, n)
 	for i := range guesses {
-		scores, err := b.execute(ctx, b.draftOps, []int{token}, last+i, b.logits[:rows], false)
-		if err != nil {
-			return nil, err
+		if b.sampleWork != nil {
+			var err error
+			token, err = b.pick(ctx, b.draftOps, token, last+i, rows, false, graph.Sampling{TopK: 1})
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			scores, err := b.execute(ctx, b.draftOps, []int{token}, last+i, b.logits[:rows], false)
+			if err != nil {
+				return nil, err
+			}
+			token = sampling.Greedy(scores)
 		}
-		token = sampling.Greedy(scores)
 		if token < 0 {
 			return nil, errors.New("non-finite MTP logits")
 		}

@@ -618,6 +618,7 @@ func checkPredictors(t *testing.T, backend string) {
 
 			for _, bits := range []int{32, 4} {
 				opt := Options{Backend: backend, Bits: 4, Context: 512, KVBits: bits}
+				opt.GPUSampling = bits == 4 && (backend == "cuda" || backend == "metal")
 				open := func(draft bool) graph.Executor {
 					t.Helper()
 					o := opt

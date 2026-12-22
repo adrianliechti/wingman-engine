@@ -61,6 +61,7 @@ type Executor struct {
 	commands                 []C.wm_op
 	historyOps, minTail      int
 	logits                   []float32
+	sampleWork               buffer
 	tableSource              graph.Table
 	mapped                   []*checkpoint.Weight
 	ple                      buffer
@@ -116,6 +117,14 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		b.Close()
 		return nil, err
 	}
+	if opt.GPUSampling {
+		b.sampleWork = C.wm_buffer(device, nil, C.wm_sampling_bytes(C.size_t(len(b.logits))))
+		if b.sampleWork == nil {
+			b.Close()
+			return nil, errors.New("cannot allocate GPU sampling workspace")
+		}
+		b.buffers = append(b.buffers, b.sampleWork)
+	}
 	return b, nil
 }
 
@@ -139,6 +148,10 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 }
 
 func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool) ([]float32, error) {
+	return b.dispatch(ctx, commands, ids, pos, scores, target, nil)
+}
+
+func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool, pick *C.wm_sampling) ([]float32, error) {
 	var msg [C.WM_ERROR_SIZE]C.char
 	if err := b.growKV(ctx, pos+len(ids)); err != nil {
 		return nil, err
@@ -219,7 +232,12 @@ func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, p
 			next := ids[first : first+nextSize]
 			go func() { reads <- b.table.Fetch(b.lexical[:len(next)*width], next, pos+first) }()
 		}
-		rc := C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
+		var rc C.int
+		if pick != nil {
+			rc = C.wm_run_token(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, pick, b.sampleWork, &msg[0])
+		} else {
+			rc = C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
+		}
 		// Join even on cancellation or a GPU error. The next request
 		// and Close must have exclusive access to the table's history.
 		if prefetch {

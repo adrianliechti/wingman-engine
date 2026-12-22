@@ -61,3 +61,5 @@
 #include "residual/streams.inc"
 #include "residual/mistral.inc"
 #include "residual/inkling.inc"
+
+#include "sampling/select.inc"

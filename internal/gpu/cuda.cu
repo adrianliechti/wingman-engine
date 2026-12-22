@@ -317,8 +317,24 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
 }
 
 
+static float *wm_sample(cudaStream_t stream,const float *scores,wm_sampling p,void *work) {
+    uint *seen=(uint *)work;
+    uint tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    wm_choice *src=(wm_choice *)(seen+p.count), *dst=src+tiles*p.k;
+    float *result=(float *)(dst+tiles*p.k);
+    for (uint initial=1;;initial=0) {
+        wm_sampling_top<<<tiles,32,0,stream>>>(dst,scores,src,seen,p,initial);
+        std::swap(src,dst);
+        if (tiles==1) break;
+        p.count=tiles*p.k;
+        tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    }
+    wm_sampling_draw<<<1,32,0,stream>>>(result,src,p);
+    return result;
+}
+
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,
-           float *logits, size_t bytes, char *error) {
+           float *logits, size_t bytes, char *error,const wm_sampling *sample=nullptr,void *work=nullptr) {
     if (n<1 || (ids && n>WM_CUDA_MAX_BATCH)) {
         snprintf(error, WM_ERROR_SIZE, "CUDA batch of %d tokens is outside 1..%d", n, WM_CUDA_MAX_BATCH);
         return -1;
@@ -359,8 +375,14 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
         }
         rc=cudaGetLastError();
     }
-    if (logits && rc==cudaSuccess)
-        rc = cudaMemcpyAsync(logits, ops[count-1].out, bytes, cudaMemcpyDeviceToHost, stream);
+    if (logits && rc==cudaSuccess) {
+        const float *scores=(const float *)ops[count-1].out;
+        if (sample) {
+            scores=wm_sample(stream,scores,*sample,work);
+            rc=cudaGetLastError();
+        }
+        if (rc==cudaSuccess) rc=cudaMemcpyAsync(logits,scores,bytes,cudaMemcpyDeviceToHost,stream);
+    }
     cudaError_t sync = cudaStreamSynchronize(stream);
     if (rc==cudaSuccess) rc = sync;
     if (rc==cudaSuccess) return 0;
@@ -371,6 +393,11 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
 int wm_run(void *device,const wm_op *ops,int count,const int *ids,int n,int pos,
            float *logits,size_t bytes,char *error) {
     return wm_dispatch(device,nullptr,ops,count,ids,n,pos,logits,bytes,error);
+}
+
+int wm_run_token(void *device,const wm_op *ops,int count,const int *id,int pos,
+                 float *token,const wm_sampling *sample,void *work,char *error) {
+    return wm_dispatch(device,nullptr,ops,count,id,1,pos,token,sizeof(float),error,sample,work);
 }
 
 extern "C" int wm_verify_tree(void *device,const wm_op *ops,int count,const int *ids,int n,int pos,

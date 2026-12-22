@@ -177,6 +177,13 @@ int wm_write(void *device, void *buffer, const void *data, size_t bytes);
 // need the token staging buffer used by the text kernels.
 int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
            float *logits, size_t bytes, char *error);
+// A request shares one presence vector and two alternating shortlists.
+static inline size_t wm_sampling_bytes(size_t vocab) {
+    size_t tiles=(vocab+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    return vocab*sizeof(unsigned int)+2*tiles*WM_SAMPLE_K*sizeof(wm_choice)+sizeof(float);
+}
+int wm_run_token(void *device, const wm_op *ops, int count, const int *id, int pos,
+                 float *token, const wm_sampling *sample, void *work, char *error);
 int wm_verify_tree(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
                    const unsigned char *parent, float *logits, size_t bytes, char *error);
 int wm_keep_path(void *device, const wm_op *ops, int count, int pos, const unsigned char *path, int n);

@@ -34,3 +34,15 @@ typedef struct {
     unsigned int count;
     unsigned char depth[WM_TREE_ROWS], path[WM_TREE_ROWS][WM_TREE_ROWS];
 } wm_tree;
+
+// Sampling uses one warp per tile. Each pass keeps k entries per 256
+// candidates, so even the widest shortlist shrinks by at least half.
+#define WM_SAMPLE_WIDTH 256u
+#define WM_SAMPLE_K 128u
+typedef struct {
+    unsigned int count, k, previous, reset;
+    float scale, cap, penalty, temperature, topP, minP, uniform, remainder;
+} wm_sampling;
+typedef struct {
+    unsigned int rank, id;
+} wm_choice;

@@ -1239,6 +1239,8 @@ curl http://127.0.0.1:8080/v1/responses \
 
 The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
 
+For CUDA and Metal, `-gpu-sampling` (`Options.GPUSampling`) moves greedy selection and sampling with `1 <= TopK <= 128` onto the device after prefill. This includes the Qwen4 and Muse sampling presets, top-p and min-p filtering within the shortlist, and the presence penalty. The engine keeps the first draw on the host for prompt reuse. It also uses host selection for unrestricted sampling, larger shortlists, constrained replies and speculative verification. Built-in autoregressive predictors can select greedy proposals on the device. Device math can change a draw close to a cutoff, so the option defaults to off.
+
 ### Structured output
 
 Use `response_format` in Chat Completions or `text.format` in Responses. Both support `json_object` and `json_schema`. The engine checks each candidate token against the grammar before sampling.
