@@ -130,6 +130,11 @@ func checkVisionDevice(t *testing.T, backend string) {
 	t.Helper()
 	t.Setenv("WINGMAN_METAL_BATCH", "7")
 	e, dir := visionFixture(t)
+	checkVisualPrompts(t, backend, e, dir)
+}
+
+func checkVisualPrompts(t *testing.T, backend string, e *Engine, dir string) {
+	t.Helper()
 	s, err := checkpoint.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +147,7 @@ func checkVisionDevice(t *testing.T, backend string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer device.close()
+	defer device.Close()
 	red, blue := solid(color.RGBA{255, 0, 0, 255}), solid(color.RGBA{0, 0, 255, 255})
 	still := visionRequest(Part{Image: red}, Part{Text: "what?"})
 	video := visionRequest(Part{Video: []image.Image{red, blue, blue}}, Part{Text: "what?"})

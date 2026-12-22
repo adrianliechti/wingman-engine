@@ -8,7 +8,7 @@ import "github.com/adrianliechti/wingman-engine/internal/checkpoint"
 type Device interface {
 	Project(dst, x []float32, weight checkpoint.Visual, in, out int) error
 	Attention(q, k, v, prefixK, prefixV []float32, heads, kvHeads, dim int, causal bool) error
-	SwiGLU(dst, x []float32, gate, up, down checkpoint.Visual, hidden, intermediate int) error
+	Gated(dst, x []float32, gate, up, down checkpoint.Visual, hidden, intermediate int, gelu bool) error
 	GELU(dst, x, bias []float32, up, down checkpoint.Visual, hidden, intermediate int, approximate bool) error
 	Close()
 }

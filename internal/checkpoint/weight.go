@@ -40,6 +40,7 @@ type loadMode uint8
 const (
 	copyWeight loadMode = iota
 	preferMapping
+	cpuMapping
 	mappingOnly
 )
 
@@ -50,6 +51,13 @@ func (t Tensor) Load(bits int, cache string) (*Weight, error) {
 // LoadMapped shares packed cache pages with the OS for large matrices.
 func (t Tensor) LoadMapped(bits int, cache string) (*Weight, error) {
 	return t.load(bits, cache, preferMapping)
+}
+
+// LoadCPU also maps large source matrices. A CPU runner can then read
+// checkpoints larger than RAM without allocating a copy of every shard.
+// Unaligned source slices cannot back Metal's page-aligned buffers.
+func (t Tensor) LoadCPU(bits int, cache string) (*Weight, error) {
+	return t.load(bits, cache, cpuMapping)
 }
 
 // MapCached validates an existing pack for read-ahead. On a miss the
@@ -77,6 +85,9 @@ func (t Tensor) load(bits int, cache string, mode loadMode) (*Weight, error) {
 	defer f.Close()
 	src := io.NewSectionReader(f, t.Offset, t.Size)
 	if !t.Packed(bits) {
+		if mode == cpuMapping && len(t.Shape) > 1 && t.Size >= 1<<20 && w.mapSource(f, t.Offset, t.Size) {
+			return w, nil
+		}
 		w.Data = make([]byte, t.Size)
 		_, err = io.ReadFull(src, w.Data)
 		return w, err
@@ -123,7 +134,7 @@ func (t Tensor) load(bits int, cache string, mode loadMode) (*Weight, error) {
 		if err = w.writeCache(path); err != nil {
 			return nil, err
 		}
-		if mode == preferMapping {
+		if mode == preferMapping || mode == cpuMapping {
 			w.mapCache(path, size)
 		}
 	}

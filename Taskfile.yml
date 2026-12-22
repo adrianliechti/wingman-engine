@@ -11,14 +11,24 @@ vars:
   MODEL: '{{default (printf "%s/%s" .MODEL_ROOT (base .REPO)) .MODEL}}'
   BACKEND: '{{default (ternary "metal" "cuda" (eq OS "darwin")) .BACKEND}}'
   KV_BITS: '{{default "32" .KV_BITS}}'
-  BITS: '{{default "4" .BITS}}'
+  # An explicitly selected Jina repository also works with a local alias.
+  CHECKPOINT: '{{if hasPrefix "jinaai/" .REPO}}{{base .REPO}}{{else}}{{base .MODEL}}{{end}}'
+  SOURCE_ONLY: '{{or (hasPrefix "jina-embeddings-" .CHECKPOINT) (hasPrefix "jina-reranker-" .CHECKPOINT)}}'
+  BITS: '{{default (ternary "0" "4" (eq .SOURCE_ONLY "true")) .BITS}}'
   PROMPT: '{{default "What is the capital of Switzerland?" .PROMPT}}'
   LISTEN: '{{default "127.0.0.1:8080" .LISTEN}}'
-  NAME: '{{default (ternary "muse" (ternary "mistral" (ternary "inkling" "qwen" (contains "Inkling" .MODEL)) (contains "NemoChonk" .MODEL)) (contains "Muse-Glimmer" .MODEL)) .NAME}}'
+  DEFAULT_NAME: >-
+    {{- if or (hasPrefix "google/gemma-4-" .REPO) (hasPrefix "gemma-4-" .CHECKPOINT) (hasPrefix "jina-" .CHECKPOINT) -}}{{base .MODEL}}
+    {{- else if contains "Muse-Glimmer" .MODEL -}}muse
+    {{- else if contains "NemoChonk" .MODEL -}}mistral
+    {{- else if contains "Inkling" .MODEL -}}inkling
+    {{- else -}}qwen{{- end -}}
+  NAME: '{{default .DEFAULT_NAME .NAME}}'
 
 env:
   WM_HOME: '{{.WINGMAN_HOME}}'
   WM_REPO: '{{.REPO}}'
+  WM_CHECKPOINT: '{{.CHECKPOINT}}'
   WM_MODEL: '{{.MODEL}}'
   WM_MODEL_ROOT: '{{.MODEL_ROOT}}'
   WM_BACKEND: '{{.BACKEND}}'
@@ -55,11 +65,21 @@ tasks:
         fi
 
   run:
-    desc: Download once and stream an answer (override PROMPT, MODEL, BACKEND or BITS)
+    desc: Download once and run inference (pass model-specific flags after --)
     cmds:
       - task: prepare
       - task: gpu
-      - env {{.MODEL_ENV}} bin/wingman run -model "$WM_MODEL" -backend "$WM_BACKEND" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS" -context "$WM_CONTEXT" -prompt "$WM_PROMPT" {{.CLI_ARGS}}
+      - |
+        case "$WM_CHECKPOINT" in
+          jina-embeddings-*) set -- embed ;;
+          jina-reranker-*) set -- rerank ;;
+          jina-decision-*) set -- decide ;;
+          *) set -- run -prompt "$WM_PROMPT" ;;
+        esac
+        if [ "$1" = run ] || [ "$1" = decide ]; then
+          set -- "$@" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS"
+        fi
+        env {{.MODEL_ENV}} bin/wingman "$@" -model "$WM_MODEL" -backend "$WM_BACKEND" -bits "$WM_BITS" -context "$WM_CONTEXT" {{.CLI_ARGS}}
 
   server:
     desc: Download once and start the local Wingman OpenAI API
@@ -106,7 +126,7 @@ tasks:
     cmds:
       - go test ./...
       - sh testdata/task-paths.sh
-      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch)$' .
+      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch)$' . ./internal/gpu
       - cd server && go test ./...
 
   test-gpu:
@@ -115,7 +135,7 @@ tasks:
       - ./scripts/build.sh test "$WM_BACKEND"
 
   test-model:
-    desc: Check a known completion or generate a small test image
+    desc: Check the selected checkpoint with a known prompt or input
     env:
       WM_MTP: '{{default "0" .MTP}}'
       WM_ASSISTANT: '{{default "" .ASSISTANT}}'

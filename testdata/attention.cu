@@ -2,18 +2,20 @@
 // Compare compact attention to the dense, masked path including partial
 // groups of four, nonzero context offsets and in-place softmax.
 #include <cuda_runtime.h>
-#include "../native/gpu.h"
-#include "../native/kernels.metal"
-#include "../native/qwen4.metal"
-#include "../native/mistral.metal"
-#include "../native/inkling.metal"
-#include "../native/attention.cuh"
-#include "../native/flash.cuh"
-#include "../native/muse_flash.cuh"
-#include "../native/selector.cuh"
-#include "../native/prefill.cuh"
-#include "../native/tensor.cuh"
-#include "../native/index.cuh"
+#include "../internal/gpu/gpu.h"
+#include "../internal/kernels/portable.h"
+#include "../internal/kernels/attention/tree.cuh"
+#include "../internal/kernels/attention/prefill.cuh"
+#include "../internal/kernels/attention/compact.cuh"
+#include "../internal/kernels/attention/decode.cuh"
+#include "../internal/kernels/attention/window.cuh"
+#include "../internal/kernels/attention/softmax.cuh"
+#include "../internal/kernels/attention/flash.cuh"
+#include "../internal/kernels/attention/muse_flash.cuh"
+#include "../internal/kernels/attention/selector.cuh"
+#include "../internal/kernels/projection/prefill.cuh"
+#include "../internal/kernels/projection/tensor.cuh"
+#include "../internal/kernels/attention/index.cuh"
 #include <algorithm>
 #include <vector>
 #include <cstdio>
@@ -42,14 +44,14 @@ static void checkFlash(const float *want,const float *q,const float *k,const flo
                        const float *list,wm_params p,wm_relative rel={}) {
     if (CUDART_VERSION<12000) return;
     cudaFuncAttributes attr={};
-    check(cudaFuncGetAttributes(&attr,wm_flash<D,Index,Relative>));
+    check(cudaFuncGetAttributes(&attr,wm_attention_flash<D,Index,Relative>));
     if (attr.binaryVersion<80 || attr.ptxVersion<80) return;
     uint first=!Index && p.window && p.position+1>p.window ? p.position+1-p.window : 0;
     uint count=p.position+p.batch-first, heads=p.groups/p.headsPerKV, hidden=p.groups*D;
     auto data=alloc(count*heads*D), got=alloc(p.batch*hidden);
-    wm_flash_pack<D><<<dim3((count*(D/4)+255)/256,heads),256>>>((uint2 *)data,k,v,p,first,count);
+    wm_attention_flash_pack<D><<<dim3((count*(D/4)+255)/256,heads),256>>>((uint2 *)data,k,v,p,first,count);
     dim3 grid=Relative ? dim3((p.batch+31)/32,p.groups) : dim3((p.batch+3)/4,p.groups/8);
-    wm_flash<D,Index,Relative><<<grid,dim3(32,4)>>>(
+    wm_attention_flash<D,Index,Relative><<<grid,dim3(32,4)>>>(
         got,q,(const uint2 *)data,list,p,first,count,hidden,rel);
     check(cudaDeviceSynchronize());
     double sq=0,norm=0;
@@ -69,7 +71,7 @@ static void checkFlash(const float *want,const float *q,const float *k,const flo
     }
     if (D==128 && !Index && !Relative && p.headsPerKV==16) {
         auto grouped=alloc(p.batch*hidden);
-        wm_muse_prefill(nullptr,grouped,q,k,v,(uint2 *)data,p,first,count,hidden);
+        wm_launch_attention_muse_prefill(nullptr,grouped,q,k,v,(uint2 *)data,p,first,count,hidden);
         check(cudaDeviceSynchronize());
         for (uint i=0;i<p.batch*hidden;i++) {
             if (grouped[i]!=got[i]) {
@@ -106,9 +108,9 @@ static void inklingAttention() {
         wm_params norm=p,mix=p;
         norm.xStep=heads*16; norm.yStep=heads; norm.width=16; norm.stride=extent;
         mix.groups=mix.outStep=hidden; mix.xStep=pitch;
-        wm_cuda_scores<<<dim3((end+63)/64,heads,(n+31)/32),128>>>(scores,q,k,nullptr,p);
-        wm_ik_softmax<<<dim3(heads,n),32>>>(scores,rel,sink,(const uint *)proj,norm,nullptr);
-        wm_cuda_values<<<dim3(heads,(n+7)/8),32>>>(want,scores,v,mix);
+        wm_attention_score_prefill<<<dim3((end+63)/64,heads,(n+31)/32),128>>>(scores,q,k,nullptr,p);
+        wm_attention_inkling_softmax<<<dim3(heads,n),32>>>(scores,rel,sink,(const uint *)proj,norm,nullptr);
+        wm_attention_mix_prefill<<<dim3(heads,(n+7)/8),32>>>(want,scores,v,mix);
         checkFlash<128,0,true>(want,q,k,v,nullptr,p,{rel,sink,proj,extent});
         for (auto ptr : {q,k,v,rel,proj,sink,scores,want}) check(cudaFree(ptr));
     }
@@ -139,19 +141,19 @@ static void museTree() {
         rope.stride=0; rope.headsPerKV=5; rope.outStep=hidden; rope.theta=10000; rope.eps=1e-5;
         norm.xStep=mix.xStep=pitch;
         mix.groups=mix.outStep=hidden;
-        wm_tree_rope<<<dim3(heads,n),32>>>(rot,q,nullptr,rope,tree);
+        wm_attention_tree_rope<<<dim3(heads,n),32>>>(rot,q,nullptr,rope,tree);
         if (keys>2048)
-            wm_cuda_gqa_scores<true,true><<<dim3((keys+255)/256,heads/4,n),dim3(32,4)>>>(scores,rot,k,p,tree);
+            wm_attention_score_gqa<true,true><<<dim3((keys+255)/256,heads/4,n),dim3(32,4)>>>(scores,rot,k,p,tree);
         else
-            wm_cuda_gqa_scores<true><<<dim3((keys+511)/512,heads/4,n),dim3(32,4)>>>(scores,rot,k,p,tree);
+            wm_attention_score_gqa<true><<<dim3((keys+511)/512,heads/4,n),dim3(32,4)>>>(scores,rot,k,p,tree);
         if (keys>2048) {
-            wm_cuda_long_softmax<<<dim3(heads,n),keys>8192 ? 1024 : 512>>>(scores,scores,norm,tree);
-            wm_cuda_gqa_values<true,true><<<dim3(heads/4,n),dim3(32,8)>>>(out,scores,v,mix,tree);
+            wm_attention_softmax_long<<<dim3(heads,n),keys>8192 ? 1024 : 512>>>(scores,scores,norm,tree);
+            wm_attention_mix_decode_gqa<true,true><<<dim3(heads/4,n),dim3(32,8)>>>(out,scores,v,mix,tree);
         } else {
-            wm_tree_softmax<<<dim3(heads,n),32>>>(scores,scores,norm,tree);
-            wm_cuda_gqa_values<true><<<dim3(heads/4,n),dim3(32,8)>>>(out,scores,v,mix,tree);
+            wm_attention_tree_softmax<<<dim3(heads,n),32>>>(scores,scores,norm,tree);
+            wm_attention_mix_decode_gqa<true><<<dim3(heads/4,n),dim3(32,8)>>>(out,scores,v,mix,tree);
             auto fused=alloc(n*hidden);
-            wm_cuda_window<true><<<dim3(heads/4,n),dim3(32,8)>>>(fused,rot,k,v,p,hidden,tree);
+            wm_attention_window<true><<<dim3(heads/4,n),dim3(32,8)>>>(fused,rot,k,v,p,hidden,tree);
             check(cudaDeviceSynchronize());
             if (!std::equal(out,out+n*hidden,fused)) {
                 std::fprintf(stderr,"fused Muse tree attention differs at position %u\n",c.pos);
@@ -171,10 +173,10 @@ static void museTree() {
             }
             p.batch=rope.batch=norm.batch=mix.batch=1;
             p.position=rope.position=norm.position=mix.position=c.pos+depth;
-            wm_rope4<<<heads,32>>>(q1,q+t*hidden,nullptr,nullptr,rope,nullptr);
-            wm_score<<<keys*heads,32>>>(scores,q1,k1,nullptr,p,nullptr);
-            wm_softmax<<<heads,32>>>(scores,scores,nullptr,nullptr,norm,nullptr);
-            wm_cuda_decode_values<<<hidden/32,dim3(32,8)>>>(ref,scores,v1,mix);
+            wm_attention_rope<<<heads,32>>>(q1,q+t*hidden,nullptr,nullptr,rope,nullptr);
+            wm_attention_score<<<keys*heads,32>>>(scores,q1,k1,nullptr,p,nullptr);
+            wm_attention_softmax<<<heads,32>>>(scores,scores,nullptr,nullptr,norm,nullptr);
+            wm_attention_mix_decode<<<hidden/32,dim3(32,8)>>>(ref,scores,v1,mix);
             check(cudaDeviceSynchronize());
             if (!std::equal(q1,q1+hidden,rot+t*hidden) || !std::equal(ref,ref+hidden,out+t*hidden)) {
                 std::fprintf(stderr,"Muse tree attention differs at position %u, node %u\n",c.pos,t);
@@ -185,7 +187,7 @@ static void museTree() {
         wm_kept_rows kept={};
         kept.count=tree->depth[n-1]+1;
         std::copy_n(tree->path[n-1],kept.count,kept.row);
-        wm_tree_keep<<<1,256>>>((uint *)k,p,kept);
+        wm_attention_tree_keep<<<1,256>>>((uint *)k,p,kept);
         check(cudaDeviceSynchronize());
         for (int i=0;i<kept.count;i++) {
             uint off=((c.pos+i)%slots)*width;
@@ -219,20 +221,20 @@ static void museAttention() {
         wm_params norm=p,mix=p;
         norm.xStep=mix.xStep=pitch;
         mix.groups=mix.outStep=hidden;
-        wm_cuda_scores<<<dim3((limit+63)/64,heads,(n+31)/32),128>>>(scores,q,k,nullptr,p);
-        wm_cuda_softmax<8><<<dim3(heads,n),256>>>(scores,scores,norm);
-        wm_cuda_values<<<dim3(heads,(n+7)/8),32>>>(wide,scores,v,mix);
+        wm_attention_score_prefill<<<dim3((limit+63)/64,heads,(n+31)/32),128>>>(scores,q,k,nullptr,p);
+        wm_attention_softmax_block<8><<<dim3(heads,n),256>>>(scores,scores,norm);
+        wm_attention_mix_prefill<<<dim3(heads,(n+7)/8),32>>>(wide,scores,v,mix);
         checkFlash<128,0>(wide,q,k,v,nullptr,p);
         if (c.window) {
             // The FP32 path must preserve the calibrated model's
             // results, including short softmax rows and wrapped keys.
             uint keys=std::min(limit,c.window);
-            wm_cuda_gqa_scores<<<dim3((keys+511)/512,heads/4,n),dim3(32,4)>>>(scores,q,k,p);
-            if (keys>768) wm_cuda_softmax<8><<<dim3(heads,n),256>>>(scores,scores,norm);
-            else wm_softmax<<<dim3(heads,n),32>>>(scores,scores,nullptr,nullptr,norm,nullptr);
-            wm_cuda_gqa_values<<<dim3(heads/4,n),dim3(32,8)>>>(wide,scores,v,mix);
+            wm_attention_score_gqa<<<dim3((keys+511)/512,heads/4,n),dim3(32,4)>>>(scores,q,k,p);
+            if (keys>768) wm_attention_softmax_block<8><<<dim3(heads,n),256>>>(scores,scores,norm);
+            else wm_attention_softmax<<<dim3(heads,n),32>>>(scores,scores,nullptr,nullptr,norm,nullptr);
+            wm_attention_mix_decode_gqa<<<dim3(heads/4,n),dim3(32,8)>>>(wide,scores,v,mix);
             auto fused=alloc(n*hidden);
-            wm_cuda_window<<<dim3(heads/4,n),dim3(32,8)>>>(fused,q,k,v,p,hidden);
+            wm_attention_window<<<dim3(heads/4,n),dim3(32,8)>>>(fused,q,k,v,p,hidden);
             check(cudaDeviceSynchronize());
             for (uint i=0;i<n*hidden;i++) {
                 if (fused[i]!=wide[i]) {
@@ -280,8 +282,8 @@ static void longSoftmax() {
         p.xStep=p.outStep=count*heads;
         auto scores=alloc(p.xStep,true), ref=alloc(p.outStep);
         scores[count-1]=14.f;
-        wm_softmax<<<heads,32>>>(ref,scores,nullptr,nullptr,p,nullptr);
-        wm_cuda_long_softmax<<<heads,count>8192 ? 1024 : 512>>>(scores,scores,p,nullptr);
+        wm_attention_softmax<<<heads,32>>>(ref,scores,nullptr,nullptr,p,nullptr);
+        wm_attention_softmax_long<<<heads,count>8192 ? 1024 : 512>>>(scores,scores,p,nullptr);
         check(cudaDeviceSynchronize());
         for (uint i=0;i<p.outStep;i++) if (ref[i]!=scores[i]) {
             std::fprintf(stderr,"softmax count=%u index=%u got=%g want=%g\n",count,i,scores[i],ref[i]);
@@ -305,8 +307,8 @@ static void groupedScores() {
     for (uint bits : {0u,8u,4u}) for (uint pos : {0u,503u,2037u,4091u}) {
         p.position=pos; p.kvBits=bits;
         uint keys=pos+batch<window ? pos+batch : window;
-        wm_score<<<dim3(keys*heads,batch),32>>>(ref,q,k,nullptr,p,nullptr);
-        wm_cuda_gqa_scores<<<dim3((keys+511)/512,heads/4,batch),dim3(32,4)>>>(scores,q,k,p);
+        wm_attention_score<<<dim3(keys*heads,batch),32>>>(ref,q,k,nullptr,p,nullptr);
+        wm_attention_score_gqa<<<dim3((keys+511)/512,heads/4,batch),dim3(32,4)>>>(scores,q,k,p);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<batch;t++) {
             uint count=pos+t+1<window ? pos+t+1 : window;
@@ -340,11 +342,11 @@ static void selectedKeys() {
         wm_params p={};
         p.position=pos; p.batch=batch; p.stride=top;
         p.xStep=512; p.wStep=p.headsPerKV=4; p.width=128; p.outStep=limit;
-        wm_m_index<<<dim3(pos+batch,batch),32>>>(baseline,iq,ik,reinterpret_cast<const uint *>(iw),p,nullptr);
-        wm_cuda_index<false><<<dim3((pos+batch+7)/8,(batch+3)/4),dim3(32,8)>>>(ref,iq,ik,iw,p);
+        wm_attention_mistral_index<<<dim3(pos+batch,batch),32>>>(baseline,iq,ik,reinterpret_cast<const uint *>(iw),p,nullptr);
+        wm_attention_index_warp<false><<<dim3((pos+batch+7)/8,(batch+3)/4),dim3(32,8)>>>(ref,iq,ik,iw,p);
         p.xStep=limit; p.outStep=top;
-        wm_m_select<<<dim3(1,batch),32>>>(expected,ranks,nullptr,nullptr,p,nullptr);
-        wm_cuda_select<false><<<batch,256>>>(list,ranks,p);
+        wm_attention_mistral_select<<<dim3(1,batch),32>>>(expected,ranks,nullptr,nullptr,p,nullptr);
+        wm_attention_select_radix<false><<<batch,256>>>(list,ranks,p);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<batch;t++) {
             uint n=pos+t+1;
@@ -372,19 +374,19 @@ static void selectedKeys() {
         p.indexed=WM_SELECTED_KEYS; p.xStep=heads*width; p.outStep=heads*top; p.wStep=top;
         wm_params params=p;
         auto indices=reinterpret_cast<const uint *>(list);
-        wm_score<<<dim3(heads*top,batch),32>>>(ref,q,k,indices,p,nullptr);
-        wm_cuda_selected_scores<true><<<dim3(top/64,heads/8,batch),dim3(32,2)>>>(scores,q,k,list,top,p);
+        wm_attention_score<<<dim3(heads*top,batch),32>>>(ref,q,k,indices,p,nullptr);
+        wm_attention_score_selected<true><<<dim3(top/64,heads/8,batch),dim3(32,2)>>>(scores,q,k,list,top,p);
         p.xStep=p.outStep;
-        wm_softmax<<<dim3(heads,batch),32>>>(ref,ref,nullptr,nullptr,p,nullptr);
-        wm_cuda_softmax<8><<<dim3(heads,batch),256>>>(scores,scores,p);
+        wm_attention_softmax<<<dim3(heads,batch),32>>>(ref,ref,nullptr,nullptr,p,nullptr);
+        wm_attention_softmax_block<8><<<dim3(heads,batch),256>>>(scores,scores,p);
         p.outStep=p.groups=heads*width;
-        wm_mix<<<dim3(p.groups,batch),32>>>(want,ref,v,indices,p,nullptr);
+        wm_attention_mix<<<dim3(p.groups,batch),32>>>(want,ref,v,indices,p,nullptr);
         checkFlash<256,WM_SELECTED_KEYS>(want,q,k,v,list,params);
         for (bool decode : {false,true}) {
             if (decode) {
-                wm_cuda_decode_values<WM_SELECTED_KEYS><<<dim3(p.groups/32,batch),dim3(32,8)>>>(mixed,ref,v,p,list);
+                wm_attention_mix_decode<WM_SELECTED_KEYS><<<dim3(p.groups/32,batch),dim3(32,8)>>>(mixed,ref,v,p,list);
             } else {
-                wm_cuda_selected_values<true><<<dim3(heads/8,batch),dim3(32,2)>>>(mixed,scores,v,list,top,p);
+                wm_attention_mix_selected<true><<<dim3(heads/8,batch),dim3(32,2)>>>(mixed,scores,v,list,top,p);
             }
             check(cudaDeviceSynchronize());
             for (uint i=0;i<batch*heads*width;i++) {
@@ -411,8 +413,8 @@ static void selectedBlocks() {
         p.position=pos; p.batch=batch; p.stride=WM_QWEN_BUDGET/4;
         p.headsPerKV=4; p.width=128; p.xStep=512; p.outStep=groups;
         uint count=(pos+batch)/4;
-        wm_index_score<<<dim3(count,batch),32>>>(a,q,k,nullptr,p,nullptr);
-        wm_cuda_index<true><<<dim3((count+7)/8,(batch+3)/4),dim3(32,8)>>>(b,q,k,nullptr,p);
+        wm_attention_index_score<<<dim3(count,batch),32>>>(a,q,k,nullptr,p,nullptr);
+        wm_attention_index_warp<true><<<dim3((count+7)/8,(batch+3)/4),dim3(32,8)>>>(b,q,k,nullptr,p);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<batch;t++) {
             uint n=(pos+t+1)/4;
@@ -426,9 +428,9 @@ static void selectedBlocks() {
             }
         }
         p.xStep=groups; p.outStep=slots;
-        wm_select_blocks<<<dim3(1,batch),32>>>(ref,b,nullptr,nullptr,p,nullptr);
-        wm_cuda_select<true><<<batch,256>>>(mask,b,p);
-        wm_cuda_select<true,true><<<batch,256>>>(a,b,p);
+        wm_attention_select_blocks<<<dim3(1,batch),32>>>(ref,b,nullptr,nullptr,p,nullptr);
+        wm_attention_select_radix<true><<<batch,256>>>(mask,b,p);
+        wm_attention_select_radix<true,true><<<batch,256>>>(a,b,p);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<batch;t++) {
             uint rank=0;
@@ -451,7 +453,7 @@ static void selectedBlocks() {
 template<bool Blocks>
 static void matrixSelection() {
     cudaFuncAttributes attr;
-    check(cudaFuncGetAttributes(&attr,wm_index_matrix<Blocks>));
+    check(cudaFuncGetAttributes(&attr,wm_attention_index_matrix<Blocks>));
     if (attr.binaryVersion<80 || attr.ptxVersion<80) return;
     // One full group of 32 query tiles and one short group.
     constexpr uint batch=264, limit=WM_FUSED_LIMIT, ratio=Blocks ? 4 : 1;
@@ -470,11 +472,11 @@ static void matrixSelection() {
         wm_params select=p;
         select.xStep=groups; select.outStep=pitch;
         uint n=(pos+batch)/ratio;
-        wm_cuda_index<Blocks><<<dim3((n+7)/8,batch/4),dim3(32,8)>>>(scores,q,k,w,p);
-        wm_cuda_select<Blocks,true><<<batch,256>>>(reference,scores,select);
+        wm_attention_index_warp<Blocks><<<dim3((n+7)/8,batch/4),dim3(32,8)>>>(scores,q,k,w,p);
+        wm_attention_select_radix<Blocks,true><<<batch,256>>>(reference,scores,select);
         check(cudaMemset(scores,0,batch*groups*sizeof(float)));
         const uint2 *cutoffs=wm_index_prompt<Blocks>(nullptr,scores,q,k,w,p,n,(uint *)scratch,24<<20);
-        wm_cuda_select<Blocks,true><<<batch,256>>>(list,scores,select,cutoffs);
+        wm_attention_select_radix<Blocks,true><<<batch,256>>>(list,scores,select,cutoffs);
         check(cudaDeviceSynchronize());
         // The all-zero query ties every candidate and must exceed the
         // shared shortlist. Other rows should exercise the fast path.
@@ -513,8 +515,8 @@ static void matrixSelection() {
         p.batch=rows; p.position=keys-rows; p.stride=4; p.outStep=keys; p.wStep=4;
         auto packed=reinterpret_cast<uint4 *>(scratch);
         auto bounds=scratch+(rows*4+keys)*128;
-        wm_index_pack<<<256,dim3(32,8)>>>(packed,bounds,q,k,rows*4,keys);
-        wm_index_matrix<false><<<dim3(1,2),dim3(32,4)>>>(scores,packed,packed+rows*4*32,w,p);
+        wm_attention_index_pack<<<256,dim3(32,8)>>>(packed,bounds,q,k,rows*4,keys);
+        wm_attention_index_matrix<false><<<dim3(1,2),dim3(32,4)>>>(scores,packed,packed+rows*4*32,w,p);
         check(cudaDeviceSynchronize());
         for (uint t=0;t<rows;t++) for (uint i=0;i<=p.position+t;i++) {
             volatile float v[4];
@@ -545,7 +547,7 @@ static float *blockCache(uint rows,uint stride) {
     for (uint pos=0;pos<rows;pos+=32768) {
         p.position=pos;
         p.batch=std::min(rows-pos,32768u);
-        wm_pack_kv<<<dim3(stride/32,p.batch),32>>>(packed,data+pos*stride,nullptr,nullptr,p,nullptr);
+        wm_kv_pack<<<dim3(stride/32,p.batch),32>>>(packed,data+pos*stride,nullptr,nullptr,p,nullptr);
     }
     check(cudaFree(data));
     return packed;
@@ -578,7 +580,7 @@ static int compactAttention() {
         s.xStep=heads*width; s.outStep=heads*maxKeys; s.wStep=groups;
         s.stride=kv; s.headsPerKV=8; s.indexed=WM_BLOCK_MASK; s.kvBits=Bits;
         wm_op score={};
-        score.kind=SCORE;
+        score.kind=ATTENTION_SCORE;
         score.groups=heads;
         score.params=s;
         s=wm_batch(&score,pos,batch);
@@ -590,17 +592,17 @@ static int compactAttention() {
         norm.xStep=mix.xStep=s.outStep;
         mix.groups=mix.outStep=heads*width;
         dim3 rows(heads,batch), tiles(heads/8,batch);
-        wm_cuda_scores<<<dim3((pos+batch+63)/64,heads,(batch+31)/32),128>>>(x,q,k,mask,s);
+        wm_attention_score_prefill<<<dim3((pos+batch+63)/64,heads,(batch+31)/32),128>>>(x,q,k,mask,s);
         // The tiled reference holds at most 32 values per thread.
         if (pos+batch<=8192)
-            wm_cuda_softmax<32><<<rows,256>>>(x,x,norm);
+            wm_attention_softmax_block<32><<<rows,256>>>(x,x,norm);
         else
-            wm_softmax<<<rows,32>>>(x,x,nullptr,nullptr,norm,nullptr);
-        wm_cuda_values<<<dim3(mix.groups/128,(batch+7)/8),32>>>(dense,x,v,mix);
+            wm_attention_softmax<<<rows,32>>>(x,x,nullptr,nullptr,norm,nullptr);
+        wm_attention_mix_prefill<<<dim3(mix.groups/128,(batch+7)/8),32>>>(dense,x,v,mix);
         s.outStep=norm.xStep=norm.outStep=mix.xStep=compactWidth;
-        wm_cuda_selected_scores<false,Bits><<<dim3(33,heads/8,batch),dim3(32,2)>>>(compact,q,k,list,groups,s);
-        wm_cuda_softmax<9,true><<<rows,256>>>(compact,compact,norm,list,groups);
-        wm_cuda_selected_values<false,Bits><<<tiles,dim3(32,2)>>>(sparse,compact,v,list,groups,mix);
+        wm_attention_score_selected<false,Bits><<<dim3(33,heads/8,batch),dim3(32,2)>>>(compact,q,k,list,groups,s);
+        wm_attention_softmax_block<9,true><<<rows,256>>>(compact,compact,norm,list,groups);
+        wm_attention_mix_selected<false,Bits><<<tiles,dim3(32,2)>>>(sparse,compact,v,list,groups,mix);
         check(cudaDeviceSynchronize());
         for (uint i=0;i<batch*heads*width;i++) {
             if (sparse[i]!=dense[i]) {
@@ -614,13 +616,13 @@ static int compactAttention() {
         constexpr uint n=4;
         dim3 decode(heads,n), channels(mix.groups/32,n);
         s.outStep=norm.xStep=norm.outStep=mix.xStep=heads*(pos+n);
-        wm_score<<<dim3(s.outStep,n),32>>>(x,q,k,(const uint *)mask,s,nullptr);
-        wm_softmax<<<decode,32>>>(x,x,nullptr,nullptr,norm,nullptr);
-        wm_cuda_decode_values<<<channels,dim3(32,8)>>>(dense,x,v,mix);
+        wm_attention_score<<<dim3(s.outStep,n),32>>>(x,q,k,(const uint *)mask,s,nullptr);
+        wm_attention_softmax<<<decode,32>>>(x,x,nullptr,nullptr,norm,nullptr);
+        wm_attention_mix_decode<<<channels,dim3(32,8)>>>(dense,x,v,mix);
         s.outStep=norm.xStep=norm.outStep=mix.xStep=compactWidth;
-        wm_cuda_block_scores<Bits><<<dim3(513,heads/8,n),dim3(32,4)>>>(compact,q,k,list,s);
-        wm_cuda_softmax<9,true><<<decode,256>>>(compact,compact,norm,list,groups);
-        wm_cuda_decode_values<WM_COMPACT_BLOCKS><<<channels,dim3(32,8)>>>(sparse,compact,v,mix,list);
+        wm_attention_score_blocks<Bits><<<dim3(513,heads/8,n),dim3(32,4)>>>(compact,q,k,list,s);
+        wm_attention_softmax_block<9,true><<<decode,256>>>(compact,compact,norm,list,groups);
+        wm_attention_mix_decode<WM_COMPACT_BLOCKS><<<channels,dim3(32,8)>>>(sparse,compact,v,mix,list);
         check(cudaDeviceSynchronize());
         for (uint i=0;i<n*heads*width;i++) {
             if (sparse[i]!=dense[i]) {

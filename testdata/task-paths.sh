@@ -22,3 +22,47 @@ WINGMAN_HOME="$tmp/unused" WINGMAN_MODELS="$shared" inspect
 inspect WINGMAN_HOME="$tmp/unused" WINGMAN_MODELS="$shared"
 WINGMAN_HOME="$tmp/unused" inspect WINGMAN_HOME="$app" MODEL="$name"
 WINGMAN_MODELS="$tmp/unused" inspect WINGMAN_MODELS="$shared" MODEL="$name"
+
+# Exercise the run command and the downloader without building over a
+# developer's CLI or contacting Hugging Face.
+unset BITS WM_BITS CHECKPOINT WM_CHECKPOINT SOURCE_ONLY
+mkdir "$tmp/bin" "$tmp/scripts"
+cp Taskfile.yml "$tmp/"
+cp scripts/download-model.sh "$tmp/scripts/"
+cd "$tmp"
+printf '#!/bin/sh\nexit 0\n' >scripts/build.sh
+cat >bin/wingman <<'EOF'
+#!/bin/sh
+printf '%s %s' "$1" "$WM_BITS"
+EOF
+chmod +x scripts/build.sh bin/wingman
+run_alias() {
+    task --silent run "REPO=$1" "MODEL=$app/models/$name" BACKEND=cpu
+}
+test "$(run_alias jinaai/jina-embeddings-v5.1-omni-small)" = 'embed 0'
+test "$(run_alias jinaai/jina-reranker-v3.5)" = 'rerank 0'
+test "$(run_alias jinaai/jina-decision-v1)" = 'decide 4'
+test "$(run_alias google/gemma-4-26B-A4B-it)" = 'run 4'
+
+# Simulate a partial transfer of a nested adapter followed by a resume.
+cat >bin/curl <<'EOF'
+#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+if [ ! -s "$2" ]; then
+    printf a >"$2"
+    exit 18
+fi
+test "$(cat "$2")" = a
+printf bc >>"$2"
+EOF
+chmod +x bin/curl
+path=adapters/retrieval/adapter_model.safetensors
+echo "3 $path ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >scripts/jina-embeddings-files.txt
+repo=jinaai/jina-embeddings-v5.1-omni-small
+PATH="$tmp/bin:$PATH" scripts/download-model.sh "$repo" "$shared/omni" >"$tmp/download.log" 2>&1 || {
+    cat "$tmp/download.log" >&2
+    exit 1
+}
+test "$(cat "$shared/omni/$path")" = abc
+VERIFY=1 scripts/download-model.sh "$repo" "$shared/omni" >/dev/null

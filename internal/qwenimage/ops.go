@@ -6,6 +6,8 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/dense"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/attention"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
 )
 
 // Stream parameters through one scratch buffer. Even the two BF16 towers
@@ -53,7 +55,7 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 	}
 	if w.Device != nil {
 		out := make([]float32, len(x))
-		w.err = w.Device.SwiGLU(out, x, b.gate.weight, b.up.weight, b.down.weight, b.gate.in, b.gate.out)
+		w.err = w.Device.Gated(out, x, b.gate.weight, b.up.weight, b.down.weight, b.gate.in, b.gate.out, false)
 		return out
 	}
 	gate := w.project(b.gate, x)
@@ -67,45 +69,6 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 		}
 	})
 	return w.project(b.down, gate)
-}
-
-func residual(x, y, gate []float32) {
-	if len(gate) == 0 {
-		for i, v := range y {
-			x[i] += v
-		}
-		return
-	}
-	dense.Parallel(len(y)/len(gate), len(gate), func(i int) {
-		row := x[i*len(gate):]
-		for j, v := range y[i*len(gate):][:len(gate)] {
-			row[j] += v * gate[j]
-		}
-	})
-}
-
-// norm writes either RMSNorm or mean-centered LayerNorm. gain holds the
-// effective scale and may already include the diffusion timestep modulation.
-func norm(out, x, gain []float32, epsilon float32, center bool) {
-	h := len(gain)
-	dense.Parallel(len(x)/h, h, func(i int) {
-		row := x[i*h:][:h]
-		var mean, sum float32
-		if center {
-			for _, v := range row {
-				mean += v
-			}
-			mean /= float32(h)
-		}
-		for _, v := range row {
-			sum += (v - mean) * (v - mean)
-		}
-		inv := float32(1 / math.Sqrt(max(float64(sum/float32(h)+epsilon), 1e-30)))
-		dst := out[i*h:][:h]
-		for j, v := range row {
-			dst[j] = (v - mean) * inv * gain[j]
-		}
-	})
 }
 
 type rotation struct{ cos, sin float32 }
@@ -153,8 +116,8 @@ func (w *workspace) attention(b block, x []float32, rot []rotation, prefix kv, c
 		eps = w.dit.Epsilon
 	}
 	d := b.qNorm.Count
-	norm(q, q, w.read(b.qNorm), eps, false)
-	norm(k, k, w.read(b.kNorm), eps, false)
+	normalization.Image(q, q, w.read(b.qNorm), eps, false)
+	normalization.Image(k, k, w.read(b.kNorm), eps, false)
 	rotate(q, d, rot, dit)
 	rotate(k, d, rot, dit)
 	if w.err != nil {
@@ -185,7 +148,7 @@ func (w *workspace) attention(b block, x []float32, rot []rotation, prefix kv, c
 				vt[j*n+i] = val
 			}
 		}
-		dense.Attention(w.ctx, qh, kh, vt, d, causal)
+		attention.Single(w.ctx, qh, kh, vt, d, causal)
 		for i := range rows {
 			copy(q[(i*heads+head)*d:][:d], qh[i*d:])
 		}

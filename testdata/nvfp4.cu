@@ -1,8 +1,8 @@
 // Compile with the SM12x target used by scripts/build.sh.
 // Compare native FP4 MMA with scalar E2M1 dots for the exact same inputs.
-#include "../native/params.h"
-#include "../native/kernels.metal"
-#include "../native/nvfp4.cuh"
+#include "../internal/kernels/common/params.h"
+#include "../internal/kernels/portable.h"
+#include "../internal/kernels/projection/nvfp4.cuh"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -49,17 +49,17 @@ int main() {
         int n=trial.n;
         wm_params p={};
         p.elements=rows*width; p.batch=n; p.xStep=p.width=width; p.outStep=rows;
-        wm_cuda_pack_fp4<<<dim3((width+511)/512,n),128>>>((uint*)a,x,(uint*)w,p);
+        wm_projection_pack_fp4<<<dim3((width+511)/512,n),128>>>((uint*)a,x,(uint*)w,p);
         if (trial.verify)
-            wm_cuda_nv_dot<4><<<dim3(rows/4,(n+3)/4),dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
+            wm_projection_nvfp4_dot<4><<<dim3(rows/4,(n+3)/4),dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
         else if (n==1)
-            wm_cuda_nv_dot<1><<<rows/4,dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
+            wm_projection_nvfp4_dot<1><<<rows/4,dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
         else if (n<=8)
-            wm_cuda_nvfp4<1><<<rows/64,dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
+            wm_projection_dense_nvfp4<1><<<rows/64,dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
         else if (n>=48)
-            wm_cuda_nv_tile<<<dim3((n+63)/64,rows/128),256>>>(out,(uint*)a,(uint*)w,p);
+            wm_projection_nvfp4_tile<<<dim3((n+63)/64,rows/128),256>>>(out,(uint*)a,(uint*)w,p);
         else
-            wm_cuda_nvfp4<4><<<dim3(rows/64,(n+31)/32),dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
+            wm_projection_dense_nvfp4<4><<<dim3(rows/64,(n+31)/32),dim3(32,4)>>>(out,(uint*)a,(uint*)w,p);
         check(cudaDeviceSynchronize());
         if (n>40 && unpack(a,midpoint+1,n*width)*global[1]!=-2.8125f) {
             std::fprintf(stderr,"calibrated midpoint changed\n");

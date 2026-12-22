@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/adrianliechti/wingman-engine/internal/graph"
 )
 
 // Compare retries, edited replies, incremental prompts and eviction against
@@ -80,7 +82,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 			t.Fatalf("ring logit %d = %f, want %f", i, got[i], v)
 		}
 	}
-	if e.cfg.Muse == nil {
+	if e.cfg.Muse == nil && e.cfg.Gemma == nil {
 		return
 	}
 	// Fill the spare slots, then overwrite the first key needed to
@@ -121,12 +123,12 @@ func TestPrefix(t *testing.T) {
 }
 
 type windowProbe struct {
-	runner
+	graph.Executor
 	failSave, failRestore bool
 	saves, restores       int
 }
 
-func (p *windowProbe) windowCheckpoint(save bool) bool {
+func (p *windowProbe) WindowCheckpoint(save bool) bool {
 	if save {
 		p.saves++
 		return !p.failSave

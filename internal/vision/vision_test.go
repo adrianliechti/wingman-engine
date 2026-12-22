@@ -10,6 +10,29 @@ import (
 	"testing"
 )
 
+func TestByteImageResize(t *testing.T) {
+	// Torchvision bicubic antialiasing on byte inputs, including overshoot
+	// at a sharp edge and rounding between horizontal and vertical passes.
+	src := image.NewGray(image.Rect(0, 0, 3, 2))
+	copy(src.Pix, []byte{0, 241, 32, 131, 254, 13})
+	for _, encoder := range []Encoder{{kind: Qwen, omni: true}, {kind: Gemma}} {
+		for _, tc := range []struct {
+			w, h int
+			want []byte
+		}{
+			{5, 4, []byte{0, 86, 240, 117, 17, 25, 113, 244, 113, 13, 97, 166, 251, 106, 3, 133, 193, 255, 102, 0}},
+			{2, 1, []byte{139, 109}},
+		} {
+			pixels := encoder.pixels(src, tc.w, tc.h)
+			for i, want := range tc.want {
+				if got := (pixels[3*i] + 1) * 127.5; math.Abs(float64(got)-float64(want)) > 0.0001 {
+					t.Errorf("%s %dx%d pixel %d: got %g want %d", encoder.kind, tc.w, tc.h, i, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestTemporalLayouts(t *testing.T) {
 	solid := func(c color.RGBA) image.Image {
 		src := image.NewRGBA(image.Rect(11, 21, 13, 23))
@@ -34,7 +57,7 @@ func TestGridAndPadding(t *testing.T) {
 		p, width, height, x, y int
 	}{
 		{Inkling, 20, 41, 39, 2, 1}, {Muse, 14, 112, 56, 4, 2}, {Qwen, 16, 128, 128, 8, 8},
-		{Mistral, 14, 3080, 1540, 55, 28},
+		{Mistral, 14, 3080, 1540, 55, 28}, {Gemma, 16, 112, 160, 14, 20},
 	} {
 		e := Encoder{kind: tc.kind, patch: tc.p}
 		src := image.NewGray(image.Rect(0, 0, tc.width, tc.height))
@@ -47,6 +70,27 @@ func TestGridAndPadding(t *testing.T) {
 			if p[0] != -1 || p[40*3] != -1 || p[41*3] >= -1 || p[39*80*3] >= -1 {
 				t.Fatal("expected padding on bottom and right")
 			}
+		}
+	}
+}
+
+func TestVideoGrid(t *testing.T) {
+	// Processor outputs for exact pooling boundaries, odd clip lengths,
+	// narrow frames and clips larger than the total pixel budget.
+	for _, tc := range []struct {
+		kind          string
+		w, h, n, x, y int
+	}{
+		{Gemma, 112, 160, 1, 7, 10},
+		{Qwen, 96, 144, 5, 3, 4},
+		{Qwen, 16, 164, 12, 1, 10},
+		{Qwen, 1920, 1080, 31, 36, 20},
+	} {
+		e := Encoder{kind: tc.kind, patch: 16, omni: tc.kind == Qwen}
+		src := image.NewGray(image.Rect(0, 0, tc.w, tc.h))
+		f, err := e.VideoFrame(src, src, tc.n)
+		if err != nil || f.Width != tc.x || f.Height != tc.y {
+			t.Errorf("%v got %dx%d: %v", tc, f.Width, f.Height, err)
 		}
 	}
 }

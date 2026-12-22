@@ -4,9 +4,13 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"image"
 	"strings"
 )
+
+// ErrInvalidRequest identifies caller input that cannot be used by the model.
+var ErrInvalidRequest = errors.New("invalid request")
 
 // Message uses ToolCalls for assistant invocations and Name for tool results.
 type Message struct {

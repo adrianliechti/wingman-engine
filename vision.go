@@ -73,14 +73,22 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 			}
 			if e.cfg.Q4 != nil {
 				add("<|vision_start|>")
-			} else {
+			} else if e.cfg.Muse != nil {
 				add("<|vid_start|>")
 			}
 		} else {
 			frames = []image.Image{part.Image}
 		}
-		for i := 0; i < len(frames); i += 2 {
-			j := min(i+1, len(frames)-1)
+		temporal, count := 2, len(frames)
+		if e.cfg.Gemma != nil {
+			temporal = 1
+			count = min(count, 32)
+		}
+		for index := 0; index < count; index += temporal {
+			// Gemma samples up to 32 uniformly spaced frames. Retain
+			// their original indexes for the mm:ss prompt timestamps.
+			i := index * len(frames) / count
+			j := min(i+temporal-1, len(frames)-1)
 			f, problem := e.vision.Frame(frames[i], frames[j], video)
 			if problem != nil {
 				return nil, problem
@@ -91,6 +99,19 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 			var token int
 			stride := f.Width
 			switch {
+			case e.cfg.Gemma != nil:
+				if video {
+					seconds := int(float64(i) / fps)
+					stamp := fmt.Sprintf("%02d:%02d ", seconds/60, seconds%60)
+					if i > 0 {
+						stamp = " " + stamp
+					}
+					ids = append(ids, e.tok.Encode(stamp)...)
+					token = marker("<|video|>")
+				} else {
+					token = marker("<|image|>")
+				}
+				add("<|image>")
 			case e.cfg.Q4 != nil:
 				if video {
 					ids = append(ids, e.tok.Encode(fmt.Sprintf("<%.1f seconds>", float64(i+j)/(2*fps)))...)
@@ -136,6 +157,8 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 			}
 			if e.cfg.Q4 != nil {
 				add("<|vision_end|>")
+			} else if e.cfg.Gemma != nil {
+				add("<image|>")
 			}
 			if err != nil {
 				return nil, err
@@ -144,7 +167,7 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 		if video {
 			if e.cfg.Q4 != nil {
 				add("<|vision_end|>")
-			} else {
+			} else if e.cfg.Muse != nil {
 				add("<|vid_end|>")
 			}
 		} else if e.cfg.Muse != nil {
@@ -186,11 +209,6 @@ func (m mediaPrompt) key(ctx context.Context) ([32]byte, error) {
 	return key, nil
 }
 
-type mediaInput struct {
-	rows      map[int][]float32
-	positions [][3]uint32
-}
-
 // Qwen interleaves temporal, height and width rotary pairs. Text resumes
 // after the larger grid dimension. KV addresses remain ordinary token offsets.
 func (m mediaPrompt) positions(limit int) [][3]uint32 {
@@ -229,33 +247,34 @@ func (e *Engine) bindMedia(ctx context.Context, m mediaPrompt, shared int) (func
 	}
 	var device vision.Device
 	if gpu, ok := e.run.(interface {
-		visionDevice(context.Context) vision.Device
+		VisionDevice(context.Context) vision.Device
 	}); ok && len(frames) > 0 {
-		device = gpu.visionDevice(ctx)
+		device = gpu.VisionDevice(ctx)
 		defer device.Close()
 	}
 	embeddings, err := e.vision.EncodeWithDevice(ctx, frames, device)
 	if err != nil {
 		return nil, err
 	}
-	input := mediaInput{rows: make(map[int][]float32)}
+	rows := make(map[int][]float32)
+	var positions [][3]uint32
 	for i, s := range spans {
 		data := embeddings[i]
 		for y := range s.Height {
 			for x := range s.Width {
-				input.rows[s.start+y*s.stride+x] = data[:e.cfg.Hidden]
+				rows[s.start+y*s.stride+x] = data[:e.cfg.Hidden]
 				data = data[e.cfg.Hidden:]
 			}
 		}
 	}
 	if e.cfg.Q4 != nil {
-		input.positions = m.positions(e.limit)
+		positions = m.positions(e.limit)
 	}
 	run, ok := e.run.(interface {
-		bindMedia(mediaInput) (func(), error)
+		BindMedia(map[int][]float32, [][3]uint32) (func(), error)
 	})
 	if !ok {
 		return nil, errors.New("backend does not support vision")
 	}
-	return run.bindMedia(input)
+	return run.BindMedia(rows, positions)
 }

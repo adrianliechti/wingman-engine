@@ -1,13 +1,15 @@
 # Wingman Engine
 
-Go text and image generation from raw Hugging Face safetensors. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
+Go inference from raw Hugging Face safetensors. Generate text and images, embed multimodal inputs, rerank passages and score decisions. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
 
-[Supported models](#supported-models) · [Setup](#setup) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
+[Supported models](#supported-models) · [Setup](#setup) · [Gemma 4](#gemma-4) · [Jina](#jina) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
 
 ## Supported models
 
 | Model | Text weights | Source download | Tested device |
 | --- | --- | ---: | --- |
+| Gemma 4 26B A4B ([instruction](https://huggingface.co/google/gemma-4-26B-A4B-it), [base](https://huggingface.co/google/gemma-4-26B-A4B)) | 4-bit, 8-bit or source precision, routed experts | 51.64 GB each | MacBook Air M4 and DGX Spark |
+| Gemma 4 31B ([instruction](https://huggingface.co/google/gemma-4-31B-it), [base](https://huggingface.co/google/gemma-4-31B)) | 4-bit, 8-bit or source precision, dense | 62.58 GB each | MacBook Air M4 and DGX Spark |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) | Pack locally to 4 or 8 bits, or keep source precision | 113.66 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Muse Glimmer 1.5 30B INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | Original fractional INT4, higher-precision activations | 16.05 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Original E2M1 weights with E4M3 block scales | 17.43 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
@@ -15,7 +17,7 @@ Go text and image generation from raw Hugging Face safetensors. The core module 
 | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c) | Original NVFP4 and MXFP8 experts, BF16 dense weights | 20.19 GB including DSpark | DGX Spark |
 | [Tiny Qwen4 fixture](internal/testmodel/write.go) | Deterministic chat reply of `OK` | Generated offline | `task demo` |
 
-The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. Video generation and audio are unsupported.
+The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Gemma 4, Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. The [Jina models](#jina) have separate inference methods for embeddings, reranking and decisions.
 
 On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. The Qwen4, Mistral 5 and Inkling snapshots include a predictor. Each Muse variant has a separate DFlash-2 assistant. The CPU reference supports ordinary decoding.
 
@@ -30,6 +32,75 @@ task demo
 bin/wingman models-dir
 bin/wingman weights-dir
 ```
+
+### Gemma 4
+
+Use an instruction checkpoint (`-it`) for chat, thinking, function calls, images and video. For plain completion with a base checkpoint, pass `-raw` or use `Request.Prompt` in Go. The base tokenizer adds the beginning-of-sequence token. The instruction tokenizer leaves that to the chat template.
+
+```sh
+task run REPO=google/gemma-4-26B-A4B-it BACKEND=metal PROMPT='What is in this picture?' -- -image photo.png
+task run REPO=google/gemma-4-31B-it BACKEND=cuda PROMPT='What is 17 times 19?' -- -thinking -max-tokens 256
+task run REPO=google/gemma-4-26B-A4B BACKEND=cpu PROMPT='The capital of Italy is Rome. The capital of France is' -- -raw
+task server REPO=google/gemma-4-31B-it NAME=gemma BACKEND=metal
+```
+
+Both sizes support `BITS=0` (source), `BITS=8` and the default `BITS=4`. Allow about 15.8 GB for the 26B 4-bit decoder or 19.2 GB for the 31B decoder, plus the KV cache, workspace and any vision weights. Use `task inspect REPO=...` for estimates and reduce `CONTEXT` or set `KV_BITS=8` or `4` on memory-constrained devices.
+
+The 26B mixture of experts supports independent `EXPERT_BITS` and `EXPERT_GROUP_SIZE` settings. For example, `BITS=8 EXPERT_BITS=4` keeps the dense matrices at 8 bits and packs the routed experts at 4 bits. The 31B model is dense. Quantization can change the next token even with greedy decoding. Use `BITS=0` when comparing outputs with the original checkpoint.
+
+### Jina
+
+Each model runs on `cpu`, `metal` and `cuda`. The links below include Jina's model cards and license terms. The download script preserves the task adapters under `adapters/`. All preprocessing, model execution and scoring run locally.
+
+| Checkpoint | Download | CLI | Go method | HTTP POST |
+| --- | ---: | --- | --- | --- |
+| [jina-embeddings-v5.1-omni-small](https://huggingface.co/jinaai/jina-embeddings-v5.1-omni-small) | 4.28 GB | `embed` | `Embed` | `/v1/embeddings` |
+| [jina-reranker-v3.5](https://huggingface.co/jinaai/jina-reranker-v3.5) | 1.21 GB | `rerank` | `Rerank` | `/v1/rerank` |
+| [jina-decision-v1](https://huggingface.co/jinaai/jina-decision-v1) | 51.65 GB | `decide` | `Decide` | `/v1/decisions` |
+
+`task run` selects the command from the snapshot name. For a custom directory, pass both `REPO=jinaai/...` and `MODEL=/path/to/snapshot`, or use the corresponding `bin/wingman` subcommand with `-model /path/to/snapshot`. Embeddings and reranking use source weights (`Options.Bits = 0`). Decision uses the Gemma 4 26B backbone with a dedicated scoring head and accepts the same weight and KV settings.
+
+```sh
+task run REPO=jinaai/jina-embeddings-v5.1-omni-small BACKEND=metal -- \
+  -input 'Where is Bern?' -prompt-name query -dimensions 256
+bin/wingman embed -backend metal -input 'Swiss cities' -image bern.png -fuse
+bin/wingman embed -backend metal -video tour.mp4 -audio guide.wav
+bin/wingman embed -backend metal -pdf guide.pdf
+task run REPO=jinaai/jina-reranker-v3.5 BACKEND=cpu -- \
+  -query 'Where is Bern?' -document 'Bern is in Switzerland.' -document 'Paris is in France.' -top-n 1
+```
+
+Each `-input`, `-image`, `-video`, `-audio` or `-pdf` produces one vector. Add `-fuse` to embed the ordered inputs together. Select `-task retrieval` (default), `classification`, `clustering` or `text-matching`. Use `-prompt-name query` for searches and `document` (default) for indexed content and non-retrieval tasks. The engine takes the requested prefix of the 1,024-dimensional vector before L2 normalization. It truncates text-only prompts at the context limit (default 32,768 tokens) and rejects oversize media prompts.
+
+The CLI uses FFmpeg (`ffprobe` and `ffmpeg`) to select up to 32 uniformly spaced frames from a local video and `ffmpeg` to decode audio. To include a video's soundtrack, pass the same file to `-video` and `-audio` with `-fuse`. PDF input uses Poppler's `pdftoppm` to render each page at 150 dpi. The pages share one context and produce a single embedding.
+
+The Go and HTTP APIs use every supplied frame, up to 600. Set `FPS` to their sample rate. Omni assumes 24 fps if you omit it. Supply mono 16 kHz audio as `[]float32` (321 to 480,000 samples, up to 30 seconds). A single `EmbeddingInput` can hold text, image, video and audio in that order. Use `EmbeddingInput.Parts` for a different order or multiple images such as rendered pages.
+
+The reranker scores passages together in groups of up to 125. It truncates the query at 1,024 tokens and each passage at 8,192 tokens. Results include the original text and zero-based document indices. Relevance scores are cosine similarities and can be negative. Use `-instruction` for additional guidance and `-return-embeddings` to include the selected document vectors.
+
+For long text inputs on CUDA, set `WINGMAN_CUDA_FP16=1` to enable fused attention for embeddings and reranking. This path uses FP16 operands and FP32 accumulation on supported Tensor Cores. These DGX Spark measurements include model loading and one CLI request per run.
+
+| Workload | Default | `WINGMAN_CUDA_FP16=1` | Difference from default |
+| --- | ---: | ---: | --- |
+| Omni classification, 32,768 tokens | 249.9 s | 23.7 s | Largest absolute change across 1,024 components was 0.000030 |
+| Rerank 16 passages, 131,584 tokens across two blocks | 1,494.0 s | 106.5 s | Identical ordering, all scores within 0.000344 |
+
+Decision accepts a JSON file via `-input` or reads standard input. Use `choice` for named options, `noul` for a yes/no probability and `score` for the expected zero-based index of an ordered scale. Each question is evaluated separately against the shared state.
+
+```sh
+task run REPO=jinaai/jina-decision-v1 BACKEND=metal -- -input - <<'JSON'
+{
+  "state": "The latest deploy failed. Customers cannot publish.",
+  "questions": {
+    "team": {"type":"choice","instructions":"Who should help?","criteria":{"billing":"Charges and refunds","support":"Technical failures"}},
+    "blocked": {"type":"noul","instructions":"Is the customer blocked?"},
+    "severity": {"type":"score","instructions":"Rate the impact.","criteria":["none","minor","major","critical"]}
+  }
+}
+JSON
+```
+
+Use `task verify REPO=jinaai/jina-reranker-v3.5` to check a download and `task test-model REPO=jinaai/jina-reranker-v3.5 BACKEND=cpu` to check inference. Substitute any checkpoint above. See [Jina HTTP requests](#jina-http-requests) for server examples.
 
 ### Text to image
 
@@ -86,13 +157,15 @@ Run `bin/wingman inspect -model NAME` to check the `Image` and `Video` fields fo
 
 | Checkpoint | Image input | Video input |
 | --- | --- | --- |
+| Gemma 4 26B A4B and 31B | Yes, up to 280 visual tokens | Yes, up to 70 tokens per frame |
+| Jina embeddings v5.1 Omni Small | Yes | Yes |
 | Qwen4-35B-A3B | Yes, up to 1,024 visual tokens | Yes |
 | Muse Glimmer INT4 and NVFP4 | Yes, up to 4,096 visual tokens | Yes |
 | Mistral 5 Nano Preview | Yes, up to 1,540 pixels per side after resizing | No |
 | Inkling-2-Mini | Yes, padded to a 40-pixel grid | No |
 | Tiny demo | No | No |
 
-Pass local files in the order they should appear before the question. The CLI accepts PNG, JPEG and GIF (first frame) with `-image`. Only `-video` needs FFmpeg on the path. It samples at two frames per second and fits each frame into 672 × 672 pixels. Use chat mode for media.
+Pass local files in the order they should appear before the question. The CLI accepts PNG, JPEG and GIF (first frame) with `-image`. For chat, `-video` uses FFmpeg to sample at two frames per second and fit each frame into 672 × 672 pixels. Gemma 4 selects up to 32 evenly spaced frames. [Jina embeddings](#jina) use a separate sampling procedure.
 
 ```sh
 bin/wingman run -backend metal -image screenshot.png -prompt 'Read the error message.'
@@ -113,7 +186,7 @@ req := engine.Request{
 }
 ```
 
-`FPS` describes the supplied frames and defaults to 2. Qwen4 and Muse encode pairs of frames, repeat an odd final frame and insert timestamps. Each pair costs up to 256 visual tokens plus delimiters and time. A clip can have up to 600 sampled frames. The CLI limits all decoded attachments together to about 134 million pixels. Choose a context large enough for the visual tokens, text and reply. A prompt that fills the context fails before the encoder runs.
+For generation, `Part.FPS` describes the supplied frames and defaults to 2. [Jina embeddings](#jina) default to 24 fps when the sample rate is missing. Qwen4 and Muse encode pairs of frames, repeat an odd final frame and insert timestamps. Each pair costs up to 256 visual tokens plus delimiters and time. A clip can have up to 600 sampled frames. The CLI limits all decoded attachments together to about 134 million pixels. Choose a context large enough for the visual tokens, text and reply. A prompt that fills the context fails before the encoder runs.
 
 The OpenAI server accepts still images via `image_url` in Chat Completions and `input_image` in Responses. Use a base64 data URL such as `data:image/png;base64,...` within the server's 4 MiB request limit. Use the CLI or Go API for video.
 
@@ -297,7 +370,7 @@ task server REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4 NAME=muse \
   -- -dflash2 Muse-Glimmer-1.5-30B-NVFP4-assistant -draft-tree -draft-tokens 3
 ```
 
-On a Spark build with `CUDA_ARCH=sm_121a`, add **both** `WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1` for faster NVFP4 prefill. The [projection dispatcher](native/dispatch_projection.cuh) uses native FP4 Tensor Cores for calibrated feed-forward projections in prompt batches of at least 64 tokens. Other wide projections and fused attention can use FP16 operands with FP32 accumulation. Decode and verification keep higher-precision activations. This can change the answer. Check agreement with `task bench-activations MODEL=Muse-Glimmer-1.5-30B-NVFP4 BACKEND=cuda`.
+On a Spark build with `CUDA_ARCH=sm_121a`, add **both** `WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1` for faster NVFP4 prefill. The [projection dispatcher](internal/kernels/projection/dispatch.cuh) uses native FP4 Tensor Cores for calibrated feed-forward projections in prompt batches of at least 64 tokens. Other wide projections and fused attention can use FP16 operands with FP32 accumulation. Decode and verification keep higher-precision activations. This can change the answer. Check agreement with `task bench-activations MODEL=Muse-Glimmer-1.5-30B-NVFP4 BACKEND=cuda`.
 
 With only `WINGMAN_CUDA_FP4=1`, calibrated layers also use FP4 inputs during decode and verification, and attention keeps its FP32 reductions. At 16,384 input tokens on the Spark, this mode processed 427 tokens/s. The default processed 919 and the combination processed 1,422 in single runs. The [coding replay](#coding-agent-comparison) also measures time spent generating the answer.
 
@@ -335,7 +408,7 @@ WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1 task server REPO=thinkingmachines/Inkling
   -- -mtp -draft-tokens 1
 ```
 
-One DSpark guess reduced the exchange from 48.75 to 41.06 seconds with the same reply. FP16 enables fused attention. The [native kernels](native/inkling_fp4.cuh) use NVFP4 or MXFP8 expert inputs to match each layer on chunks of at least 512 tokens. Shorter chunks, verification and decoding keep higher-precision expert inputs. Both switches use the same weights. See the [speed](#current-prefill-and-decode-throughput) and [precision](#cuda-activation-precision) measurements.
+One DSpark guess reduced the exchange from 48.75 to 41.06 seconds with the same reply. FP16 enables fused attention. The [native kernels](internal/kernels/experts/inkling_fp4.cuh) use NVFP4 or MXFP8 expert inputs to match each layer on chunks of at least 512 tokens. Shorter chunks, verification and decoding keep higher-precision expert inputs. Both switches use the same weights. See the [speed](#current-prefill-and-decode-throughput) and [precision](#cuda-activation-precision) measurements.
 
 Wingman explicitly selects effort `0` for interactive use. In the agent, `--effort high` selects the [upstream template’s default](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/chat_template.jinja) of `0.9`. Both settings can produce private reasoning before the first visible text. The output budget includes those tokens. The one-word test took 50 output tokens on the Spark.
 
@@ -349,6 +422,7 @@ Greedy decoding is the default. Use `-model-sampling` on the CLI or server, or s
 
 | Model | Temperature | Top p | Top k | Min p | Presence penalty |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| [Gemma 4](https://huggingface.co/google/gemma-4-31B-it/blob/main/generation_config.json) | 1 | 0.95 | 64 | 0 | 0 |
 | [Qwen4, reasoning off](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices) | 0.7 | 0.80 | 20 | 0 | 1.5 |
 | [Qwen4, reasoning enabled](https://unsloth.ai/docs/models/qwen4) | 1 | 0.95 | 20 | 0 | 0 |
 | [Muse Glimmer, both formats](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/generation_config.json) | 1 | 0.95 | 64 | 0 | 0 |
@@ -366,6 +440,7 @@ For chat, `-reasoning-effort` or `Request.ReasoningEffort` overrides `-thinking`
 
 | Model | Off | Minimal | Low | Medium | High | Xhigh / max |
 | --- | --- | --- | --- | --- | --- | --- |
+| Gemma 4 instruction models | off | on | on | on | on | on |
 | Qwen4 | off | low | low | high | high | xhigh |
 | Muse Glimmer | 8, direct reply | 8 | 8 | 32 | 256 | 512 |
 | Mistral 5 Nano | low, no forced reasoning prefix | low | low | high | high | max |
@@ -449,7 +524,7 @@ Set `REPO` to download another model. Use `MODEL=alias` to name the snapshot in 
 task download REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4 MODEL=/data/wingman/models/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-**Qwen4 weight precision** uses the same source files for each setting in the table. For Muse, Mistral and Inkling, `BITS=4` and `BITS=0` keep the shipped weights. Only Mistral and Qwen4 accept `BITS=8`.
+**Qwen4 weight precision** uses the same source files for each setting in the table. For Muse, Mistral and Inkling, `BITS=4` and `BITS=0` keep the shipped weights. Mistral, Qwen4, Gemma 4 and Jina Decision accept `BITS=8`.
 
 | Task setting | Model weights | Suggested use |
 | --- | ---: | --- |
@@ -536,6 +611,8 @@ task bench PREFILL=32 DECODE=8 BACKEND=cpu # shorter CPU check
 
 | Device | Checkpoint | Prefill 128 | Prefill 512 | Prefill 2,048 | Decode at 512 |
 | --- | --- | ---: | ---: | ---: | ---: |
+| DGX Spark | Gemma 4 26B A4B IT 4-bit | 997.58 | 2,061.98 | 1,860.11 | 37.31 |
+| DGX Spark | Gemma 4 31B IT 4-bit | 291.17 | 343.31 | 308.58 | 8.08 |
 | DGX Spark | Qwen4 4-bit | 840.24 | 1,646.49 | 1,907.17 | 43.94 |
 | DGX Spark | Qwen4 4-bit, expert groups of 64 | 874.42 | 1,693.79 | 1,935.18 | 44.53 |
 | DGX Spark | Qwen4 4-bit, FP16 prefill | 960.87 | 1,939.15 | 2,395.77 | 44.71 |
@@ -605,7 +682,7 @@ The same snapshot supports several memory and speed trade-offs. The table combin
 
 For a full 128K window on the Air, the larger groups freed enough memory to finish the [full-window test](#full-window-test-on-metal). On the Spark they made little difference to speed. Keep the default groups of 32 when memory allows. They preserved more of the source model’s top predictions on this passage.
 
-On CUDA, `WINGMAN_CUDA_FP16=1` uses FP16 operands in packed Qwen4 projections for wide prefill batches of at least 48 tokens. It also enables [fused attention](native/flash.cuh) from 32 tokens per batch. Both paths require FP32 KV. Accumulation stays in FP32. It reuses the same weight cache. The default uses two BF16 planes for these projections. FP16 can change the generated text, including when decoding greedily. For this passage, `BITS=8 EXPERT_BITS=4` with FP16 prefill balanced speed and agreement on the Spark.
+On CUDA, `WINGMAN_CUDA_FP16=1` uses FP16 operands in packed Qwen4 projections for wide prefill batches of at least 48 tokens. It also enables [fused attention](internal/kernels/attention/flash.cuh) from 32 tokens per batch. Both paths require FP32 KV. Accumulation stays in FP32. It reuses the same weight cache. The default uses two BF16 planes for these projections. FP16 can change the generated text, including when decoding greedily. For this passage, `BITS=8 EXPERT_BITS=4` with FP16 prefill balanced speed and agreement on the Spark.
 
 The full comparison needs room for the source model in memory and both packed caches on disk. On the 32 GB Mac, run individual 4/4 or 8/4 tests.
 
@@ -650,7 +727,7 @@ WINGMAN_CUDA_FP16=1 task bench-weights MODEL="$model" PREFILL=2048 DECODE=256
 | Inkling-2-Mini | NVFP4 / MXFP8 | 62/64 | 0.003685 | 2.645661 | 2.657615 |
 | Inkling-2-Mini | FP16 + NVFP4 / MXFP8 | 60/64 | 0.003052 | 2.645661 | 2.632119 |
 
-For Muse INT4, `WINGMAN_CUDA_MUSE_INT24=1` enables [integer tensor-core projections](native/muse_int24.cuh) for decode and verification on SM80 and newer. Each group of 256 activations gets one scale. Three INT8 products reconstruct the signed 24-bit dot product with FP32 accumulation. This keeps the downloaded INT4 weights, their scales and offsets, and the large prompt kernels unchanged. Rounding can still change an answer. Compare ordinary and assisted decoding with the same setting.
+For Muse INT4, `WINGMAN_CUDA_MUSE_INT24=1` enables [integer tensor-core projections](internal/kernels/projection/muse_int24.cuh) for decode and verification on SM80 and newer. Each group of 256 activations gets one scale. Three INT8 products reconstruct the signed 24-bit dot product with FP32 accumulation. This keeps the downloaded INT4 weights, their scales and offsets, and the large prompt kernels unchanged. Rounding can still change an answer. Compare ordinary and assisted decoding with the same setting.
 
 Run with `CUDA_ARCH=sm_121a` on the Spark. The task tries the applicable modes automatically. Use `PREFILL`, `DECODE` and `WM_INPUT` to change the lengths or supply your own text.
 
@@ -810,7 +887,7 @@ WINGMAN_CUDA_MUSE_INT24=1 task bench-ds4 MODEL="$model" ASSISTANT="$model-assist
 
 #### Mistral 5 Nano
 
-The [sparse indexer](native/selector.cuh) retains all causal keys in memory and selects 2,048 per query. On Spark, the optimized implementation matched the reference selector’s top token on 32 teacher-forced predictions at prompt lengths from 2,045 to 8,192. The two computations use different reduction orders, so their logits can differ slightly.
+The [sparse indexer](internal/kernels/attention/selector.cuh) retains all causal keys in memory and selects 2,048 per query. On Spark, the optimized implementation matched the reference selector’s top token on 32 teacher-forced predictions at prompt lengths from 2,045 to 8,192. The two computations use different reduction orders, so their logits can differ slightly.
 
 | Device and mode | 128 | 512 | 2,048 | 8,192 | 16,384 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -935,7 +1012,7 @@ WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1 task bench-intervals MODEL=Inkling-2-Mini
 
 #### Qwen4 prefill with packed KV on the Spark
 
-The earlier CUDA implementation scored every visible key with INT8 or INT4 KV and masked out unselected blocks afterward. The first [compact kernels](native/attention.cuh) read just the selected keys and values for eligible Qwen4 prompt batches. At 128K, changing this path increased INT8 KV prefill throughput by **6.30×** with the same weights and cache precision. The [newer measurements](#sparse-attention-on-both-gpus) include compact decode and verification.
+The earlier CUDA implementation scored every visible key with INT8 or INT4 KV and masked out unselected blocks afterward. The first [compact kernels](internal/kernels/attention/compact.cuh) read just the selected keys and values for eligible Qwen4 prompt batches. At 128K, changing this path increased INT8 KV prefill throughput by **6.30×** with the same weights and cache precision. The [newer measurements](#sparse-attention-on-both-gpus) include compact decode and verification.
 
 Each row is a single request for **130,944 input tokens** from *I promessi sposi* and **128 greedy decode steps**. We used INT4 weights with 64-value expert groups, the default CUDA batch limit of 2,048 and no MTP. These rates cover the entire prompt and exclude loading. The original INT8 run overlapped a CPU build for part of the test. The GPU ran one benchmark at a time.
 
@@ -959,7 +1036,7 @@ WINGMAN_CUDA_FP16=1 task bench-intervals BACKEND=cuda EXPERT_GROUP_SIZE=64 KV_BI
 
 ### Sparse attention on both GPUs
 
-The Spark's biggest gain in **decode** came from carrying an ordered list of selected blocks all the way through softmax and value mixing. A 128K Qwen4 step visits 2,048 selected keys and at most three keys from the unfinished block. The old decode step still traversed the full history. For **prefill**, computing the selection scores on Tensor Cores made the largest difference with FP32 KV. The [selector](native/index.cuh) recomputes near-cutoff scores with the original FP32 reduction before resolving ties.
+The Spark's biggest gain in **decode** came from carrying an ordered list of selected blocks all the way through softmax and value mixing. A 128K Qwen4 step visits 2,048 selected keys and at most three keys from the unfinished block. The old decode step still traversed the full history. For **prefill**, computing the selection scores on Tensor Cores made the largest difference with FP32 KV. The [selector](internal/kernels/attention/index.cuh) recomputes near-cutoff scores with the original FP32 reduction before resolving ties.
 
 The same 130,944-token input and 128 greedy steps as above ran once per configuration. Qwen4 used INT4 with 64-value expert groups. Mistral used INT8 dense weights and the original MXFP4 experts. We set `WINGMAN_CUDA_FP16=1` on the Spark. The FP16 projections and fused attention require FP32 KV. The table isolates two changes. The additional measurements below include later kernel tuning. All rates are in tokens/s.
 
@@ -970,7 +1047,7 @@ The same 130,944-token input and 128 greedy steps as above ran once per configur
 | Qwen4 INT4 | 1,165 | 1,342 | 1,564 | 13.07 | 40.28 |
 | Mistral 5 Nano FP32 | 910 | Already indexed by position | 1,136 | 23.10 | 22.91 |
 
-Splitting the [Qwen4 residual update](native/scan.cuh) across four thread blocks for short batches raised FP32 KV decode further to **43.89 tokens/s** at 128K. Prefill was 2,096 tokens/s. At 16K, two runs with the separate decode kernel measured 47.27 and 47.88 tokens/s with a 43.57 tokens/s control between them.
+Splitting the [Qwen4 residual update](internal/kernels/residual/streams.cuh) across four thread blocks for short batches raised FP32 KV decode further to **43.89 tokens/s** at 128K. Prefill was 2,096 tokens/s. At 16K, two runs with the separate decode kernel measured 47.27 and 47.88 tokens/s with a 43.57 tokens/s control between them.
 
 At 256K, the index keys can outgrow the Spark's L2 cache. Scheduling adjacent queries to share each tile of 64 keys reduced GPU time in the index matrix kernel from 14.98 to 5.20 seconds across 1,270 launches in two Nsight Systems profiles. With FP32 KV, overall prefill rose from 1,617 to 1,702 tokens/s for 262,016 input tokens. Decode measured 40.48 and 40.11 tokens/s.
 
@@ -986,21 +1063,21 @@ Mistral on Metal also benefited from reusing each selected key and value across 
 
 #### Reducing work before the first tool call
 
-Only the final prompt batch needs logits. The [GPU runner](gpu_native.go) now ends earlier batches at the last operation that changes the model's history. The [graph](internal/graph/cache.go) keeps keys, values and recurrent state. It can skip an assistant's ring buffer only when later rows in the same pass will overwrite every slot before the next proposal. This extends [Basalt’s Muse optimization](https://github.com/jesdga95/basalt/pull/3687) to other model graphs. Verification and draft generation still run in full.
+Only the final prompt batch needs logits. The [GPU runner](internal/gpu/executor.go) now ends earlier batches at the last operation that changes the model's history. The [graph](internal/graph/cache.go) keeps keys, values and recurrent state. It can skip an assistant's ring buffer only when later rows in the same pass will overwrite every slot before the next proposal. This extends [Basalt’s Muse optimization](https://github.com/jesdga95/basalt/pull/3687) to other model graphs. Verification and draft generation still run in full.
 
-Qwen4 and Mistral skip index queries while all keys fit in the attention budget. They still produce the keys for later rows, following [ds4’s dense prefix change](https://github.com/antirez/ds4/pull/1468). Both backends also process independent groups in Qwen4's [pooling and lexical convolution](native/qwen4.metal) in parallel.
+Qwen4 and Mistral skip index queries while all keys fit in the attention budget. They still produce the keys for later rows, following [ds4’s dense prefix change](https://github.com/antirez/ds4/pull/1468). Both backends also process independent groups in Qwen4's [pooling](internal/kernels/attention/pool.inc) and [lexical convolution](internal/kernels/convolution/causal.inc) in parallel.
 
-On Metal, [packed attention](native/prefill.metal) reuses scales and codes across key fragments. The [recurrent kernel](native/decode.metal) advances two state columns together. The mixer combines four residual streams while the projection results are still in threadgroup memory.
+On Metal, [packed attention](internal/kernels/attention/prefill.metal) reuses scales and codes across key fragments. The [recurrent kernel](internal/kernels/recurrent/delta.metal) advances two state columns together. The mixer combines four residual streams while the projection results are still in threadgroup memory.
 
 Muse Glimmer's Metal prompt kernels share a 128-token projection tile for INT4 and NVFP4. For long attention rows, 512 threads compute exponentials while the original 32 lanes sum them in order. The value kernel splits the 128 channels between SIMD groups. Both full prompts and slices use these kernels when the buffer layout permits.
 
 Muse’s feed-forward layers use the same input for two large projections. Metal computes corresponding gate and up rows together and passes the activated values directly to the down projection. CUDA combines gating and input packing when the down projection uses FP16. Both round after the FP32 gate calculation. Calibrated CUDA FP4 projections keep their own input scaling.
 
-Both [Metal](native/selector.metal) and [CUDA](native/index.cuh) group the four indexer heads for each query in one lane. This avoids exchanging partial sums across lanes. We tested [Basalt’s distributed reduction](https://github.com/jesdga95/basalt/pull/3688) and then adapted its [Mistral scoring layout](https://github.com/jesdga95/basalt/pull/3373) to Wingman's own matrix formats.
+Both [Metal](internal/kernels/attention/selector.metal) and [CUDA](internal/kernels/attention/index.cuh) group the four indexer heads for each query in one lane. This avoids exchanging partial sums across lanes. We tested [Basalt’s distributed reduction](https://github.com/jesdga95/basalt/pull/3688) and then adapted its [Mistral scoring layout](https://github.com/jesdga95/basalt/pull/3373) to Wingman's own matrix formats.
 
-On the Spark, the selector reuses exact scores near the cutoff and falls back to a full selection pass for wide ties. [Compact softmax](native/attention.cuh) uses warp ballots to find each lane's values in the original summation order. [Grouped INT4 experts](native/route_bf.cuh) share input tiles across warps. Large Qwen4 batches also compute the next four gates while the normalized residual is still in shared memory.
+On the Spark, the selector reuses exact scores near the cutoff and falls back to a full selection pass for wide ties. [Compact softmax](internal/kernels/attention/softmax.cuh) uses warp ballots to find each lane's values in the original summation order. [Grouped INT4 experts](internal/kernels/experts/tensor.cuh) share input tiles across warps. Large Qwen4 batches also compute the next four gates while the normalized residual is still in shared memory.
 
-Mistral 5 Nano uses three residual streams. [CUDA](native/scan.cuh) can update them, combine them for the next reader and normalize the result in one kernel. The updated streams remain available to a second reader with different gains. On Metal, the [recurrent kernel](native/decode.metal) processes two columns together through each of the three ordered updates.
+Mistral 5 Nano uses three residual streams. [CUDA](internal/kernels/residual/mistral.cuh) can update them, combine them for the next reader and normalize the result in one kernel. The updated streams remain available to a second reader with different gains. On Metal, the [recurrent kernel](internal/kernels/recurrent/delta.metal) processes two columns together through each of the three ordered updates.
 
 **Fixed input.** We filled each window with one prompt from *I promessi sposi* and 128 greedy decode steps. Rates are tokens/s. We compared `0748d89` with `9c329ef` at the same precision. Qwen4 used INT4 weights with 64-value expert groups. Mistral used INT8 dense weights and MXFP4 experts. The Spark used `WINGMAN_CUDA_FP16=1` except for the default Qwen4 FP32 run. With INT4 or INT8 KV, the engine keeps the higher-precision path for affine projections.
 
@@ -1029,7 +1106,7 @@ An earlier Metal test isolated packed attention, recurrence, pooling, convolutio
 
 #### Model startup
 
-The [GPU loader](gpu_native.go) checks the CRC32 of up to eight large cached matrices while it uploads earlier weights. A missing or invalid pack goes through the usual load and conversion path. [Mistral's loader](internal/checkpoint/mxfp4.go) reads each expert matrix and its scales together, with up to eight readers filling separate regions of the final buffer. Metal writes directly to shared storage. CUDA reuses a host buffer across packed matrices once each upload completes.
+The [GPU loader](internal/gpu/weights.go) checks the CRC32 of up to eight large cached matrices while it uploads earlier weights. A missing or invalid pack goes through the usual load and conversion path. [Mistral's loader](internal/checkpoint/mxfp4.go) reads each expert matrix and its scales together, with up to eight readers filling separate regions of the final buffer. Metal writes directly to shared storage. CUDA reuses a host buffer across packed matrices once each upload completes.
 
 | Device | Model | Prior open | Open | Less time |
 | --- | --- | ---: | ---: | ---: |
@@ -1045,17 +1122,17 @@ Each row compares median `engine.Open` time in three fresh processes per loader,
 
 ### Kernel references
 
-[Basalt's Qwen4 scorer](https://github.com/jesdga95/basalt/blob/2c7ec421621d7cac0ca11a2e5af447ac2e8103d9/src/models/qwen4exp/kernels/qsa_select_scores.cuh) and [two-pass selection](https://github.com/jesdga95/basalt/blob/2c7ec421621d7cac0ca11a2e5af447ac2e8103d9/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh) informed the sparse attention work. Wingman keeps its own weight layout, rechecks candidates near the selection boundary in FP32 and uses separate [projection](native/dispatch_projection.cuh), [expert](native/dispatch_experts.cuh) and [attention](native/dispatch_attention.cuh) paths. The measurements here run Wingman. No Basalt build or model conversion is required.
+[Basalt's Qwen4 scorer](https://github.com/jesdga95/basalt/blob/2c7ec421621d7cac0ca11a2e5af447ac2e8103d9/src/models/qwen4exp/kernels/qsa_select_scores.cuh) and [two-pass selection](https://github.com/jesdga95/basalt/blob/2c7ec421621d7cac0ca11a2e5af447ac2e8103d9/src/models/qwen4exp/kernels/qsa_select_two_pass.cuh) informed the sparse attention work. Wingman keeps its own weight layout, rechecks candidates near the selection boundary in FP32 and uses separate [projection](internal/kernels/projection/dispatch.cuh), [expert](internal/kernels/experts/dispatch.cuh) and [attention](internal/kernels/attention/dispatch.cuh) paths. The measurements here run Wingman. No Basalt build or model conversion is required.
 
-The CUDA kernels use [grouped experts](native/route_bf.cuh), [tiled attention](native/attention.cuh) and [recurrent scans](native/scan.cuh). Useful references include [ds4's Qwen4 implementation](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_qwen4_cuda.cuh) and [llama.cpp's quantized matrix multiplication](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-cuda/mmq.cuh). The Metal paths use SIMD-group matrix operations and compact routed tokens into tiles, informed by [ds4's routed projections](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/metal/mistral5.metal) and llama.cpp’s [large](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-metal/kernels/mul_mm.metal) and [small](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-metal/kernels/mul_mv_mma.metal) Metal projections. Neither project is a runtime dependency.
+The CUDA kernels use [grouped experts](internal/kernels/experts/tensor.cuh), [tiled attention](internal/kernels/attention/prefill.cuh) and [recurrent scans](internal/kernels/recurrent/delta.cuh). Useful references include [ds4's Qwen4 implementation](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_qwen4_cuda.cuh) and [llama.cpp's quantized matrix multiplication](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-cuda/mmq.cuh). The Metal paths use SIMD-group matrix operations and compact routed tokens into tiles, informed by [ds4's routed projections](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/metal/mistral5.metal) and llama.cpp’s [large](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-metal/kernels/mul_mm.metal) and [small](https://github.com/ggml-org/llama.cpp/blob/3e09b6332076c062356d4fd3201247cb2d2b8d7d/ggml/src/ggml-metal/kernels/mul_mv_mma.metal) Metal projections. Neither project is a runtime dependency.
 
 ### Comparing Qwen4 on Metal
 
 | Stage | Wingman | [ds4 at dd23541](https://github.com/antirez/ds4/tree/dd23541a2df726dae82fbba1cbb4fb233a6e5f02) |
 | --- | --- | --- |
 | Open | Validates the packed cache with CRC32 and starts bringing mapped weights into GPU memory during loading | [Maps a GGUF](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L3378-L3408) with optional page warming |
-| Prompt | [Layer-major prompts](gpu_metal_darwin.m), [tiled projections and sparse attention](native/prefill.metal), and [grouped experts](native/experts.metal) | [Groups tokens by expert and uses tiled matrix multiplication for large batches](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L62846-L62930) |
-| Decode | [Vectorized projections](native/kernels.metal) and [parallel top-k selection](native/qwen4.metal) | [Fused mixing and parallel routing](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/metal/qwen4.metal#L1217-L1248) |
+| Prompt | [Layer-major prompts](internal/gpu/metal_darwin.m), [tiled projections](internal/kernels/projection/prefill.metal), [sparse attention](internal/kernels/attention/prefill.metal), and [grouped experts](internal/kernels/experts/route.metal) | [Groups tokens by expert and uses tiled matrix multiplication for large batches](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L62846-L62930) |
+| Decode | [Vectorized projections](internal/kernels/projection/dense.inc) and [parallel top-k selection](internal/kernels/attention/select.inc) | [Fused mixing and parallel routing](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/metal/qwen4.metal#L1217-L1248) |
 | N-grams | [16 rows per token, eight readers for decode and up to 128 for prefill, overlapped with the previous GPU batch](pkg/model/qwen/ngram.go) | [Sorts row requests and overlaps reads](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L61640-L61692) |
 
 The [published ds4 results](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/docs/QWEN4_35B.md#measure-throughput) use an M5 Max for Metal, a warm page cache and greedy decoding. Its Q4_K model quantizes routed experts and keeps dense matrices at higher precision. Wingman packs eligible dense matrices too. A speed ratio needs measurements on the same hardware with matching prompts, context lengths and decoding settings.
@@ -1080,23 +1157,25 @@ Both reference servers used a temporary GGUF converted locally from the same wei
 
 ## Native backends
 
+Models choose operations and supply their parameters. The [CPU](internal/cpu) and [GPU](internal/gpu) packages manage execution, caches and device buffers. Implementations of an operation live together under [internal/kernels](internal/kernels/README.md). For example, [grouped attention](internal/kernels/attention) serves text, vision and diffusion.
+
 `task gpu` and `task gpu-server` use cgo for GPU inference. On macOS the bridge calls the Objective-C Metal host. On Linux it calls the CUDA library built by `nvcc`. The CPU engine works with `CGO_ENABLED=0`. `task cli` and `task build-server` use that setting to build CPU-only binaries. Explicit GPU requests fail if the device is unavailable.
 
-The [Go program](pkg/model/qwen/plan.go) describes the 40-layer text decoder with four residual streams, lexical embeddings, gated delta recurrence, indexed attention and eight routed experts plus a shared expert. The [Metal host](gpu_metal_darwin.m) and [CUDA host](native/cuda.cu) use the same [projection kernels](native/kernels.metal) and [Qwen4 kernels](native/qwen4.metal). The Metal host compiles the embedded source once per engine.
+The [Go program](pkg/model/qwen/plan.go) describes the 40-layer text decoder with four residual streams, lexical embeddings, gated delta recurrence, indexed attention and eight routed experts plus a shared expert. The [Metal host](internal/gpu/metal_darwin.m) and [CUDA host](internal/gpu/cuda.cu) use the same [projection kernels](internal/kernels/projection/dense.inc) and [portable kernels](internal/kernels/portable.h). The Metal host compiles the embedded source once per engine.
 
-On Apple silicon, Metal uses one command buffer per prompt chunk. [Dense projections](native/prefill.metal) accumulate in FP32. For Muse with FP32 KV, wide prefill projections use FP16 operands from 48 tokens per batch. On INT4 projections with at least 4,096 output channels and whole blocks of 128 tokens, the GPU converts the input once and shares each tile of weights across 128 tokens. Smaller batches and devices without enough workspace use 64-token tiles. Short verification batches keep FP32 operands. On long Muse prompts the [Metal scheduler](gpu_metal_darwin.m) divides attention into smaller batches so the projections can still use 512 tokens at a time. Sliding layers use only the visible window for each score row. [Routed experts](native/experts.metal) share unpacked weights across up to 32 tokens. Recurrent kernels advance in token order. Only the last prompt row needs the vocabulary projection. Short expert batches and Muse verification blocks can multiply directly in SIMD-group registers. Ordinary decode uses one command buffer per step.
+On Apple silicon, Metal uses one command buffer per prompt chunk. [Dense projections](internal/kernels/projection/prefill.metal) accumulate in FP32. For Muse with FP32 KV, wide prefill projections use FP16 operands from 48 tokens per batch. On INT4 projections with at least 4,096 output channels and whole blocks of 128 tokens, the GPU converts the input once and shares each tile of weights across 128 tokens. Smaller batches and devices without enough workspace use 64-token tiles. Short verification batches keep FP32 operands. On long Muse prompts the [Metal scheduler](internal/gpu/metal_darwin.m) divides attention into smaller batches so the projections can still use 512 tokens at a time. Sliding layers use only the visible window for each score row. [Routed experts](internal/kernels/experts/route.metal) share unpacked weights across up to 32 tokens. Recurrent kernels advance in token order. Only the last prompt row needs the vocabulary projection. Short expert batches and Muse verification blocks can multiply directly in SIMD-group registers. Ordinary decode uses one command buffer per step.
 
-Both GPU backends [reuse temporary buffers](internal/graph/scratch.go) for intermediate results with disjoint lifetimes. Each layer keeps its own recurrent history for chat and prompt reuse. The GPU sizes each chunk using the number of visible keys. It bounds the score workspace separately from KV storage. On long Qwen4 prompts, Metal and CUDA can limit each score row to 2,048 selected keys plus up to three unpooled tokens per head with FP32, INT8 or INT4 KV. The [CUDA prefill kernels](native/attention.cuh) unpack only the selected blocks, sharing each key across eight query heads and each value across four. The [CUDA test](testdata/attention.cu) checks the output against dense masked attention with the same KV precision, including a batch that ends at position 131,072.
+Both GPU backends [reuse temporary buffers](internal/graph/scratch.go) for intermediate results with disjoint lifetimes. Each layer keeps its own recurrent history for chat and prompt reuse. The GPU sizes each chunk using the number of visible keys. It bounds the score workspace separately from KV storage. On long Qwen4 prompts, Metal and CUDA can limit each score row to 2,048 selected keys plus up to three unpooled tokens per head with FP32, INT8 or INT4 KV. The [CUDA prefill kernels](internal/kernels/attention/compact.cuh) unpack only the selected blocks, sharing each key across eight query heads and each value across four. The [CUDA test](testdata/attention.cu) checks the output against dense masked attention with the same KV precision, including a batch that ends at position 131,072.
 
-The [Metal selector](native/selector.metal) and [CUDA indexer](native/index.cuh) score four learned query heads against 128-channel keys. Qwen4 selects 512 four-token blocks. Mistral selects 2,048 individual positions with signed head weights. On eligible prompt tiles, Metal uses FP32 SIMD-group matrix products. CUDA uses BF16 Tensor Cores with a leading term and two residual products. Both find a coarse cutoff, bound the possible score error using the query and key norms, and recompute candidates near the cutoff using the original FP32 reduction. The final radix pass breaks ties by earliest position. Standalone scores and short tails retain the original dot products.
+The [Metal selector](internal/kernels/attention/selector.metal) and [CUDA indexer](internal/kernels/attention/index.cuh) score four learned query heads against 128-channel keys. Qwen4 selects 512 four-token blocks. Mistral selects 2,048 individual positions with signed head weights. On eligible prompt tiles, Metal uses FP32 SIMD-group matrix products. CUDA uses BF16 Tensor Cores with a leading term and two residual products. Both find a coarse cutoff, bound the possible score error using the query and key norms, and recompute candidates near the cutoff using the original FP32 reduction. The final radix pass breaks ties by earliest position. Standalone scores and short tails retain the original dot products.
 
-The [CUDA selector](native/selector.cuh) can emit ordered block offsets directly. The [Metal dispatcher](gpu_metal_darwin.m) groups ranking, scoring, softmax and mixing so they agree on one compact layout. Both preserve the accumulation order within a lane. The [Metal](testdata/attention.m) and [CUDA](testdata/attention.cu) tests compare selected positions and attention outputs with reference kernels, including signed scores, near ties, zero queries and partially filled blocks.
+The [CUDA selector](internal/kernels/attention/selector.cuh) can emit ordered block offsets directly. The [Metal dispatcher](internal/gpu/metal_darwin.m) groups ranking, scoring, softmax and mixing so they agree on one compact layout. Both preserve the accumulation order within a lane. The [Metal](testdata/attention.m) and [CUDA](testdata/attention.cu) tests compare selected positions and attention outputs with reference kernels, including signed scores, near ties, zero queries and partially filled blocks.
 
 On macOS 15 and later, Wingman requests [Metal residency](https://developer.apple.com/documentation/metal/mtlresidencyset) for mapped weights while validating subsequent files on unified-memory devices. It stops adding weights above the recommended working set and ends the request after the first GPU command completes. This follows the idea behind [Splash’s residency management](https://github.com/incoai/splash/blob/f3e5792cbc15d0faeea8236c0e62cb3caba0f9d4/runtime/metal/Residency.hpp). Set `WINGMAN_METAL_RESIDENCY=0` to disable the loading hint.
 
 The prompt batch controls how many input tokens the GPU processes together. Lower it to reduce temporary memory use. For Qwen4 and Mistral, `WINGMAN_METAL_BATCH` defaults to 512 and accepts 1–1,024. `WINGMAN_CUDA_BATCH` defaults to 2,048 and accepts 1–2,048. For Muse the default and maximum are 512 on Metal and 1,024 on CUDA. Inkling uses up to 512 on Metal and 2,048 on CUDA. Its sliding attention reserves 2,048 extra slots so a prompt chunk never overwrites keys it still needs. Use `WINGMAN_METAL_GROUPED=0 task bench` to disable grouped experts.
 
-`task test-gpu` compares device logits with Go at source, 4-bit and 8-bit precision. The small test model exercises both attention types, including block selection. The published context limit comes from the model metadata. Qwen4 indexes blocks of keys. Mistral indexes individual keys. Both allocate the index up front. With Qwen4 and Muse on Metal, [linear KV buffers](gpu_native.go) start at up to 4,096 positions and grow in multiples of 4,096 up to the context limit. They retain the largest allocation until the engine closes. Muse’s 13 full-attention layers start at 104 MiB for FP32 KV and grow to 3.25 GiB at 131,072 tokens. Its 39 sliding layers keep 195 MiB of FP32 KV at this context size. The assistant has a separate cache. Mistral and Qwen4 on CUDA reserve KV up front.
+`task test-gpu` compares device logits with Go at source, 4-bit and 8-bit precision. The small test model exercises both attention types, including block selection. The published context limit comes from the model metadata. Qwen4 indexes blocks of keys. Mistral indexes individual keys. Both allocate the index up front. With Qwen4 and Muse on Metal, [linear KV buffers](internal/gpu/cache.go) start at up to 4,096 positions and grow in multiples of 4,096 up to the context limit. They retain the largest allocation until the engine closes. Muse’s 13 full-attention layers start at 104 MiB for FP32 KV and grow to 3.25 GiB at 131,072 tokens. Its 39 sliding layers keep 195 MiB of FP32 KV at this context size. The assistant has a separate cache. Mistral and Qwen4 on CUDA reserve KV up front.
 
 ### Matrix operations on the M4 Max
 
@@ -1123,12 +1202,12 @@ task test-gpu BACKEND=cuda
 task bench-chat MODEL=/data/wingman/models/Qwen4-35B-A3B BACKEND=cuda
 ```
 
-On CUDA, the [router](native/experts.cuh) groups tokens by expert and reduces the result in top-k order. Its [matrix kernel](native/route_bf.cuh) accepts BF16, affine INT4 and INT8, and MXFP4 experts. It also handles Inkling’s interleaved NVFP4 and MXFP8 experts. The first expert projection packs its output directly into the order used by the second projection. The [dense kernel](native/tensor.cuh) accumulates in FP32 and can combine Qwen4’s gate projection and mixing of four residual streams in one launch. Wide INT4 and uncalibrated NVFP4 Muse projections use FP16 operands with the input converted once per projection for prompt batches of at least 48 tokens with FP32 KV. Other high-precision tensor paths use a leading BF16 value and a BF16 residual. The [native NVFP4 kernel](native/nvfp4.cuh) handles calibrated Muse MLP projections on supported Blackwell devices.
+On CUDA, the [router](internal/kernels/experts/route.cuh) groups tokens by expert and reduces the result in top-k order. Its [matrix kernel](internal/kernels/experts/tensor.cuh) accepts BF16, affine INT4 and INT8, and MXFP4 experts. It also handles Inkling’s interleaved NVFP4 and MXFP8 experts. The first expert projection packs its output directly into the order used by the second projection. The [dense kernel](internal/kernels/projection/tensor.cuh) accumulates in FP32 and can combine Qwen4’s gate projection and mixing of four residual streams in one launch. Wide INT4 and uncalibrated NVFP4 Muse projections use FP16 operands with the input converted once per projection for prompt batches of at least 48 tokens with FP32 KV. Other high-precision tensor paths use a leading BF16 value and a BF16 residual. The [native NVFP4 kernel](internal/kernels/projection/nvfp4.cuh) handles calibrated Muse MLP projections on supported Blackwell devices.
 
 With FP32 KV and a compatible CUDA 12+ build, fused attention processes prompt batches of at least 32 tokens. It uses temporary FP16 query, key and value vectors with FP32 accumulation and an online softmax. Verification and decode still use the FP32 KV cache.
 
-- Muse INT4 and higher-precision NVFP4 automatically use a [16-head kernel](native/muse_flash.cuh) up to position 262,144. A warp shares each key and value across the 16 query heads. Full prompt batches can continue after the sliding window wraps. Muse with only the FP4 switch keeps FP32 attention. Its [sliding-window kernel](native/attention.cuh) preserves the order of the separate reductions.
-- For Qwen4 and Mistral 5 with packed dense weights, or for Inkling, set `WINGMAN_CUDA_FP16=1` to enable [fused attention](native/flash.cuh) through 131,072 tokens. Inkling processes eight consecutive positions together and accounts for its learned relative biases and attention sink. At the limit, Inkling uses 512 MiB of temporary space for the FP16 keys and values. Beyond it, the engine switches to smaller prompt batches and separate attention kernels.
+- Muse INT4 and higher-precision NVFP4 automatically use a [16-head kernel](internal/kernels/attention/muse_flash.cuh) up to position 262,144. A warp shares each key and value across the 16 query heads. Full prompt batches can continue after the sliding window wraps. Muse with only the FP4 switch keeps FP32 attention. Its [sliding-window kernel](internal/kernels/attention/window.cuh) preserves the order of the separate reductions.
+- For Qwen4 and Mistral 5 with packed dense weights, or for Inkling, set `WINGMAN_CUDA_FP16=1` to enable [fused attention](internal/kernels/attention/flash.cuh) through 131,072 tokens. Inkling processes eight consecutive positions together and accounts for its learned relative biases and attention sink. At the limit, Inkling uses 512 MiB of temporary space for the FP16 keys and values. Beyond it, the engine switches to smaller prompt batches and separate attention kernels.
 
 To isolate CUDA paths in benchmarks, set `WINGMAN_CUDA_GROUPED=0`, `WINGMAN_CUDA_ATTENTION=0` or `WINGMAN_CUDA_TENSOR=0` individually.
 
@@ -1159,6 +1238,29 @@ curl http://127.0.0.1:8080/v1/responses \
 ```
 
 The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. Tool use and JSON formatting are prompted. The engine has no grammar-constrained decoder. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
+
+### Jina HTTP requests
+
+Start one checkpoint per server. Each exposes `/v1/models` and the operation listed in the [Jina table](#jina). Run these server commands in separate terminals or substitute the port of an existing instance.
+
+```sh
+task server REPO=jinaai/jina-embeddings-v5.1-omni-small NAME=omni BACKEND=metal LISTEN=127.0.0.1:8080
+task server REPO=jinaai/jina-reranker-v3.5 NAME=rank BACKEND=cpu LISTEN=127.0.0.1:8081
+task server REPO=jinaai/jina-decision-v1 NAME=decision BACKEND=metal LISTEN=127.0.0.1:8082
+```
+
+```sh
+curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"model":"omni","input":["Where is Bern?"],"task":"retrieval","prompt_name":"query","dimensions":256}'
+curl http://127.0.0.1:8081/v1/rerank -H 'Content-Type: application/json' \
+  -d '{"model":"rank","query":"Where is Bern?","documents":["Paris is in France.",{"text":"Bern is in Switzerland."}],"top_n":1}'
+curl http://127.0.0.1:8082/v1/decisions -H 'Content-Type: application/json' \
+  -d '{"model":"decision","state":"Customers cannot publish.","questions":{"blocked":{"type":"noul","instructions":"Is publishing blocked?"}}}'
+```
+
+Embeddings accept a single input or a batch. Each input can be a string or an object with `text`, `image` (base64 image data URL), `video` (array of image data URLs), `fps` and `audio` (mono 16 kHz samples). A nested array such as `"input":[["Caption",{"image":"data:image/png;base64,..."}]]` combines the parts into one vector. Use `encoding_format` of `float` or `base64`. The server limits requests to 4 MiB and reads inline data only.
+
+Reranking also accepts `instruction`, `return_documents` and `return_embeddings`. Decisions support the keyed JSON format used by the CLI and Wingman's text `input` with a `questions` array of `predicate`, `choice` or `score` questions.
 
 ### Prompt reuse
 
@@ -1458,17 +1560,17 @@ On the M4 Max we sampled two 512-token batches in a single 256K run with matrix 
 
 Sparse attention limits the number of keys used in each weighted sum. The index still scores a growing history of candidate blocks. Projections and experts run for every new token and together account for over 60% of GPU time even near 256K.
 
-We also tried the [image projection path](gpu_metal_darwin.m) for Qwen4 text on the M4 Max. A prototype cached 342 unpacked FP16 matrices at a cost of 2.99 GiB. After warmup it reached 947 versus 822 tokens/s at 8,192 tokens (four runs per mode, median). At 130,944 tokens the text kernel at the time took 193.84 seconds and the prototype took 198.34 seconds in one paired run. CPU tests ran during part of the first pass. The prototype agreed on 118 of 128 next-token choices for the same continuation. We kept the existing text kernel.
+We also tried the [image projection path](internal/gpu/metal_darwin.m) for Qwen4 text on the M4 Max. A prototype cached 342 unpacked FP16 matrices at a cost of 2.99 GiB. After warmup it reached 947 versus 822 tokens/s at 8,192 tokens (four runs per mode, median). At 130,944 tokens the text kernel at the time took 193.84 seconds and the prototype took 198.34 seconds in one paired run. CPU tests ran during part of the first pass. The prototype agreed on 118 of 128 next-token choices for the same continuation. We kept the existing text kernel.
 
 Qwen4 selects eight routed experts per token plus a shared expert. In a separate Metal profile with an earlier tool format, each batch touched **197 of 256 experts per layer** on average. We measured 35 full batches of 512 tokens across 40 layers. In ten sampled batches, Metal spent 30.3% of measured GPU time on routed expert computation, 37.3% on other projections including shared experts, 14.9% on attention and 0.6% on choosing experts. These percentages describe the measured GPU work, excluding server and scheduling time.
 
-[ds4](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L62846-L62930) switches between small row operations and grouped matrix multiplication. [vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/moe_align_block_size.py) groups token assignments by expert and aligns the groups to tiles. [oMLX](https://github.com/jundot/omlx/blob/ac72c2f80a8d4d4888c8d7765382e117b39c8361/omlx/patches/moe_routes.py) uses indices to read original token rows. Wingman’s [Metal kernels](native/experts.metal) already group assignments and share the input to the gate and up projections. For subsequent agent turns, [prefix reuse](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) skips this work for matching input.
+[ds4](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4.c#L62846-L62930) switches between small row operations and grouped matrix multiplication. [vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/moe_align_block_size.py) groups token assignments by expert and aligns the groups to tiles. [oMLX](https://github.com/jundot/omlx/blob/ac72c2f80a8d4d4888c8d7765382e117b39c8361/omlx/patches/moe_routes.py) uses indices to read original token rows. Wingman’s [Metal kernels](internal/kernels/experts/route.metal) already group assignments and share the input to the gate and up projections. For subsequent agent turns, [prefix reuse](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) skips this work for matching input.
 
 ### Prompt formats
 
-The [Qwen](pkg/model/qwen), [Muse](pkg/model/muse), [Mistral](pkg/model/mistral) and [Inkling](pkg/model/inkling) packages implement model-specific text rendering and tokenization in Go. Qwen, Muse and Inkling include the downloaded Jinja templates as references. [Golden tests](template_test.go) check supported text examples. The runtime does not interpret arbitrary Jinja templates. Mistral uses Tekken v15 control tokens.
+The [Gemma](pkg/model/gemma), [Qwen](pkg/model/qwen), [Muse](pkg/model/muse), [Mistral](pkg/model/mistral) and [Inkling](pkg/model/inkling) packages implement model-specific text rendering and tokenization in Go. Qwen, Muse and Inkling include the downloaded Jinja templates as references. [Golden tests](template_test.go) check supported text examples. The runtime does not interpret arbitrary Jinja templates. Mistral uses Tekken v15 control tokens.
 
-The Go API accepts `Request.Tools`, assistant `Message.ToolCalls` and named tool results. Muse uses ATEM messages and Inkling uses named JSON invocations. Qwen4 uses [function and parameter tags](pkg/model/qwen/render.go) for assistant calls and a separate tool message for each result. Mistral uses [Tekken control tokens](pkg/model/mistral/tokenizer.go) for available tools, calls, arguments and results, following the [ds4 Mistral renderer](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_server.c#L3597-L3667). The engine emits native Muse, Inkling and Mistral calls in `Chunk.ToolCall`. The [server decoder](server/local/decode.go) also handles Qwen4 function tags and JSON inside `<tool_call>`. The server validates tool names and arguments. Only the client runs tools.
+The Go API accepts `Request.Tools`, assistant `Message.ToolCalls` and named tool results. Muse uses ATEM messages and Inkling uses named JSON invocations. Qwen4 uses [function and parameter tags](pkg/model/qwen/render.go) for assistant calls and a separate tool message for each result. Mistral uses [Tekken control tokens](pkg/model/mistral/tokenizer.go) for available tools, calls, arguments and results, following the [ds4 Mistral renderer](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_server.c#L3597-L3667). The engine emits native Gemma, Muse, Inkling and Mistral calls in `Chunk.ToolCall`. The [server decoder](server/local/decode.go) also handles Qwen4 function tags and JSON inside `<tool_call>`. The server validates tool names and arguments. Only the client runs tools.
 
 ## Embed the core
 
@@ -1488,3 +1590,52 @@ for chunk, err := range model.Generate(ctx, req) {
 ```
 
 Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs synchronously. Breaking the loop releases the generation slot. Each engine serializes requests. It continues an exact extension of the cached sequence and replays a changed prefix to rebuild the recurrent state. See [images and video](#images-and-video) for mixed content. Continuous batching and paged attention are outside this implementation.
+
+### Jina in Go
+
+Use `model.Task()` to select the operation for a loaded checkpoint. It returns `"embed"`, `"rerank"`, `"decide"` or `"generate"`. Each method accepts a context for cancellation. Use `errors.Is(err, engine.ErrInvalidRequest)` to detect invalid inputs and calls to the wrong operation.
+
+```go
+model, err := engine.Open("jina-embeddings-v5.1-omni-small", engine.Options{Backend: "cpu"})
+if err != nil {
+    return err
+}
+defer model.Close()
+out, err := model.Embed(ctx, engine.EmbedRequest{
+    Inputs: []engine.EmbeddingInput{{Text: "Where is Bern?"}},
+    Task: "retrieval", PromptName: "query", Dimensions: 256,
+})
+if err != nil {
+    return err
+}
+fmt.Println(out.Embeddings[0])
+```
+
+With `jina-reranker-v3.5` open, pass the query and the complete list of candidate documents together.
+
+```go
+ranked, err := model.Rerank(ctx, engine.RerankRequest{
+    Query: "Where is Bern?", TopN: 1,
+    Documents: []string{"Paris is in France.", "Bern is in Switzerland."},
+})
+if err != nil {
+    return err
+}
+fmt.Println(ranked.Results[0].Index, ranked.Results[0].RelevanceScore)
+```
+
+With `jina-decision-v1` open, ask one or more questions about the same state. Use `json.RawMessage` for ordered choice criteria or decode the [CLI input](#jina) into an `engine.DecisionRequest` with `encoding/json`. Option order controls the assignment of marker tokens. Go maps are encoded in sorted key order.
+
+```go
+result, err := model.Decide(ctx, engine.DecisionRequest{
+    State: "Customers cannot publish.",
+    Questions: map[string]engine.DecisionQuestion{
+        "team": {Type: "choice", Criteria: json.RawMessage(`{"support":"Technical failures","billing":"Invoices"}`)},
+        "blocked": {Type: "noul", Instructions: "Is publishing blocked?"},
+    },
+})
+if err != nil {
+    return err
+}
+fmt.Println(result.Answers["team"].Choice, *result.Answers["blocked"].Noul)
+```

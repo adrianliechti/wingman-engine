@@ -3,12 +3,17 @@
 #include <cuda_runtime.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
-#include "../native/gpu.h"
-#include "../native/kernels.metal"
-#include "../native/qwen4.metal"
-#include "../native/experts.cuh"
-#include "../native/inkling.cuh"
-#include "../native/inkling_fp4.cuh"
+#include "../internal/gpu/gpu.h"
+#include "../internal/kernels/portable.h"
+#include "../internal/kernels/experts/route.cuh"
+#include "../internal/kernels/normalization/inkling.cuh"
+#include "../internal/kernels/residual/inkling.cuh"
+#include "../internal/kernels/convolution/inkling.cuh"
+#include "../internal/kernels/attention/inkling.cuh"
+#include "../internal/kernels/projection/inkling.cuh"
+#include "../internal/kernels/experts/inkling.cuh"
+#include "../internal/kernels/draft/dspark.cuh"
+#include "../internal/kernels/experts/inkling_fp4.cuh"
 #include <cmath>
 #include <initializer_list>
 #include <cstdio>
@@ -48,7 +53,7 @@ static void activations() {
     for (uint i=0;i<rows*width;i++) {
         x[i]=i<width+32 ? 0.f : float(rand()%8193-4096)*(i/width)/2048.f;
     }
-    wm_ink_pack<NV><<<rows,256>>>((uint *)a,x,width,width,rows);
+    wm_experts_inkling_pack<NV><<<rows,256>>>((uint *)a,x,width,width,rows);
     check(cudaDeviceSynchronize());
     int picked4=0,picked6=0;
     for (uint t=0;t<rows;t++) {
@@ -138,13 +143,13 @@ static void projection() {
     wm_params p={};
     p.elements=count; p.stride=channels; p.batch=batch; p.width=width;
     *used=0;
-    wm_route_tiles<<<experts,32>>>(used,tiles,y,slots);
-    wm_ink_pack<NV><<<rows,256>>>((uint *)a,x,width,width,rows);
+    wm_experts_route_tiles<<<experts,32>>>(used,tiles,y,slots);
+    wm_experts_inkling_pack<NV><<<rows,256>>>((uint *)a,x,width,width,rows);
     for (bool grouped : {false,true}) {
         check(cudaMemset(out,0xff,slots*channels*sizeof(float)));
         dim3 grid(channels/(Up ? 32 : 64),grouped ? nt : slots);
-        if (grouped) wm_ink_mma<NV,Up,true><<<grid,dim3(32,4)>>>(out,(uint*)a,(uint*)w,y,p,top,rows,used,tiles);
-        else wm_ink_mma<NV,Up,false><<<grid,dim3(32,4)>>>(out,(uint*)a,(uint*)w,y,p,top,rows,used,tiles);
+        if (grouped) wm_experts_inkling_mma<NV,Up,true><<<grid,dim3(32,4)>>>(out,(uint*)a,(uint*)w,y,p,top,rows,used,tiles);
+        else wm_experts_inkling_mma<NV,Up,false><<<grid,dim3(32,4)>>>(out,(uint*)a,(uint*)w,y,p,top,rows,used,tiles);
         check(cudaDeviceSynchronize());
         for (uint slot=0;slot<slots;slot++) {
             uint expert=uint(y[2*slot]), t=Up ? slot/top : slot;

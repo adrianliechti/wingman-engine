@@ -14,14 +14,14 @@ type Speculation struct {
 }
 
 type predictor interface {
-	propose(ctx context.Context, prefix []int, token, count int) ([]int, error)
-	verify(ctx context.Context, ids []int, pos int) ([]float32, error)
-	commit(used, written int) error
+	Propose(ctx context.Context, prefix []int, token, count int) ([]int, error)
+	Verify(ctx context.Context, ids []int, pos int) ([]float32, error)
+	Commit(used, written int) error
 }
 
 type treePredictor interface {
-	verifyTree(ctx context.Context, token, pos, n int) (ids []int, parents []uint8, scores []float32, err error)
-	keepPath(pos int, path []uint8) error
+	VerifyTree(ctx context.Context, token, pos, n int) (ids []int, parents []uint8, scores []float32, err error)
+	KeepPath(pos int, path []uint8) error
 }
 
 func draftLength(c config, opt Options) (int, error) {
@@ -92,6 +92,9 @@ func draftLength(c config, opt Options) (int, error) {
 }
 
 func (e *Engine) isEnd(id int, piece string) bool {
+	if e.cfg.Gemma != nil && e.cfg.Gemma.Chat && (piece == "<turn|>" || piece == "<|tool_response>") {
+		return true
+	}
 	return id == e.cfg.EOS || e.cfg.Q4 != nil && (piece == "<|im_end|>" || piece == "<|endoftext|>") || e.cfg.Muse != nil && piece == "<|eot|>"
 }
 
@@ -111,15 +114,15 @@ func (e *Engine) speculate(ctx context.Context, last, remaining int, draw func([
 	// Grouped GPU attention starts at position 64. Keep a
 	// chain across that boundary to match the single-token reductions.
 	if ok && e.draftTree && len(e.prefix) >= 64 && n > 1 {
-		ids, parents, scores, err = tree.verifyTree(ctx, last, len(e.prefix), n)
+		ids, parents, scores, err = tree.VerifyTree(ctx, last, len(e.prefix), n)
 	} else {
 		var guesses []int
-		guesses, err = p.propose(ctx, e.prefix, last, n)
+		guesses, err = p.Propose(ctx, e.prefix, last, n)
 		if err != nil {
 			return nil, err
 		}
 		ids = append([]int{last}, guesses...)
-		scores, err = p.verify(ctx, ids, len(e.prefix))
+		scores, err = p.Verify(ctx, ids, len(e.prefix))
 	}
 	if err != nil {
 		return nil, err
@@ -159,39 +162,16 @@ func (e *Engine) speculate(ctx context.Context, last, remaining int, draw func([
 		}
 	}
 	if parents != nil {
-		if err = tree.keepPath(len(e.prefix), path); err != nil {
+		if err = tree.KeepPath(len(e.prefix), path); err != nil {
 			return nil, err
 		}
 		for i, row := range path {
 			ids[i] = ids[row]
 		}
 	}
-	if err = p.commit(len(out), len(ids)); err != nil {
+	if err = p.Commit(len(out), len(ids)); err != nil {
 		return nil, err
 	}
 	e.record(ids[:len(out)], len(ids))
 	return out, nil
-}
-
-// Restrict only the predictor head for text using the early BPE merges.
-// As in ds4's Qwen4 policy, two uncommon tokens in the last 32 restore
-// the full vocabulary. Target verification always scores every token.
-func proposalRows(limit, special, vocab int, prefix []int, last int) int {
-	if limit <= 0 || limit >= vocab {
-		return vocab
-	}
-	uncommon := 0
-	for i := 0; i < 32; i++ {
-		if last >= limit && last < special {
-			uncommon++
-			if uncommon == 2 {
-				return vocab
-			}
-		}
-		if i >= len(prefix) {
-			break
-		}
-		last = prefix[len(prefix)-1-i]
-	}
-	return limit
 }

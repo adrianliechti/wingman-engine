@@ -1,7 +1,7 @@
 // Exercise the full Qwen4 attention layout without a checkpoint. Running
 // selection separately leaves the ordered list unavailable and gives a
 // dense reference on the same GPU, including the ordinary softmax order.
-#import "../gpu_metal_darwin.m"
+#import "../internal/gpu/metal_darwin.m"
 #include <math.h>
 #include <sys/mman.h>
 
@@ -46,9 +46,9 @@ static void compare_index(WMMetal *m, unsigned pos, unsigned n, bool individual)
         id<MTLBuffer> queries=buffer(m,n*512,true), keys=buffer(m,groups*128,true);
         id<MTLBuffer> scores=buffer(m,n*groups,false), mask=buffer(m,n*pitch,false);
         wm_op ops[] = {
-            {.kind=individual ? M_INDEX : Q_INDEX_SCORE, .groups=1, .out=scores, .x=queries, .y=keys, .weight=weights,
+            {.kind=individual ? ATTENTION_MISTRAL_INDEX : ATTENTION_INDEX_SCORE, .groups=1, .out=scores, .x=queries, .y=keys, .weight=weights,
              .params={.width=128, .stride=budget, .headsPerKV=4, .xStep=512, .wStep=4, .outStep=groups}},
-            {.kind=individual ? M_SELECT : Q_SELECT_BLOCKS, .groups=1, .out=mask, .x=scores, .y=keys, .weight=queries,
+            {.kind=individual ? ATTENTION_MISTRAL_SELECT : ATTENTION_SELECT_BLOCKS, .groups=1, .out=mask, .x=scores, .y=keys, .weight=queries,
              .params={.width=groups, .stride=budget, .outStep=pitch, .xStep=groups}}
         };
         float *ref=malloc(scores.length+mask.length);
@@ -108,14 +108,14 @@ static void compare(WMMetal *m, unsigned pos, unsigned n, unsigned bits) {
             for (unsigned i=0;i<n*groups;i++) values[i]=(i%groups)%8==7 ? 1.f : 0.f;
         }
         wm_op ops[] = {
-            {.kind=Q_SELECT_BLOCKS, .groups=1, .out=mask, .x=ranks, .y=q, .weight=q,
+            {.kind=ATTENTION_SELECT_BLOCKS, .groups=1, .out=mask, .x=ranks, .y=q, .weight=q,
              .params={.width=groups, .stride=512, .outStep=groups+1, .xStep=groups}},
-            {.kind=SCORE, .groups=heads, .out=scores, .x=q, .y=k, .weight=mask,
+            {.kind=ATTENTION_SCORE, .groups=heads, .out=scores, .x=q, .y=k, .weight=mask,
              .params={.width=width, .stride=kv, .headsPerKV=8, .indexed=WM_BLOCK_MASK,
                       .xStep=hidden, .outStep=pitch, .wStep=groups+1}},
-            {.kind=SOFTMAX, .groups=heads, .out=scores, .x=scores, .y=q, .weight=q,
+            {.kind=ATTENTION_SOFTMAX, .groups=heads, .out=scores, .x=scores, .y=q, .weight=q,
              .params={.width=width, .xStep=pitch, .outStep=pitch}},
-            {.kind=MIX, .groups=hidden, .out=out, .x=scores, .y=v, .weight=q,
+            {.kind=ATTENTION_MIX, .groups=hidden, .out=out, .x=scores, .y=v, .weight=q,
              .params={.width=width, .stride=kv, .headsPerKV=8, .xStep=pitch, .outStep=hidden}}
         };
         ops[1].params.kvBits = ops[3].params.kvBits = bits;
@@ -147,7 +147,7 @@ static void compare(WMMetal *m, unsigned pos, unsigned n, unsigned bits) {
         ops[3].params.kvBits = bits == 8 ? 4 : 8;
         if (wm_qwen_pitch(ops, 4, 1)) exit(1);
         ops[3].params.kvBits = bits;
-        if ((flags & WM_ATTN) && m->pipeline[SCORE_BLOCKS] && !compactPitch) exit(1);
+        if ((flags & WM_ATTN) && m->pipeline[ATTENTION_SCORE_BLOCKS] && !compactPitch) exit(1);
         if (compactPitch && pos >= 2*WM_QWEN_BUDGET && n >= 16) {
             if (compactPitch != heads*WM_QWEN_COMPACT) exit(1);
             [scores release];
@@ -191,12 +191,12 @@ static void selected_attention(WMMetal *m, unsigned pos, unsigned n, unsigned bi
         for (unsigned t=0;t<n;t++) for (unsigned i=0;i<window;i++)
             selected[t*window+i]=floor((double)i*(pos+t+1)/window);
         wm_op ops[]={
-            {.kind=SCORE, .groups=heads, .out=scores, .x=q, .y=k, .weight=list,
+            {.kind=ATTENTION_SCORE, .groups=heads, .out=scores, .x=q, .y=k, .weight=list,
              .params={.width=width, .stride=width, .headsPerKV=heads, .indexed=WM_SELECTED_KEYS,
                       .kvBits=bits, .window=window, .xStep=hidden, .outStep=pitch, .wStep=window}},
-            {.kind=SOFTMAX, .groups=heads, .out=scores, .x=scores, .y=q, .weight=q,
+            {.kind=ATTENTION_SOFTMAX, .groups=heads, .out=scores, .x=scores, .y=q, .weight=q,
              .params={.width=width, .window=window, .xStep=pitch, .outStep=pitch}},
-            {.kind=MIX, .groups=hidden, .out=out, .x=scores, .y=v, .weight=list,
+            {.kind=ATTENTION_MIX, .groups=hidden, .out=out, .x=scores, .y=v, .weight=list,
              .params={.width=width, .stride=width, .headsPerKV=heads, .indexed=WM_SELECTED_KEYS,
                       .kvBits=bits, .window=window, .xStep=pitch, .outStep=hidden, .wStep=window}}
         };
@@ -225,7 +225,7 @@ static void selected_attention(WMMetal *m, unsigned pos, unsigned n, unsigned bi
 // rows of score storage. An odd batch leaves a short final slice.
 static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
     @autoreleasepool {
-        if (!(m->flags & WM_ATTN) || !m->pipeline[SCORE_MM]) return;
+        if (!(m->flags & WM_ATTN) || !m->pipeline[ATTENTION_SCORE_MM]) return;
         const unsigned n=67, pos=523, heads=16, width=128, hidden=heads*width;
         unsigned pitch=(pos+n)*heads, slots=window ? window+n : 0;
         unsigned cacheRows=slots ? slots : pos+n;
@@ -234,12 +234,12 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
         id<MTLBuffer> full=buffer(m,n*pitch,false);
         id<MTLBuffer> small=buffer(m,rows*(window ? heads*window : pitch),false);
         wm_op ops[]={
-            {.kind=SCORE, .groups=heads, .out=full, .x=input, .y=keys, .weight=input,
+            {.kind=ATTENTION_SCORE, .groups=heads, .out=full, .x=input, .y=keys, .weight=input,
              .params={.width=width,.xStep=hidden,.outStep=pitch,.stride=width,.headsPerKV=heads,
                       .window=window,.slots=slots}},
-            {.kind=SOFTMAX, .groups=heads, .out=full, .x=full, .y=input, .weight=input,
+            {.kind=ATTENTION_SOFTMAX, .groups=heads, .out=full, .x=full, .y=input, .weight=input,
              .params={.width=width,.xStep=pitch,.outStep=pitch,.window=window}},
-            {.kind=MIX, .groups=hidden, .out=output, .x=full, .y=values, .weight=input,
+            {.kind=ATTENTION_MIX, .groups=hidden, .out=output, .x=full, .y=values, .weight=input,
              .params={.width=width,.xStep=pitch,.outStep=hidden,.stride=width,.headsPerKV=heads,
                       .window=window,.slots=slots}}
         };
@@ -294,7 +294,7 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
         const unsigned char path[]={0,2,4,6,7,10,11,13,14,15};
         id<MTLBuffer> rotated=buffer(m,hidden*sizeof(parent),false);
         wm_op branch[]={
-            {.kind=Q_ROPE4, .groups=heads, .out=rotated, .x=input, .y=input, .weight=input,
+            {.kind=ATTENTION_ROPE, .groups=heads, .out=rotated, .x=input, .y=input, .weight=input,
              .params={.width=width,.xStep=hidden,.outStep=hidden,.headsPerKV=5,.theta=10000,.eps=1e-5,.verify=1}},
             ops[0],ops[1],ops[2]
         };
@@ -305,15 +305,15 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
             selected_attention(m,8101,32,bits);
             selected_attention(m,131071,1,bits);
             wm_op writes[]={
-                {.kind=PROJECT, .out=values, .params={.stride=width,.slots=slots}},
-                {.kind=Q_ROPE4, .out=keys, .params={.stride=width,.slots=slots}}
+                {.kind=PROJECTION_DENSE, .out=values, .params={.stride=width,.slots=slots}},
+                {.kind=ATTENTION_ROPE, .out=keys, .params={.stride=width,.slots=slots}}
             };
             if (bits) {
                 // Pack the physical rows in their existing order.
                 int *zero=calloc(cacheRows,sizeof(int));
                 for (int i=0;i<2;i++) {
                     wm_op *pack=&writes[i];
-                    pack->kind=PACK_KV;
+                    pack->kind=KV_PACK;
                     pack->groups=width/32;
                     pack->params.kvBits=bits;
                     pack->params.width=32;
@@ -377,11 +377,11 @@ static void muse_mlp(WMMetal *m, unsigned format) {
         id<MTLBuffer> a=muse_matrix(m,format,h*f), b=muse_matrix(m,format,h*f);
         wm_params p={.width=h,.format=format,.elements=h*f,.xStep=h,.outStep=f,.kvBits=32};
         wm_op ops[]={
-            {.kind=PROJECT,.groups=f,.out=ff,.x=x,.y=x,.weight=a,.params=p},
-            {.kind=PROJECT,.groups=f,.out=up,.x=x,.y=x,.weight=b,.params=p},
-            {.kind=GATE,.groups=f/32,.out=ff,.x=ff,.y=up,.weight=x,
+            {.kind=PROJECTION_DENSE,.groups=f,.out=ff,.x=x,.y=x,.weight=a,.params=p},
+            {.kind=PROJECTION_DENSE,.groups=f,.out=up,.x=x,.y=x,.weight=b,.params=p},
+            {.kind=ACTIVATION_GATE,.groups=f/32,.out=ff,.x=ff,.y=up,.weight=x,
              .params={.width=f,.xStep=f,.yStep=f,.outStep=f}},
-            {.kind=PROJECT,.groups=h,.out=out,.x=ff,.y=x,.weight=a,
+            {.kind=PROJECTION_DENSE,.groups=h,.out=out,.x=ff,.y=x,.weight=a,
              .params={.width=f,.format=format,.elements=h*f,.xStep=f,.outStep=h,.kvBits=32}}
         };
         char error[WM_ERROR_SIZE]={0};
@@ -400,8 +400,8 @@ static void muse_mlp(WMMetal *m, unsigned format) {
             fprintf(stderr,"Muse MLP format %u differs: %s\n",format,error);
             exit(1);
         }
-        int base=format==WM_NVFP4 ? PROJECT_NVFP4 : PROJECT_FRACTIONAL;
-        int pair=format==WM_NVFP4 ? GATE_NVFP4 : GATE_FRACTIONAL;
+        int base=format==WM_NVFP4 ? PROJECTION_DENSE_NVFP4 : PROJECTION_DENSE_FRACTIONAL;
+        int pair=format==WM_NVFP4 ? ACTIVATION_GATE_NVFP4 : ACTIVATION_GATE_FRACTIONAL;
         wm_metal_stats stats=wm_metal_reset_stats(m);
         if (wm_wide_tile(m,base) && wm_wide_tile(m,pair) && stats.dispatches!=3) {
             fprintf(stderr,"Muse MLP format %u expected 3 dispatches, got %u\n",format,stats.dispatches);
@@ -419,7 +419,7 @@ static void projection(WMMetal *m, unsigned format, unsigned n, bool ring) {
         unsigned slots=ring ? n+7 : n, count=slots*rows;
         id<MTLBuffer> x=buffer(m,n*width,true), w=muse_matrix(m,format,elements);
         id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
-        wm_op op={.kind=PROJECT, .groups=rows, .out=ref, .x=x, .y=x, .weight=w,
+        wm_op op={.kind=PROJECTION_DENSE, .groups=rows, .out=ref, .x=x, .y=x, .weight=w,
                   .params={.width=width, .format=format, .elements=elements,
                            .stride=ring ? rows : 0, .xStep=width, .outStep=ring ? 0 : rows,
                            .slots=ring ? slots : 0, .kvBits=8}};
@@ -469,16 +469,16 @@ static void normalization(WMMetal *m, unsigned width, unsigned groups) {
         const unsigned pitch=width*groups, count=pitch*batch;
         id<MTLBuffer> input=buffer(m,count,true), gain=buffer(m,pitch,true);
         id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
-        id<MTLComputePipelineState> wide=m->pipeline[RMS_WIDE];
+        id<MTLComputePipelineState> wide=m->pipeline[NORMALIZATION_RMS_WIDE];
         int tokens[batch]={0};
         char error[WM_ERROR_SIZE]={0};
-        wm_op op={.kind=Q_RMS, .groups=groups, .y=gain, .weight=gain,
+        wm_op op={.kind=NORMALIZATION_RMS, .groups=groups, .y=gain, .weight=gain,
                   .params={.width=width, .xStep=pitch, .outStep=pitch, .eps=1e-6f}};
         for (unsigned mode=0;mode<=2;mode++) {
             op.params.headsPerKV=mode;
             // Exercise the in-place update used around Muse residuals.
             for (unsigned pass=0;pass<2;pass++) {
-                m->pipeline[RMS_WIDE]=pass ? wide : nil;
+                m->pipeline[NORMALIZATION_RMS_WIDE]=pass ? wide : nil;
                 memcpy(out.contents,input.contents,count*sizeof(float));
                 op.x=out;
                 op.out=pass ? out : ref;
@@ -512,9 +512,9 @@ static void project_streams(WMMetal *m) {
         for (unsigned i=0;i<words;i++) data[i]=next_word();
         for (unsigned i=0;i<elements/32;i++) data[words+i]=0xbe003c80u+(next_word()&127);
         wm_op ops[]={
-            {.kind=PROJECT,.groups=rows,.out=high,.x=x,.y=x,.weight=w,
+            {.kind=PROJECTION_DENSE,.groups=rows,.out=high,.x=x,.y=x,.weight=w,
              .params={.width=width,.format=4,.elements=elements,.xStep=width,.outStep=rows}},
-            {.kind=Q_MIX_STREAMS,.groups=hidden/32,.out=ref,.x=norm,.y=high,.weight=w,
+            {.kind=RESIDUAL_STREAMS_MIX,.groups=hidden/32,.out=ref,.x=norm,.y=high,.weight=w,
              .params={.width=hidden,.stride=4,.outStep=hidden,.xStep=rows,.yStep=rows}}
         };
         char error[WM_ERROR_SIZE]={0};
@@ -526,7 +526,7 @@ static void project_streams(WMMetal *m) {
             }
         }
         ops[1].out=out;
-        if (!wm_project_streams(ops,2) || wm_run(m,ops,2,ids,n,5,NULL,0,error) ||
+        if (!wm_can_project_streams(ops,2) || wm_run(m,ops,2,ids,n,5,NULL,0,error) ||
             memcmp(out.contents,ref.contents,out.length)) {
             fprintf(stderr,"fused stream projection differs %s\n",error);
             exit(1);
@@ -543,7 +543,7 @@ static void convolution(WMMetal *m) {
         id<MTLBuffer> x=buffer(m,state,true), taps=buffer(m,4*width,true);
         id<MTLBuffer> out=buffer(m,count,true), ref=buffer(m,count,false);
         memcpy(ref.contents,out.contents,out.length);
-        wm_op op={.kind=Q_CONV,.groups=32,.x=x,.y=taps,.weight=taps,
+        wm_op op={.kind=CONVOLUTION_CAUSAL,.groups=32,.x=x,.y=taps,.weight=taps,
                   .params={.width=width,.stride=3,.xStep=width,.outStep=width,.state=state}};
         unsigned flags=m->flags, pos=0;
         int ids[rows]={0}, batches[]={24,25,25,26,rows};
@@ -577,9 +577,9 @@ static void inject_norm(WMMetal *m) {
         id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
         memcpy(copy.contents,residual.contents,residual.length);
         wm_op ops[]={
-            {.kind=Q_INJECT,.groups=4,.out=copy,.x=input,.y=gates,.weight=gain,
+            {.kind=RESIDUAL_STREAMS_INJECT,.groups=4,.out=copy,.x=input,.y=gates,.weight=gain,
              .params={.width=width,.stride=4,.outStep=pitch,.xStep=width,.yStep=4}},
-            {.kind=Q_RMS,.groups=4,.out=ref,.x=copy,.y=gain,.weight=gain,
+            {.kind=NORMALIZATION_RMS,.groups=4,.out=ref,.x=copy,.y=gain,.weight=gain,
              .params={.width=width,.outStep=pitch,.xStep=pitch,.eps=1e-5f}}
         };
         char error[WM_ERROR_SIZE]={0};
@@ -614,7 +614,7 @@ static void delta_pair(WMMetal *m, bool mistral) {
         id<MTLBuffer> x=buffer(m,batch*xp,true), decay=buffer(m,batch*heads,true), beta=buffer(m,batch*gates,true);
         id<MTLBuffer> out=buffer(m,count,true), ref=buffer(m,count,false);
         for (unsigned i=0;i<batch*xp;i++) ((float *)x.contents)[i]*=0.0625f;
-        wm_op op={.kind=mistral ? M_GDP : Q_DELTA,.groups=groups,.out=ref,.x=x,.y=decay,.weight=beta,
+        wm_op op={.kind=mistral ? RECURRENT_GDP : RECURRENT_DELTA,.groups=groups,.out=ref,.x=x,.y=decay,.weight=beta,
                   .params={.width=width,.headsPerKV=mistral ? 3 : 2,.stride=stride,.state=state,
                            .xStep=xp,.yStep=heads,.wStep=gates,.outStep=groups}};
         int ids[batch]={0};
@@ -624,7 +624,7 @@ static void delta_pair(WMMetal *m, bool mistral) {
             op.out=ref;
             wm_params p=wm_batch(&op,pos,batch);
             WMGrid g=wm_grid(&op,p);
-            if (!mistral) g.kernel=DELTA128;
+            if (!mistral) g.kernel=RECURRENT_DELTA_128;
             id<MTLCommandBuffer> cb=[m->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
             wm_encode(m,enc,g,p);
@@ -644,16 +644,11 @@ static void delta_pair(WMMetal *m, bool mistral) {
 
 int main(void) {
     @autoreleasepool {
-        NSMutableString *source = [NSMutableString string];
-        for (NSString *name in @[@"params.h", @"kernels.metal", @"qwen4.metal", @"mistral.metal",
-                                  @"inkling.metal", @"dflash.metal", @"selector.metal", @"prefill.metal", @"experts.metal", @"decode.metal"]) {
-            NSString *path = [@"native" stringByAppendingPathComponent:name];
-            NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-            if (!text) {
-                fprintf(stderr, "cannot read %s\n", path.UTF8String);
-                return 1;
-            }
-            [source appendString:text];
+        NSData *data = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
+        NSString *source = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease];
+        if (!source.length) {
+            fprintf(stderr, "pipe the output of go run ./testdata/metal.go to this test\n");
+            return 1;
         }
         char error[WM_ERROR_SIZE] = {0};
         WMMetal *m = wm_open(source.UTF8String, error);

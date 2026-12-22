@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
+	"github.com/adrianliechti/wingman-engine/internal/kernels/residual"
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
 )
 
@@ -48,11 +50,11 @@ func (w *workspace) encode(ids []int, drop int) []float32 {
 	}
 	buf := make([]float32, len(x))
 	for _, b := range w.language {
-		norm(buf, x, w.read(b.inputNorm), t.Epsilon, false)
+		normalization.Image(buf, x, w.read(b.inputNorm), t.Epsilon, false)
 		y, _ := w.attention(b, buf, rot, kv{}, true, false)
-		residual(x, y, nil)
-		norm(buf, x, w.read(b.postNorm), t.Epsilon, false)
-		residual(x, w.mlp(b, buf), nil)
+		residual.GatedAdd(x, y, nil)
+		normalization.Image(buf, x, w.read(b.postNorm), t.Epsilon, false)
+		residual.GatedAdd(x, w.mlp(b, buf), nil)
 		if w.err != nil {
 			return nil
 		}

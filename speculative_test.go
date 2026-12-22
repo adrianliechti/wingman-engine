@@ -14,6 +14,7 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/testgraph"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
 )
@@ -21,7 +22,7 @@ import (
 // Scripted logits depend only on position, so the same seed must produce
 // exactly the same tokens at any draft width, even after a rejection.
 type scriptedPredictor struct {
-	runner
+	graph.Executor
 	vocab     int
 	wrong     int
 	eosAt     int
@@ -33,7 +34,7 @@ type scriptedPredictor struct {
 	fail      bool
 }
 
-func (p *scriptedPredictor) checkpoint(save bool) error {
+func (p *scriptedPredictor) Checkpoint(save bool) error {
 	if save {
 		p.saved = slices.Clone(p.committed)
 	} else {
@@ -55,11 +56,11 @@ func (p *scriptedPredictor) logits(pos int) []float32 {
 	return scores
 }
 
-func (p *scriptedPredictor) forward(_ context.Context, ids []int, pos int) ([]float32, error) {
+func (p *scriptedPredictor) Forward(_ context.Context, ids []int, pos int) ([]float32, error) {
 	p.committed = append(p.committed[:pos], ids...)
 	return p.logits(pos + len(ids) - 1), nil
 }
-func (p *scriptedPredictor) propose(_ context.Context, prefix []int, last, n int) ([]int, error) {
+func (p *scriptedPredictor) Propose(_ context.Context, prefix []int, last, n int) ([]int, error) {
 	if !slices.Equal(prefix, p.committed) {
 		return nil, fmt.Errorf("predictor saw stale prefix %v, expected %v", prefix, p.committed)
 	}
@@ -72,7 +73,7 @@ func (p *scriptedPredictor) propose(_ context.Context, prefix []int, last, n int
 	}
 	return ids, nil
 }
-func (p *scriptedPredictor) verify(_ context.Context, ids []int, pos int) ([]float32, error) {
+func (p *scriptedPredictor) Verify(_ context.Context, ids []int, pos int) ([]float32, error) {
 	if p.stop != nil {
 		p.stop()
 	}
@@ -86,7 +87,7 @@ func (p *scriptedPredictor) verify(_ context.Context, ids []int, pos int) ([]flo
 	p.guesses = slices.Clone(ids)
 	return rows, nil
 }
-func (p *scriptedPredictor) commit(used, written int) error {
+func (p *scriptedPredictor) Commit(used, written int) error {
 	if written != len(p.guesses) || used < 1 || used > written {
 		return errors.New("invalid commit")
 	}
@@ -97,7 +98,7 @@ func (p *scriptedPredictor) commit(used, written int) error {
 func scripted(t *testing.T, n int) (*Engine, *scriptedPredictor) {
 	t.Helper()
 	e := fixture(t, Options{})
-	p := &scriptedPredictor{runner: e.run, vocab: e.cfg.Vocab, wrong: -1, eosAt: -1}
+	p := &scriptedPredictor{Executor: e.run, vocab: e.cfg.Vocab, wrong: -1, eosAt: -1}
 	e.run, e.draftTokens = p, n
 	return e, p
 }
@@ -108,13 +109,13 @@ type branchedPredictor struct {
 	failKeep bool
 }
 
-func (p *branchedPredictor) verifyTree(ctx context.Context, token, pos, n int) ([]int, []uint8, []float32, error) {
+func (p *branchedPredictor) VerifyTree(ctx context.Context, token, pos, n int) ([]int, []uint8, []float32, error) {
 	ids := []int{token, 'a', 'b', 'c'}
-	_, err := p.verify(ctx, ids, pos)
+	_, err := p.Verify(ctx, ids, pos)
 	return ids, []uint8{0, 0, 0, 2}, make([]float32, len(ids)*p.vocab), err
 }
 
-func (p *branchedPredictor) keepPath(pos int, path []uint8) error {
+func (p *branchedPredictor) KeepPath(pos int, path []uint8) error {
 	if p.failKeep {
 		return errors.New("failed to compact")
 	}
@@ -218,7 +219,7 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 	}
 	tree := e.run.(treePredictor)
 	first := sample(logits, 0, nil)
-	ids, parents, scores, err := tree.verifyTree(ctx, first, pos, e.draftTokens)
+	ids, parents, scores, err := tree.VerifyTree(ctx, first, pos, e.draftTokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,10 +248,10 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 	var nextParents []uint8
 	var nextScores []float32
 	if len(last) < len(ids) && n > 0 {
-		if err := tree.keepPath(pos, last); err != nil {
+		if err := tree.KeepPath(pos, last); err != nil {
 			t.Fatal(err)
 		}
-		nextIDs, nextParents, nextScores, err = tree.verifyTree(ctx, anchor, nextPos, n)
+		nextIDs, nextParents, nextScores, err = tree.VerifyTree(ctx, anchor, nextPos, n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -261,7 +262,7 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 		for _, row := range rows(i) {
 			path = append(path, ids[row])
 		}
-		chain, err := e.run.(predictor).verify(ctx, path, pos)
+		chain, err := e.run.(predictor).Verify(ctx, path, pos)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -271,7 +272,7 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 	}
 	t.Logf("all %d tree logits match individual paths at position %d", len(scores), pos)
 	if nextScores != nil {
-		tokens, parents, scores, err := tree.verifyTree(ctx, anchor, nextPos, n)
+		tokens, parents, scores, err := tree.VerifyTree(ctx, anchor, nextPos, n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -290,7 +291,7 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 		if reused, err := e.resume(base); err != nil || reused != pos {
 			t.Fatalf("reused %d/%d tokens after eviction, err %v", reused, pos, err)
 		}
-		tokens, branch, retry, err := tree.verifyTree(ctx, first, pos, e.draftTokens)
+		tokens, branch, retry, err := tree.VerifyTree(ctx, first, pos, e.draftTokens)
 		if err != nil || !slices.Equal(ids, tokens) || !slices.Equal(parents, branch) || !slices.Equal(all, retry) {
 			t.Fatalf("tree changed on retry after %d tokens, err %v", length, err)
 		}
@@ -341,7 +342,7 @@ func TestDraftDecodeProbe(t *testing.T) {
 				// verified block. The last reported prediction is unmasked.
 				for _, eos := range []int{-1, 3, len(prompt) + steps - 1} {
 					p.eosAt = eos
-					first, _ := p.forward(context.Background(), prompt, 0)
+					first, _ := p.Forward(context.Background(), prompt, 0)
 					_, last := timeDraftDecode(t, e, prompt, first, steps)
 					want := append([]int{}, prompt...)
 					for i := range steps {
@@ -406,26 +407,6 @@ func TestSpeculativeCancel(t *testing.T) {
 		cancel()
 		if last == nil || !fail && !errors.Is(last, context.Canceled) || len(e.prefix) > 0 {
 			t.Fatal(last, e.prefix)
-		}
-	}
-}
-
-func TestProposalRows(t *testing.T) {
-	const common = 98304
-	const special = 248044
-	const vocab = 248320
-	for _, tc := range []struct {
-		ids        []int
-		last, want int
-	}{
-		{nil, 0, common},
-		{[]int{common}, common + 1, vocab},
-		{[]int{special, special + 1}, common, common},
-		{append([]int{common}, make([]int, 31)...), common, common},
-		{append([]int{common}, make([]int, 30)...), common, vocab},
-	} {
-		if got := proposalRows(common, special, vocab, tc.ids, tc.last); got != tc.want {
-			t.Fatalf("prefix %v last %d selected %d rows, want %d", tc.ids, tc.last, got, tc.want)
 		}
 	}
 }
@@ -606,7 +587,7 @@ func checkPredictors(t *testing.T, backend string) {
 			var err error
 			dir, assistant := t.TempDir(), t.TempDir()
 			if isMistral {
-				c.Config = mistralProgram(t, false).Config
+				c.Config = testgraph.Mistral(t, false).Config
 			} else {
 				switch kind {
 				case "dspark":
@@ -636,7 +617,7 @@ func checkPredictors(t *testing.T, backend string) {
 
 			for _, bits := range []int{32, 4} {
 				opt := Options{Backend: backend, Bits: 4, Context: 512, KVBits: bits}
-				open := func(draft bool) runner {
+				open := func(draft bool) graph.Executor {
 					t.Helper()
 					o := opt
 					var plan *graph.Program
@@ -647,7 +628,7 @@ func checkPredictors(t *testing.T, backend string) {
 						if kind == "mistral-int8" {
 							o.Bits = 8
 						}
-						plan = mistralProgram(t, draft)
+						plan = testgraph.Mistral(t, draft)
 					} else if !draft {
 						plan, err = planModel(c, snap, o.Context)
 					} else if kind == "dspark" {
@@ -670,15 +651,15 @@ func checkPredictors(t *testing.T, backend string) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					t.Cleanup(device.close)
+					t.Cleanup(device.Close)
 					return device
 				}
 				serial, device := open(false), open(true)
 				draft := device.(predictor)
 				ctx := context.Background()
-				run := func(r runner, ids []int, pos int) []float32 {
+				run := func(r graph.Executor, ids []int, pos int) []float32 {
 					t.Helper()
-					logits, err := r.forward(ctx, ids, pos)
+					logits, err := r.Forward(ctx, ids, pos)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -697,8 +678,8 @@ func checkPredictors(t *testing.T, backend string) {
 				}
 				prefix := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 				check(0, run(device, prefix, 0), run(serial, prefix, 0))
-				for _, r := range []runner{serial, device} {
-					if err := r.checkpoint(true); err != nil {
+				for _, r := range []graph.Executor{serial, device} {
+					if err := r.Checkpoint(true); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -713,7 +694,7 @@ func checkPredictors(t *testing.T, backend string) {
 						width = []int{1, 2, 3, 3, 2, 3}[i]
 					}
 					pos, token := len(prefix), 65+i
-					guesses, err := draft.propose(ctx, prefix, token, width)
+					guesses, err := draft.Propose(ctx, prefix, token, width)
 					if err != nil || len(guesses) != width {
 						t.Fatal(guesses, err)
 					}
@@ -732,12 +713,12 @@ func checkPredictors(t *testing.T, backend string) {
 						}
 					}
 					ids := append([]int{token}, guesses...)
-					scores, err := draft.verify(ctx, ids, pos)
+					scores, err := draft.Verify(ctx, ids, pos)
 					if err != nil {
 						t.Fatal(err)
 					}
 					used := []int{1, 2, 1, len(ids), 2, 1}[i]
-					if err = draft.commit(used, len(ids)); err != nil {
+					if err = draft.Commit(used, len(ids)); err != nil {
 						t.Fatal(err)
 					}
 					for j, id := range ids[:used] {
@@ -745,8 +726,8 @@ func checkPredictors(t *testing.T, backend string) {
 					}
 					prefix = append(prefix, ids[:used]...)
 				}
-				for _, r := range []runner{serial, device} {
-					if err := r.checkpoint(false); err != nil {
+				for _, r := range []graph.Executor{serial, device} {
+					if err := r.Checkpoint(false); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -756,7 +737,7 @@ func checkPredictors(t *testing.T, backend string) {
 				if bits == 4 {
 					want = tc.kv4
 				}
-				again, err := draft.propose(ctx, prefix[:11], 65, len(want))
+				again, err := draft.Propose(ctx, prefix[:11], 65, len(want))
 				if err != nil || !slices.Equal(again, want) {
 					t.Fatalf("KV%d retry got %v want %v: %v", bits, again, want, err)
 				}

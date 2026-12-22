@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 
+	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 )
 
@@ -54,7 +55,7 @@ func GenerateImage(ctx context.Context, model string, req ImageRequest) (*image.
 		return nil, err
 	}
 	if req.Backend != "" && req.Backend != "cpu" {
-		m.Device, err = newImageGPU(ctx, req.Backend, req.Bits)
+		m.Device, err = gpu.NewImageDevice(ctx, req.Backend, req.Bits)
 		if err != nil {
 			return nil, err
 		}

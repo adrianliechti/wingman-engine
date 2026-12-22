@@ -57,7 +57,8 @@ type Program struct {
 	KVBytesPerToken     int64
 	WindowBytesPerToken int64
 	Window, Slots       int
-	Output              int // first operation needed only for the last token
+	VisionAttention     bool // local attention can see all patches in the current image
+	Output              int  // first operation needed only for the last token
 }
 type Packed interface {
 	Format() string
@@ -81,8 +82,10 @@ type Step struct {
 	MinPosition                int // skip batches ending before this zero-based position
 	KVBits                     int
 	Bidirectional              bool
-	Iteration                  int  // one-based, sequential proposal within a masked block
-	Indirect                   bool // W lists the absolute key positions for this attention row
+	Iteration                  int     // one-based, sequential proposal within a masked block
+	Indirect                   bool    // W lists the absolute key positions for this attention row
+	Theta                      float64 // optional rotary base for this layer
+	GELU                       bool    // expert activation instead of SiLU
 	QueryScale                 float32
 	Epsilon                    float32
 }

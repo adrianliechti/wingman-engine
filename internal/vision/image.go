@@ -15,6 +15,15 @@ type Frame struct {
 }
 
 func (e *Encoder) Frame(a, b image.Image, video bool) (Frame, error) {
+	return e.frame(a, b, video, 0)
+}
+
+// VideoFrame uses the whole clip's pixel budget for Omni's temporal pairs.
+func (e *Encoder) VideoFrame(a, b image.Image, frames int) (Frame, error) {
+	return e.frame(a, b, true, frames)
+}
+
+func (e *Encoder) frame(a, b image.Image, video bool, frames int) (Frame, error) {
 	if a == nil || b == nil || a.Bounds().Empty() || a.Bounds().Size() != b.Bounds().Size() {
 		return Frame{}, fmt.Errorf("expected nonempty frames of equal size")
 	}
@@ -22,10 +31,25 @@ func (e *Encoder) Frame(a, b image.Image, video bool) (Frame, error) {
 	if w > 32768 || h > 32768 || w*h > 64<<20 {
 		return Frame{}, fmt.Errorf("image dimensions %dx%d exceed limit", w, h)
 	}
-	size := e.patch * 2
+	size := e.patch * e.mergeSize()
 	x, y := float64(w)/float64(size), float64(h)/float64(size)
 	var cols, rows int
 	switch e.kind {
+	case Gemma:
+		budget := 280
+		if video {
+			budget = 70
+		}
+		// Scale the pixel dimensions before dividing by the pooling
+		// stride. Premature rounding can discard a whole row or column.
+		scale := math.Sqrt(float64(budget*size*size) / float64(w*h))
+		cols, rows = int(float64(w)*scale/float64(size)), int(float64(h)*scale/float64(size))
+		if cols == 0 {
+			cols, rows = 1, min(budget, h/w)
+		}
+		if rows == 0 {
+			cols, rows = min(budget, w/h), 1
+		}
 	case Inkling:
 		cols, rows = int(math.Ceil(x)), int(math.Ceil(y))
 		if cols*rows > 16384 {
@@ -36,19 +60,38 @@ func (e *Encoder) Frame(a, b image.Image, video bool) (Frame, error) {
 		cols = (max(1, int(math.RoundToEven(float64(w)/scale))) + size - 1) / size
 		rows = (max(1, int(math.RoundToEven(float64(h)/scale))) + size - 1) / size
 	case Qwen:
+		lo, hi, temporal := 64, 1024, 1
+		if video && e.omni && frames > 0 {
+			// Apply the pixel budget to the full clip, including a
+			// repeated final frame. Per-frame rounding changes the grid.
+			// processor_config.json specifies 4,096 to 25,165,824
+			// pixels for video, in units of 32×32 merged patches.
+			lo, hi, temporal = 4, 24576, 2*((frames+1)/2)
+			if min(w, h) < size {
+				scale := float64(size) / float64(min(w, h))
+				x = math.Floor(float64(w)*scale) / float64(size)
+				y = math.Floor(float64(h)*scale) / float64(size)
+			}
+		} else if video {
+			lo, hi = 4, 256
+		} else if e.omni {
+			lo, hi = 256, 1280
+		}
 		if max(x, y) > 200*min(x, y) {
 			return Frame{}, fmt.Errorf("Qwen image aspect ratio exceeds 200")
 		}
-		lo, hi := 64, 1024
-		if video {
-			lo, hi = 4, 256
-		}
 		cols, rows = max(1, int(math.RoundToEven(x))), max(1, int(math.RoundToEven(y)))
-		if cols*rows > hi {
-			scale := math.Sqrt(float64(hi) / (x * y))
-			cols, rows = max(1, int(x*scale)), max(1, int(y*scale))
-		} else if cols*rows < lo {
-			scale := math.Sqrt(float64(lo) / (x * y))
+		area := float64(temporal) * x * y
+		if temporal*cols*rows > hi {
+			if e.omni {
+				scale := math.Sqrt(area / float64(hi))
+				cols, rows = max(1, int(x/scale)), max(1, int(y/scale))
+			} else {
+				scale := math.Sqrt(float64(hi) / area)
+				cols, rows = max(1, int(x*scale)), max(1, int(y*scale))
+			}
+		} else if temporal*cols*rows < lo {
+			scale := math.Sqrt(float64(lo) / area)
 			cols, rows = int(math.Ceil(x*scale)), int(math.Ceil(y*scale))
 		}
 	case Muse:
@@ -84,7 +127,7 @@ type tap struct {
 }
 
 // Separable antialiasing filters. The trained processors use area (Pixtral),
-// Lanczos (Muse), or bicubic (Qwen). Inkling pads the original image.
+// Lanczos (Muse), or bicubic (Qwen and Gemma). Inkling pads the original image.
 func filter(src, dst int, kind string) [][]tap {
 	table := make([][]tap, dst)
 	scale := float64(src) / float64(dst)
@@ -136,9 +179,35 @@ func filter(src, dst int, kind string) [][]tap {
 	return table
 }
 
+// The Gemma and Omni processors resize byte images before rescaling.
+// Each axis uses signed 16-bit filter coefficients and rounds its result
+// to a byte. Keeping fractional pixels changes the patch embeddings.
+func byteFilter(table [][]tap) {
+	var peak float64
+	for _, taps := range table {
+		for _, t := range taps {
+			peak = max(peak, float64(t.weight))
+		}
+	}
+	scale := 1.0
+	for scale < 1<<22 && math.Round(2*peak*scale) < 1<<15 {
+		scale *= 2
+	}
+	for _, taps := range table {
+		for i, t := range taps {
+			taps[i].weight = float32(math.Round(float64(t.weight)*scale) / scale)
+		}
+	}
+}
+
 func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 	b := src.Bounds()
 	fx, fy := filter(b.Dx(), w, e.kind), filter(b.Dy(), h, e.kind)
+	bytePixels := e.kind == Gemma || e.omni
+	if bytePixels {
+		byteFilter(fx)
+		byteFilter(fy)
+	}
 	row := image.NewRGBA(image.Rect(0, 0, b.Dx(), 1))
 	temp := make([]float32, 3*w*b.Dy())
 	for y := range b.Dy() {
@@ -149,6 +218,11 @@ func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 			for _, t := range taps {
 				for c := range 3 {
 					dst[c] += float32(row.Pix[4*t.index+c]) * t.weight
+				}
+			}
+			if bytePixels {
+				for c, v := range dst {
+					dst[c] = float32(int(min(255, max(0, v)) + 0.5))
 				}
 			}
 		}
@@ -168,6 +242,9 @@ func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 					v += temp[(t.index*w+x)*3+c] * t.weight
 				}
 				v = min(255, max(0, v))
+				if bytePixels {
+					v = float32(int(v + 0.5))
+				}
 				if len(taps) == 0 || len(fx[x]) == 0 {
 					v = -1
 				}
@@ -180,10 +257,11 @@ func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 
 func (e *Encoder) patchify(f Frame) []float32 {
 	p := e.patch
-	w, h := 2*f.Width*p, 2*f.Height*p
-	patches := make([]float32, 4*f.Width*f.Height*e.patches.in)
+	merge := e.mergeSize()
+	w, h := merge*f.Width*p, merge*f.Height*p
+	patches := make([]float32, merge*merge*f.Width*f.Height*e.patches.in)
 	frames := []image.Image{f.A}
-	if e.Video() {
+	if e.kind == Qwen || e.kind == Muse {
 		frames = append(frames, f.B)
 	}
 	for t, frame := range frames {
@@ -200,7 +278,7 @@ func (e *Encoder) patchify(f Frame) []float32 {
 						i += (3*t + c) * p * p
 					case Mistral:
 						i += c * p * p
-					case Inkling:
+					case Inkling, Gemma:
 						i = i*3 + c
 					}
 					patches[row*e.patches.in+i] = pixels[(y*w+x)*3+c]

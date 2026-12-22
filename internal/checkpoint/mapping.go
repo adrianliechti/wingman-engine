@@ -12,6 +12,21 @@ import (
 	"syscall"
 )
 
+func (w *Weight) mapSource(f *os.File, offset, size int64) bool {
+	st, err := f.Stat()
+	if err != nil || offset < 0 || size > st.Size()-offset {
+		return false
+	}
+	prefix := offset % int64(os.Getpagesize())
+	data, err := syscall.Mmap(int(f.Fd()), offset-prefix, int(size+prefix), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	if err != nil {
+		return false
+	}
+	w.mapping = data
+	w.Data = data[prefix:]
+	return true
+}
+
 // Cache updates use rename, keeping active mappings immutable.
 func (w *Weight) mapCache(path string, length int) bool {
 	if length < 1<<20 {

@@ -38,7 +38,7 @@ func (e *Engine) resume(ids []int) (int, error) {
 	if (e.cfg.Ink != nil || e.cfg.Q4 != nil || e.cfg.M5 != nil) && shared != len(e.prefix) {
 		// An arbitrary KV prefix does not restore a recurrent decoder.
 		if e.savedAt > 0 && shared >= e.savedAt {
-			if err := e.run.checkpoint(false); err != nil {
+			if err := e.run.Checkpoint(false); err != nil {
 				return 0, err
 			}
 			shared = e.savedAt
@@ -49,7 +49,7 @@ func (e *Engine) resume(ids []int) (int, error) {
 	// A ring may have evicted keys needed by a much earlier branch. Keep
 	// the high-water mark even when the user rewinds more than once.
 	if shared < e.rewindFloor {
-		if e.savedWindow && shared >= e.savedAt && e.run.windowCheckpoint(false) {
+		if e.savedWindow && shared >= e.savedAt && e.run.WindowCheckpoint(false) {
 			// Linear KV has never been overwritten before this boundary.
 			// Restore only the matching window and re-evaluate the suffix.
 			shared, e.rewindFloor = e.savedAt, e.savedAt
@@ -76,13 +76,13 @@ func (e *Engine) advance(ctx context.Context, input []int, prompt bool) ([]float
 	if !prompt {
 		e.protectWindow(len(input))
 	}
-	logits, err := e.run.forward(ctx, input, len(e.prefix))
+	logits, err := e.run.Forward(ctx, input, len(e.prefix))
 	if err != nil {
 		return nil, err
 	}
 	e.record(input, len(input))
 	if prompt {
-		if err := e.run.checkpoint(true); err != nil {
+		if err := e.run.Checkpoint(true); err != nil {
 			return nil, err
 		}
 		e.promptLogits = append(e.promptLogits[:0], logits...)
@@ -155,12 +155,12 @@ func (e *Engine) rewindAfter(written int) int {
 	return e.rewindFloor
 }
 
-// Only copy Muse's sliding KV when the next write would first evict
+// Only copy sliding KV when the next write would first evict
 // history needed to retry this prompt. Short replies incur no copy.
 func (e *Engine) protectWindow(written int) {
-	if e.cfg.Muse != nil && e.savedAt > 0 && !e.savedWindow &&
+	if (e.cfg.Muse != nil || e.cfg.Gemma != nil) && e.savedAt > 0 && !e.savedWindow &&
 		e.rewindFloor <= e.savedAt && e.rewindAfter(written) > e.savedAt {
-		e.savedWindow = e.run.windowCheckpoint(true)
+		e.savedWindow = e.run.WindowCheckpoint(true)
 	}
 }
 
