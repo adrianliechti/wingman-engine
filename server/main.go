@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -53,6 +54,7 @@ func main() {
 	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "routed expert bits (4 or 8, 0 inherits -bits)")
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
+	sessionMiB := flag.Int64("session-cache-mib", 0, "extra MiB for idle conversations selected by prompt_cache_key")
 	flag.BoolVar(&opts.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
 	flag.StringVar(&opts.DFlash2, "dflash2", "", "name or path of the matching Muse DFlash-2 assistant")
 	flag.BoolVar(&opts.DraftTree, "draft-tree", false, "verify alternative Muse DFlash-2 branches on CUDA or Metal")
@@ -60,6 +62,10 @@ func main() {
 	flag.IntVar(&opts.Context, "context", 0, "context length")
 	sampling := flag.Bool("model-sampling", false, "use model-recommended sampling settings")
 	flag.Parse()
+	if *sessionMiB < 0 || *sessionMiB > math.MaxInt64>>20 {
+		log.Fatal("invalid -session-cache-mib")
+	}
+	opts.SessionCacheBytes = *sessionMiB << 20
 	if *model == "" {
 		*model = engine.DefaultModel
 	}

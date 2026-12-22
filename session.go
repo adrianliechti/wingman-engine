@@ -1,0 +1,136 @@
+package engine
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/adrianliechti/wingman-engine/internal/graph"
+)
+
+// A session tracks the tokens represented by the bound decoder history.
+// The checkpoint at savedAt also lets an agent retry an edited response.
+type session struct {
+	cacheKey     string
+	mediaKey     [32]byte
+	expires      time.Time
+	prefix       []int
+	promptLogits []float32
+	reuseLimit   int
+	savedAt      int
+	savedWindow  bool
+	rewindFloor  int
+}
+
+func (s *session) resetPrefix() { *s = session{} }
+
+func (s *session) bytes(state graph.Session) int64 {
+	return state.Bytes() + int64(cap(s.prefix))*(strconv.IntSize/8) + int64(cap(s.promptLogits))*4 + int64(len(s.cacheKey))
+}
+
+type cachedSession struct {
+	session
+	state graph.Session
+	size  int64
+}
+
+// The active session is part of the base model allocation. The budget
+// covers only idle sessions, ordered from least to most recently used.
+// All access, including eviction and shutdown, is under the engine slot.
+type sessionCache struct {
+	budget, used int64
+	idle         []cachedSession
+}
+
+func (c *sessionCache) close() {
+	for _, s := range c.idle {
+		s.state.Close()
+	}
+	*c = sessionCache{}
+}
+
+func (c *sessionCache) remove(i int) cachedSession {
+	s := c.idle[i]
+	c.used -= s.size
+	c.idle = slices.Delete(c.idle, i, i+1)
+	return s
+}
+
+func (e *Engine) beginSession(key string, media [32]byte, mark int) {
+	now := time.Now()
+	c := &e.sessions
+	if c.budget > 0 {
+		c.idle = slices.DeleteFunc(c.idle, func(s cachedSession) bool {
+			if now.Before(s.expires) {
+				return false
+			}
+			s.state.Close()
+			c.used -= s.size
+			return true
+		})
+		if key != e.cacheKey || len(e.prefix) == 0 {
+			e.switchSession(key, now)
+		}
+	}
+	if mark == 0 || key != e.cacheKey || media != e.mediaKey || !now.Before(e.expires) {
+		e.resetPrefix()
+		e.cacheKey, e.mediaKey = strings.Clone(key), media
+	}
+}
+
+func (e *Engine) endSession(ttl time.Duration, mark int) {
+	if mark == 0 {
+		e.resetPrefix()
+		return
+	}
+	if ttl == 0 {
+		ttl = 30 * time.Minute
+	}
+	e.expires = time.Now().Add(ttl)
+}
+
+func (e *Engine) switchSession(key string, now time.Time) {
+	c := &e.sessions
+	// Take the requested history out of the budget first. A single idle
+	// slot is enough to switch back and forth without any allocations.
+	var next cachedSession
+	for i := range c.idle {
+		if c.idle[i].cacheKey == key {
+			next = c.remove(i)
+			break
+		}
+	}
+	current := e.run.Session()
+	size := e.bytes(current)
+	keep := len(e.prefix) > 0 && now.Before(e.expires) && size <= c.budget
+	if keep {
+		for size > c.budget-c.used {
+			old := c.remove(0)
+			if next.state == nil {
+				// Recycle an evicted allocation. A cold forward at position
+				// zero initializes the histories just like a key change.
+				next.state = old.state
+			} else {
+				old.state.Close()
+			}
+		}
+		if next.state == nil {
+			var err error
+			next.state, err = e.run.NewSession()
+			if err != nil {
+				// Optional retention must never prevent a cold request.
+				return
+			}
+		}
+		c.idle = append(c.idle, cachedSession{e.session, current, size})
+		c.used += size
+	} else if next.state == nil {
+		return
+	}
+	e.run.BindSession(next.state)
+	e.session = next.session
+	if !keep {
+		current.Close()
+	}
+}

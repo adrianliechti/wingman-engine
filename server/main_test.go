@@ -67,7 +67,7 @@ func TestCacheControl(t *testing.T) {
 	if err := testmodel.Write(dir); err != nil {
 		t.Fatal(err)
 	}
-	e, err := engine.Open(dir, engine.Options{})
+	e, err := engine.Open(dir, engine.Options{SessionCacheBytes: 32 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,12 +121,16 @@ func TestCacheControl(t *testing.T) {
 	if got := chat(start+`one"}]}`, explicit); got != 0 {
 		t.Fatal(got)
 	}
-	if got := chat(start+`two"}]}`, explicit); got < 1 || got >= 63 {
-		t.Fatalf("explicit cache hit %d", got)
+	shared := chat(start+`two"}]}`, explicit)
+	if shared < 1 || shared >= 63 {
+		t.Fatalf("explicit cache hit %d", shared)
 	}
 	const resp = `{"model":"tiny","input":"hello","prompt_cache_key":"responses"}`
 	if got := send("responses", resp); got != 0 {
 		t.Fatal(got)
+	}
+	if got := chat(start+`three"}]}`, explicit); got != shared {
+		t.Fatalf("returning to chat reused %d, want %d", got, shared)
 	}
 	if got := send("responses", resp); got != 63 {
 		t.Fatalf("Responses retry hit %d", got)

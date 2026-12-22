@@ -1,5 +1,6 @@
 // Package engine runs a local Hugging Face checkpoint. Generate is synchronous,
-// lazy and cancelable. Each engine owns a single reusable KV cache.
+// lazy and cancelable. An engine runs one request at a time and can retain
+// independent conversation histories over the same weights and workspace.
 package engine
 
 import (
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
@@ -28,17 +28,18 @@ import (
 )
 
 type Options struct {
-	MTP             bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
-	DFlash2         string // directory containing the paired Muse assistant
-	DraftTree       bool   // verify alternative DFlash-2 branches on CUDA or Metal
-	DraftTokens     int    // maximum speculative tokens per verification, 0 for model default
-	KVBits          int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
-	Backend         string // cpu (default), metal or cuda
-	Bits            int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
-	ExpertBits      int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
-	ExpertGroupSize int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
-	CacheDir        string // defaults to WeightsDir(), "-" disables disk caching
-	Context         int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
+	MTP               bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
+	DFlash2           string // directory containing the paired Muse assistant
+	DraftTree         bool   // verify alternative DFlash-2 branches on CUDA or Metal
+	DraftTokens       int    // maximum speculative tokens per verification, 0 for model default
+	KVBits            int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
+	Backend           string // cpu (default), metal or cuda
+	Bits              int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
+	ExpertBits        int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
+	ExpertGroupSize   int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
+	CacheDir          string // packed weights, defaults to WeightsDir(), "-" disables disk caching
+	SessionCacheBytes int64  // extra memory for idle generation sessions, zero keeps only the active session
+	Context           int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
 }
 
 type Message = model.Message
@@ -81,35 +82,33 @@ type Chunk struct {
 	Stop                                    string
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
+	SessionBytes                            int64 // cost to retain this conversation when the session cache is enabled
 }
 
 // ErrInvalidRequest identifies input that the selected model cannot accept.
 var ErrInvalidRequest = model.ErrInvalidRequest
 
 type Engine struct {
-	encoder                    *jina.Model
-	vision                     *vision.Encoder
-	visionErr                  error
-	mediaKey                   [32]byte
-	cacheKey                   string
-	expires                    time.Time
-	reuseLimit                 int
-	savedAt                    int
-	savedWindow                bool
-	promptLogits               []float32
-	cfg                        config
-	tok                        *tokenizer.BPE
-	limit                      int
-	slot                       chan struct{}
-	run                        graph.Executor
-	draftTokens                int
-	draftTree                  bool
-	prefix                     []int
-	window, slots, rewindFloor int
+	session
+	sessions      sessionCache
+	encoder       *jina.Model
+	vision        *vision.Encoder
+	visionErr     error
+	cfg           config
+	tok           *tokenizer.BPE
+	limit         int
+	slot          chan struct{}
+	run           graph.Executor
+	draftTokens   int
+	draftTree     bool
+	window, slots int
 }
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.SessionCacheBytes < 0 {
+		return nil, errors.New("session cache size must be non-negative")
+	}
 	if opts.Bits != 0 && opts.Bits != 4 && opts.Bits != 8 {
 		return nil, errors.New("bits must be 0, 4 or 8")
 	}
@@ -239,6 +238,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		}
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
+	e.sessions.budget = opts.SessionCacheBytes
 	if c.Jina == "" {
 		e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
 	}
@@ -315,6 +315,7 @@ func (e *Engine) Close() {
 		e.encoder = nil
 	}
 	if e.run != nil {
+		e.sessions.close()
 		e.run.Close()
 		e.run = nil
 		e.resetPrefix()
@@ -488,22 +489,8 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			yield(Chunk{}, err)
 			return
 		}
-		if key != e.mediaKey || r.Cache.Key != e.cacheKey || (!e.expires.IsZero() && !time.Now().Before(e.expires)) || mark == 0 {
-			e.resetPrefix()
-		}
-		e.cacheKey = r.Cache.Key
-		e.mediaKey = key
-		defer func() {
-			if mark == 0 {
-				e.resetPrefix()
-				return
-			}
-			ttl := r.Cache.TTL
-			if ttl == 0 {
-				ttl = 30 * time.Minute
-			}
-			e.expires = time.Now().Add(ttl)
-		}()
+		e.beginSession(r.Cache.Key, key, mark)
+		defer e.endSession(r.Cache.TTL, mark)
 		shared, err := e.resume(ids[:mark])
 		if err != nil {
 			e.resetPrefix()
@@ -634,6 +621,9 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		}
 		if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
 			return
+		}
+		if e.sessions.budget > 0 && mark > 0 {
+			final.SessionBytes = e.session.bytes(e.run.Session())
 		}
 		yield(final, nil)
 	}

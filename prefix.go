@@ -8,18 +8,6 @@ import (
 	"unicode/utf8"
 )
 
-// The live cache represents the current conversation. A single checkpoint
-// at the end of the last prompt lets an agent retry or rewrite the response
-// (for example, after serializing tool arguments) without replaying the prompt.
-func (e *Engine) resetPrefix() {
-	e.mediaKey = [32]byte{}
-	e.prefix = nil
-	e.reuseLimit = 0
-	e.promptLogits = nil
-	e.savedAt, e.rewindFloor = 0, 0
-	e.savedWindow = false
-}
-
 func (e *Engine) resume(ids []int) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -92,7 +80,8 @@ func (e *Engine) advance(ctx context.Context, input []int, prompt bool) ([]float
 	return logits, nil
 }
 
-// CacheControl scopes reuse to a single in-memory conversation. Explicit
+// CacheControl selects an in-memory conversation by Key. An empty key
+// selects the default conversation. All reuse requires matching tokens. Explicit
 // mode saves through a one-based message number, optionally stopping at a
 // byte offset in its text. With no marker, explicit mode bypasses the cache.
 type CacheControl struct {

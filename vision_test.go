@@ -45,6 +45,7 @@ func visionRequest(parts ...Part) Request {
 
 func TestVisionPrompt(t *testing.T) {
 	e, _ := visionFixture(t)
+	e.sessions.budget = 32 << 20
 	red := solid(color.RGBA{255, 0, 0, 255})
 	blue := solid(color.RGBA{0, 0, 255, 255})
 	r := visionRequest(Part{Text: "<|image_pad|>"}, Part{Image: red}, Part{Text: "then"}, Part{Video: []image.Image{blue, red, blue}}, Part{Text: "?"})
@@ -76,9 +77,16 @@ func TestVisionPrompt(t *testing.T) {
 		t.Fatal(first, err)
 	}
 	logits := slices.Clone(e.promptLogits)
+	other := Request{Prompt: "another session", MaxTokens: 1, Cache: CacheControl{Key: "other"}}
+	if _, _, err := collect(e, other); err != nil {
+		t.Fatal(err)
+	}
 	_, again, err := collect(e, r)
 	if err != nil || again.CachedTokens != first.InputTokens {
 		t.Fatal(again, err)
+	}
+	if _, _, err := collect(e, other); err != nil {
+		t.Fatal(err)
 	}
 	draw.Draw(red, red.Bounds(), blue, blue.Bounds().Min, draw.Src)
 	_, changed, err := collect(e, r)

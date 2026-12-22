@@ -17,6 +17,7 @@ import (
 // can't stop the test at EOS or introduce invalid UTF-8.
 func checkPrefix(t *testing.T, e *Engine) {
 	t.Helper()
+	checkSessionSwitch(t, e.run)
 	ctx := context.Background()
 	test := func(ids []int, prompt bool) []float32 {
 		t.Helper()
@@ -99,6 +100,14 @@ func checkPrefix(t *testing.T, e *Engine) {
 	if !e.savedWindow || e.rewindFloor <= len(base) {
 		t.Fatal("missed first ring eviction")
 	}
+	withOtherSession(t, e.run, func() {
+		if _, err := e.run.Forward(ctx, prompt[:32], 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.run.Checkpoint(true); err != nil || !e.run.WindowCheckpoint(true) {
+			t.Fatal("cannot checkpoint other window", err)
+		}
+	})
 	if n, err := e.resume(append(slices.Clone(base), 31)); err != nil || n != len(base) {
 		t.Fatal("failed to restore prompt after eviction", n, err)
 	}
@@ -152,7 +161,7 @@ func TestWindowCheckpoint(t *testing.T) {
 		{"restore-failed", 0, 1},
 	} {
 		p := &windowProbe{failSave: tc.mode == "save-failed", failRestore: tc.mode == "restore-failed"}
-		e := Engine{cfg: c, run: p, savedAt: 64, prefix: make([]int, 64), slots: 36, window: 32}
+		e := Engine{cfg: c, run: p, session: session{savedAt: 64, prefix: make([]int, 64)}, slots: 36, window: 32}
 		// A failed draft can touch more rows than it commits. Once the
 		// first key is evicted, a later write cannot recover the window.
 		for range 12 {

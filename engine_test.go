@@ -136,15 +136,19 @@ func TestCancellationAndClose(t *testing.T) {
 }
 
 func TestConcurrentGeneration(t *testing.T) {
-	e := fixture(t, Options{})
+	e := fixture(t, Options{SessionCacheBytes: 32 << 20})
 	var wg sync.WaitGroup
 	for i := range 6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			text, _, err := collect(e, Request{Messages: []Message{{Role: "user", Text: strings.Repeat("x", i+1)}}})
-			if err != nil || text != "OK" {
-				t.Errorf("%q %v", text, err)
+			key := strings.Repeat("x", i+1)
+			r := Request{Messages: []Message{{Role: "user", Text: key}}, Cache: CacheControl{Key: key}}
+			for pass := range 2 {
+				text, end, err := collect(e, r)
+				if err != nil || text != "OK" || end.CachedTokens != pass*end.InputTokens {
+					t.Errorf("%q %+v %v", text, end, err)
+				}
 			}
 		}()
 	}

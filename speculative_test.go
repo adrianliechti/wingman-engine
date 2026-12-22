@@ -707,6 +707,22 @@ func checkPredictors(t *testing.T, backend string) {
 							t.Fatalf("KV%d proposals %v want %v", bits, guesses, want)
 						}
 					}
+					if i == 1 {
+						// Exercise target taps, draft caches, pooled keys and the
+						// cursor after a different session has used the predictor.
+						withOtherSession(t, device, func() {
+							other := slices.Clone(prefix)
+							slices.Reverse(other)
+							run(device, other, 0)
+							if _, err := draft.Propose(ctx, other, 42, width); err != nil {
+								t.Fatal(err)
+							}
+						})
+						again, err := draft.Propose(ctx, prefix, token, width)
+						if err != nil || !slices.Equal(again, guesses) {
+							t.Fatalf("KV%d switched proposals %v want %v: %v", bits, again, guesses, err)
+						}
+					}
 					for _, id := range guesses {
 						if id < 0 || id >= c.Vocab {
 							t.Fatal(id)

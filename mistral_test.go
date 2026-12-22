@@ -18,6 +18,7 @@ func TestMistral(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ref.Close()
+	checkSessionSwitch(t, ref)
 	ids := []int{1, 12, 23, 7, 10, 69}
 	eval := func(pos int, ids []int) []float32 {
 		logits, err := ref.Forward(context.Background(), ids, pos)

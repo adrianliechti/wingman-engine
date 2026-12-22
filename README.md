@@ -1264,11 +1264,21 @@ Reranking also accepts `instruction`, `return_documents` and `return_embeddings`
 
 ### Prompt reuse
 
-Send the full history on each turn. The engine compares rendered token IDs automatically, even when the client omits `prompt_cache_key`. It retains one active conversation per engine. A different key replaces the previous conversation. A key alone can never bypass token matching. The default idle lifetime is 30 minutes, checked on the next request.
+Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.
+
+To switch between coding sessions without replaying each prompt, give the server a memory budget for idle conversations. Use a stable, distinct `prompt_cache_key` for each conversation in Chat or Responses.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-cache-mib 1024
+```
+
+The budget is **in addition to the active session**. Weights and temporary workspaces are shared. Each session keeps its own decoder history, checkpoints, token IDs and prompt logits. Switching rebinds the buffers on the same device. Requests still run one at a time. The engine discards expired sessions on the next request (default lifetime 30 minutes) and evicts the least recently used idle sessions first. If a session exceeds the budget, switching away discards it. Closing the engine releases all sessions.
+
+When sizing the budget, allow for the configured context, KV precision, predictor and any saved sliding windows. With 4,096 tokens of context and FP32 KV on the Spark, a short conversation used about 661 MiB for Qwen4 INT4 with two MTP proposals and 459 MiB for Muse INT4 with DFlash-2 tree decoding. The budget counts allocated buffers and cache keys. Allocator overhead and runtime bookkeeping are separate.
 
 For an explicit boundary, send `"prompt_cache_options":{"mode":"explicit","ttl":"30m"}` and mark a text content part with `"prompt_cache_breakpoint":{"mode":"explicit"}`. Without a marked part, explicit mode bypasses reuse. The response reports hits under `usage.prompt_tokens_details.cached_tokens` for chat and `usage.input_tokens_details.cached_tokens` for Responses.
 
-In a Qwen4 4-bit API test on the Spark with `-mtp`, the model requested an `inventory` function. Sending its call and the simulated result back with the original messages and tool definition reused 151 of 189 input tokens, with no cache key. An explicit breakpoint on a shared question reused 39 of 49 tokens when the last word changed. Switching keys dropped the hit count to zero.
+In a Qwen4 4-bit API test on the Spark with `-mtp`, the model requested an `inventory` function. Sending its call and the simulated result back with the original messages and tool definition reused 151 of 189 input tokens, with no cache key. An explicit breakpoint on a shared question reused 39 of 49 tokens when the last word changed.
 
 The engine can resume a matching extension or restore one saved prompt boundary for a retry or edited response. Muse reserves one prompt batch of spare sliding cache rows, with a minimum of 512. If the next batch would evict history needed for a retry, it makes one in-memory copy of the target and assistant rings. With FP32 KV the target copy costs 195 MiB on Metal and 234 MiB on CUDA at the default batch sizes. DFlash-2 adds 100 MiB and 120 MiB respectively. Short replies need no extra copy. A branch before the saved recurrent state or a rewind beyond all retained windows requires a replay.
 
@@ -1590,6 +1600,8 @@ for chunk, err := range model.Generate(ctx, req) {
 ```
 
 Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs synchronously. Breaking the loop releases the generation slot. Each engine serializes requests. It continues an exact extension of the cached sequence and replays a changed prefix to rebuild the recurrent state. See [images and video](#images-and-video) for mixed content. Continuous batching and paged attention are outside this implementation.
+
+For [multiple conversations](#prompt-reuse), set `Options.SessionCacheBytes` when opening the model (for example, `1 << 30` for 1 GiB). Set `req.Cache.Key` to the conversation ID on each request. With caching enabled, the terminal chunk reports the cost of retaining the current session in `SessionBytes`. Use `CachedTokens` to check how much of the prompt was reused.
 
 ### Jina in Go
 
