@@ -168,6 +168,7 @@ void *wm_open(const char *source, char *error);
 void wm_close(void *device);
 void *wm_buffer(void *device, const void *data, size_t bytes);
 int wm_copy(void *device, void *dst, size_t dst_offset, void *src, size_t src_offset, size_t bytes);
+int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore);
 void *wm_contents(void *buffer);
 void *wm_mapped(void *device, void *page, size_t bytes);
 void wm_release(void *buffer);

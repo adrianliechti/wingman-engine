@@ -17,6 +17,7 @@ type session struct {
 	expires      time.Time
 	prefix       []int
 	promptLogits []float32
+	points       []promptCheckpoint
 	reuseLimit   int
 	savedAt      int
 	savedWindow  bool
@@ -26,7 +27,14 @@ type session struct {
 func (s *session) resetPrefix() { *s = session{} }
 
 func (s *session) bytes(state graph.Session) int64 {
-	return state.Bytes() + int64(cap(s.prefix))*(strconv.IntSize/8) + int64(cap(s.promptLogits))*4 + int64(len(s.cacheKey))
+	n := state.Bytes() + int64(cap(s.prefix))*(strconv.IntSize/8) + int64(cap(s.promptLogits))*4 + int64(len(s.cacheKey))
+	for _, p := range s.points {
+		n += int64(cap(p.state))
+		if p.at != s.savedAt { // The newest point owns promptLogits.
+			n += int64(cap(p.logits)) * 4
+		}
+	}
+	return n
 }
 
 type cachedSession struct {

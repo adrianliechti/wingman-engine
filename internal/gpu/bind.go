@@ -376,6 +376,17 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 		}
 	}
 	index := b.linkHistory()
+	b.layout = p.HistoryLayout(opt.Context)
+	for i, r := range b.layout {
+		slot, ok := index[bound[r.Buffer].ptr]
+		if !ok {
+			return errors.New("unbound decoder history")
+		}
+		b.layout[i].Slot = slot
+		if view := views[r.Buffer]; view.Storage != nil {
+			b.layout[i].Offset = view.Offset
+		}
+	}
 	if (p.Config.Type == "muse_glimmer" || p.Config.Type == "gemma4") && p.Slots < opt.Context {
 		for _, v := range p.SlidingKV() {
 			slot, ok := index[bound[v].ptr]

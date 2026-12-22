@@ -48,6 +48,7 @@ const kvPageRows = 4096
 type Executor struct {
 	*session
 	bindings                 []historyBinding
+	layout                   graph.HistoryLayout
 	mediaRows                map[int][]float32
 	inkling, visionAttention bool
 	draft                    *graph.Draft

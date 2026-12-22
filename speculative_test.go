@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -288,7 +289,7 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 		if _, err := e.advance(ctx, prompt[:length], false); err != nil {
 			t.Fatal(err)
 		}
-		if reused, err := e.resume(base); err != nil || reused != pos {
+		if reused, err := e.resume(ctx, base); err != nil || reused != pos {
 			t.Fatalf("reused %d/%d tokens after eviction, err %v", reused, pos, err)
 		}
 		tokens, branch, retry, err := tree.VerifyTree(ctx, first, pos, e.draftTokens)
@@ -708,6 +709,10 @@ func checkPredictors(t *testing.T, backend string) {
 						}
 					}
 					if i == 1 {
+						var buf bytes.Buffer
+						if err := device.SaveHistory(ctx, &buf, pos, true); err != nil {
+							t.Fatal(err)
+						}
 						// Exercise target taps, draft caches, pooled keys and the
 						// cursor after a different session has used the predictor.
 						withOtherSession(t, device, func() {
@@ -716,6 +721,12 @@ func checkPredictors(t *testing.T, backend string) {
 							run(device, other, 0)
 							if _, err := draft.Propose(ctx, other, 42, width); err != nil {
 								t.Fatal(err)
+							}
+							if err := device.LoadHistory(ctx, &buf, prefix, true); err != nil {
+								t.Fatal(err)
+							}
+							if fresh, err := draft.Propose(ctx, prefix, token, width); err != nil || !slices.Equal(fresh, guesses) {
+								t.Fatalf("KV%d rebuilt proposals %v want %v: %v", bits, fresh, guesses, err)
 							}
 						})
 						again, err := draft.Propose(ctx, prefix, token, width)

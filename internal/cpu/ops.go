@@ -100,11 +100,14 @@ func (b *Executor) step(op graph.Step, id, pos int) {
 			recurrent.GDP(dst[:n], history, x, y, vec, d, s, a)
 		}
 	case "pool":
+		// State() checkpoints the suffix. Keep the partial sum there,
+		// separate from the activation consumed by the next operation.
 		for j := range d {
 			if pos%4 == 0 {
-				dst[j] = 0
+				dst[d+j] = 0
 			}
-			dst[j] += x[s+j] * 0.25
+			dst[d+j] += x[s+j] * 0.25
+			dst[j] = dst[d+j]
 		}
 	case "index_score":
 		if complete := (pos + 1) / 4; complete > s {

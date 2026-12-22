@@ -35,6 +35,7 @@ type Table interface {
 // TableSession holds one conversation's token history over the open shards.
 type TableSession interface {
 	Fetch(dst []float32, ids []int, pos int) error
+	Resume(ids []int)
 	Checkpoint(save bool)
 	Rewind(count int)
 }

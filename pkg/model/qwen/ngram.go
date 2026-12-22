@@ -208,6 +208,17 @@ func (n *ngramSession) Checkpoint(save bool) {
 	}
 }
 
+// Resume rebuilds the last two lexical IDs without reading any embeddings.
+func (n *ngramSession) Resume(ids []int) {
+	n.history = [2]int{n.eos, n.eos}
+	for _, id := range ids[max(0, len(ids)-2):] {
+		n.history = [2]int{id, n.history[0]}
+		if id == n.eos {
+			n.history[1] = n.eos
+		}
+	}
+}
+
 // Rewind discards the rejected verification suffix without touching the
 // prompt checkpoint, including when the suffix contains an EOS.
 func (n *ngramSession) Rewind(count int) { n.history = n.previous[count-1] }

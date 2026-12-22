@@ -1,6 +1,9 @@
 package graph
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // Session owns one decoder's history and checkpoints. The executor closes
 // its bound session. The caller closes any sessions it keeps unbound.
@@ -20,5 +23,10 @@ type Executor interface {
 	Forward(ctx context.Context, ids []int, pos int) ([]float32, error)
 	Checkpoint(save bool) error
 	WindowCheckpoint(save bool) bool
+	// Prompt checkpoints share linear history until the branch point.
+	// Full snapshots also include those rows for use after a restart.
+	HistoryBytes(tokens int, full bool) int64
+	SaveHistory(ctx context.Context, w io.Writer, tokens int, full bool) error
+	LoadHistory(ctx context.Context, r io.Reader, ids []int, full bool) error
 	Close()
 }

@@ -28,18 +28,20 @@ import (
 )
 
 type Options struct {
-	MTP               bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
-	DFlash2           string // directory containing the paired Muse assistant
-	DraftTree         bool   // verify alternative DFlash-2 branches on CUDA or Metal
-	DraftTokens       int    // maximum speculative tokens per verification, 0 for model default
-	KVBits            int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
-	Backend           string // cpu (default), metal or cuda
-	Bits              int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
-	ExpertBits        int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
-	ExpertGroupSize   int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
-	CacheDir          string // packed weights, defaults to WeightsDir(), "-" disables disk caching
-	SessionCacheBytes int64  // extra memory for idle generation sessions, zero keeps only the active session
-	Context           int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
+	MTP                bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
+	DFlash2            string // directory containing the paired Muse assistant
+	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal
+	DraftTokens        int    // maximum speculative tokens per verification, 0 for model default
+	KVBits             int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
+	Backend            string // cpu (default), metal or cuda
+	Bits               int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
+	ExpertBits         int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
+	ExpertGroupSize    int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
+	CacheDir           string // packed weights, defaults to WeightsDir(), "-" disables disk caching
+	SessionCacheBytes  int64  // extra memory for idle generation sessions, zero keeps only the active session
+	Checkpoints        int    // prompt boundaries retained per session, defaults to one
+	CheckpointInterval int    // optional token interval for additional checkpoints during text prefill
+	Context            int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
 }
 
 type Message = model.Message
@@ -91,6 +93,8 @@ var ErrInvalidRequest = model.ErrInvalidRequest
 type Engine struct {
 	session
 	sessions      sessionCache
+	checkpoints   int
+	interval      int
 	encoder       *jina.Model
 	vision        *vision.Encoder
 	visionErr     error
@@ -108,6 +112,9 @@ type Engine struct {
 func Open(dir string, opts Options) (*Engine, error) {
 	if opts.SessionCacheBytes < 0 {
 		return nil, errors.New("session cache size must be non-negative")
+	}
+	if opts.Checkpoints < 0 || opts.CheckpointInterval < 0 || opts.CheckpointInterval > 0 && opts.Checkpoints < 2 {
+		return nil, errors.New("checkpoint count and interval must be non-negative and an interval requires at least two checkpoints")
 	}
 	if opts.Bits != 0 && opts.Bits != 4 && opts.Bits != 8 {
 		return nil, errors.New("bits must be 0, 4 or 8")
@@ -239,6 +246,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
 	e.sessions.budget = opts.SessionCacheBytes
+	e.checkpoints, e.interval = max(1, opts.Checkpoints), opts.CheckpointInterval
 	if c.Jina == "" {
 		e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
 	}
@@ -491,7 +499,7 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		}
 		e.beginSession(r.Cache.Key, key, mark)
 		defer e.endSession(r.Cache.TTL, mark)
-		shared, err := e.resume(ids[:mark])
+		shared, err := e.resume(ctx, ids[:mark])
 		if err != nil {
 			e.resetPrefix()
 			yield(Chunk{}, err)
@@ -511,6 +519,19 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 			e.reuseLimit = mark
 		}
 		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, Finish: MaxTokens}
+		if e.interval > 0 && mark > shared && len(media.spans) == 0 {
+			// Only materialize boundaries that will survive the prompt.
+			last := (mark - 1) / e.interval
+			for i := max(shared/e.interval+1, last-e.checkpoints+2); i <= last; i++ {
+				end := i * e.interval
+				if _, err := e.advance(ctx, ids[shared:end], true); err != nil {
+					e.resetPrefix()
+					yield(Chunk{}, err)
+					return
+				}
+				shared = end
+			}
+		}
 		if mark > shared && mark < len(ids) {
 			if _, err := e.advance(ctx, ids[shared:mark], true); err != nil {
 				e.resetPrefix()

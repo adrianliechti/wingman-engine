@@ -161,6 +161,14 @@ int wm_copy(void *device, void *dst, size_t d, void *src, size_t s, size_t bytes
 
 void *wm_contents(void *buffer) { return nullptr; }
 
+int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore) {
+    cudaStream_t stream = ((Device *)device)->stream;
+    char *gpu = (char *)buffer + offset;
+    cudaError_t rc = restore ? cudaMemcpyAsync(gpu, host, bytes, cudaMemcpyHostToDevice, stream)
+                             : cudaMemcpyAsync(host, gpu, bytes, cudaMemcpyDeviceToHost, stream);
+    return cudaStreamSynchronize(stream) == cudaSuccess && rc == cudaSuccess ? 0 : -1;
+}
+
 void *wm_mapped(void *, void *, size_t) { return nullptr; }
 
 unsigned int wm_fused_prompt_limit(void *device,const wm_op *ops,int count) {

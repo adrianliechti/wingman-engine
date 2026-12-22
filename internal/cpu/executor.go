@@ -16,6 +16,7 @@ type Executor struct {
 	mediaRows map[int][]float32
 	positions [][3]uint32
 	p         *graph.Program
+	layout    graph.HistoryLayout
 	values    map[*graph.Buffer][]float32
 	weights   map[*graph.Buffer]*checkpoint.Weight
 	rows      [][]float32
@@ -23,14 +24,14 @@ type Executor struct {
 
 // New binds a program to the caller's activation buffers and weights.
 // The caller keeps the weights and any on-demand embedding table open.
-func New(p *graph.Program, values map[*graph.Buffer][]float32, weights map[*graph.Buffer]*checkpoint.Weight) *Executor {
+func New(p *graph.Program, values map[*graph.Buffer][]float32, weights map[*graph.Buffer]*checkpoint.Weight, limit int) *Executor {
 	s := newSession(p)
 	for v, pitch := range p.Pitches() {
 		if p.IsHistory(v, pitch) {
 			s.history[v] = values[v]
 		}
 	}
-	b := &Executor{session: s, p: p, values: values, weights: weights}
+	b := &Executor{session: s, p: p, values: values, weights: weights, layout: p.HistoryLayout(limit)}
 	width := 0
 	for _, w := range weights {
 		width = max(width, w.Cols)

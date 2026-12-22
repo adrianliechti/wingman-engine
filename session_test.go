@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -255,5 +256,29 @@ func checkSessionSwitch(t *testing.T, r graph.Executor) {
 	checkpoint(false)
 	if !slices.Equal(retry, run([]int{33, 19}, n)) {
 		t.Fatal("switch changed checkpoint logits")
+	}
+	for _, full := range []bool{false, true} {
+		ctx := context.Background()
+		run(ids, 0)
+		var buf bytes.Buffer
+		if err := r.SaveHistory(ctx, &buf, n, full); err != nil || int64(buf.Len()) != r.HistoryBytes(n, full) {
+			t.Fatal("snapshot", full, buf.Len(), err)
+		}
+		suffix := []int{37, 88, 13, 4, 52, 91, 1}
+		want := run(suffix, n)
+		run([]int{99, 89, 79}, n+len(suffix))
+		restore := func() {
+			if err := r.LoadHistory(ctx, &buf, ids, full); err != nil || buf.Len() != 0 {
+				t.Fatal("restore", full, buf.Len(), err)
+			}
+			if !slices.Equal(want, run(suffix, n)) {
+				t.Fatalf("restoring full=%v changed continuation logits", full)
+			}
+		}
+		if full {
+			withOtherSession(t, r, restore)
+		} else {
+			restore()
+		}
 	}
 }

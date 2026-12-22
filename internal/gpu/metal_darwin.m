@@ -197,6 +197,13 @@ int wm_copy(void *device, void *dst, size_t d, void *src, size_t s, size_t bytes
 
 void *wm_contents(void *buffer) { return [(id<MTLBuffer>)buffer contents]; }
 
+int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore) {
+    char *data = (char *)wm_contents(buffer) + offset;
+    if (restore) memcpy(data, host, bytes);
+    else memcpy(host, data, bytes);
+    return 0;
+}
+
 // The Go owner retains the mapping until after this buffer is released.
 // The OS rounds each mmap to whole pages as required by Metal.
 void *wm_mapped(void *device, void *page, size_t bytes) {

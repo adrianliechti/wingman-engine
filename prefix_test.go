@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -37,14 +38,14 @@ func checkPrefix(t *testing.T, e *Engine) {
 	e.resetPrefix()
 	saved := test(base, true)
 	test(tail, false)
-	if n, err := e.resume(base); err != nil || n != len(base) {
+	if n, err := e.resume(ctx, base); err != nil || n != len(base) {
 		t.Fatal(n, err)
 	}
 	if !slices.Equal(saved, test(nil, true)) {
 		t.Fatal("changed prompt logits on retry")
 	}
 	test(tail, false)
-	n, err := e.resume(branch)
+	n, err := e.resume(ctx, branch)
 	if err != nil || n != len(base) {
 		t.Fatalf("unexpected shared prefix %d: %v", n, err)
 	}
@@ -65,7 +66,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 	test(prompt, true)
 	edit := slices.Clone(prompt)
 	edit[len(edit)-5]++
-	n, err = e.resume(edit)
+	n, err = e.resume(ctx, edit)
 	expected := len(edit) - 5
 	if e.cfg.Ink != nil { // Editing before the saved convolution checkpoint requires replay.
 		expected = 0
@@ -74,7 +75,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 		t.Fatal("missed resident prefix", n, err)
 	}
 	got = test(edit[n:], true)
-	if n, err = e.resume(edit[:12]); err != nil || n != 0 {
+	if n, err = e.resume(ctx, edit[:12]); err != nil || n != 0 {
 		t.Fatal("reused evicted KV", n, err)
 	}
 	want = test(edit, true)
@@ -108,7 +109,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 			t.Fatal("cannot checkpoint other window", err)
 		}
 	})
-	if n, err := e.resume(append(slices.Clone(base), 31)); err != nil || n != len(base) {
+	if n, err := e.resume(ctx, append(slices.Clone(base), 31)); err != nil || n != len(base) {
 		t.Fatal("failed to restore prompt after eviction", n, err)
 	}
 	if got = test(tail, false); !slices.Equal(got, want) {
@@ -172,7 +173,7 @@ func TestWindowCheckpoint(t *testing.T) {
 		if tc.mode == "change-prompt" {
 			ids[60] = 2
 		}
-		n, err := e.resume(ids)
+		n, err := e.resume(context.Background(), ids)
 		if err != nil || n != tc.reuse || p.saves != 1 || p.restores != tc.restores {
 			t.Errorf("%s reused %d tokens, %d saves, %d restores, err %v", tc.mode, n, p.saves, p.restores, err)
 		}
@@ -306,5 +307,109 @@ func TestCacheTextBeforeToolCalls(t *testing.T) {
 	whole, err := e.breakpoint(r, ids)
 	if err != nil || text == 0 || text >= whole || whole >= len(ids) || len(r.Messages[1].ToolCalls) != 1 {
 		t.Fatalf("text %d, call %d, prompt %d, error %v", text, whole, len(ids), err)
+	}
+}
+
+func TestCheckpointInterval(t *testing.T) {
+	dir := qFixture(t)
+	for _, bad := range []Options{{Checkpoints: -1}, {CheckpointInterval: -1}, {CheckpointInterval: 4, Checkpoints: 1}} {
+		if _, err := Open(dir, bad); err == nil {
+			t.Fatal("accepted invalid checkpoint options", bad)
+		}
+	}
+	e, err := Open(dir, Options{Checkpoints: 3, CheckpointInterval: 7, SessionCacheBytes: 32 << 20, KVBits: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	run := func(key, prompt string, want int) []float32 {
+		t.Helper()
+		_, end, err := collect(e, Request{Prompt: prompt, Cache: CacheControl{Key: key}, MaxTokens: 3})
+		if err != nil || end.CachedTokens != want || end.CacheWriteTokens != end.InputTokens-want {
+			t.Fatalf("%q hit %d want %d, %+v %v", key, end.CachedTokens, want, end, err)
+		}
+		if len(e.points) > 3 || e.points[len(e.points)-1].at != end.InputTokens {
+			t.Fatal("incorrect checkpoint boundaries")
+		}
+		return slices.Clone(e.promptLogits)
+	}
+	const base = "abcdefghijklmnopqrstuvw"
+	before := run("a", base, 0)
+	if len(e.points) != 3 || e.points[0].at != 14 || e.points[1].at != 21 {
+		t.Fatal("expected last two interval boundaries")
+	}
+	if e.bytes(e.run.Session()) < e.run.Session().Bytes()+int64(3*4*len(before))+3*e.run.HistoryBytes(14, false) {
+		t.Fatal("checkpoints missing from memory budget")
+	}
+	run("b", "other", 0)
+	if !slices.Equal(before, run("a", base, 23)) {
+		t.Fatal("retry logits")
+	}
+	edit := base[:18] + "XYZ"
+	if !slices.Equal(run("a", edit, 14), run("cold", edit, 0)) {
+		t.Fatal("edit logits")
+	}
+	run("a", base, 14) // The old 21-token branch is no longer valid.
+	run("a", base[:12]+"!", 0)
+}
+
+func TestMultipleCheckpoints(t *testing.T) { checkMultipleCheckpoints(t, "cpu") }
+
+func TestGPUMultipleCheckpoints(t *testing.T) {
+	backend := os.Getenv("WINGMAN_TEST_GPU")
+	if backend == "" {
+		t.Skip("run task test-gpu")
+	}
+	checkMultipleCheckpoints(t, backend)
+}
+
+func checkMultipleCheckpoints(t *testing.T, backend string) {
+	for _, dir := range []string{qFixture(t), museFixture(t), inklingFixture(t), gemmaFixture(t, true, false)} {
+		e, err := Open(dir, Options{Backend: backend, Checkpoints: 3, KVBits: 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(e.cfg.Type, func(t *testing.T) {
+			defer e.Close()
+			ctx := context.Background()
+			advance := func(ids []int, prompt bool) []float32 {
+				t.Helper()
+				v, err := e.advance(ctx, ids, prompt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return slices.Clone(v)
+			}
+			base := []int{21, 80, 7, 15, 90, 31, 75, 66, 85, 20, 35}
+			suffix := []int{2, 9, 12, 42, 33}
+			saved := advance(base, true)
+			want := advance(suffix, false)
+			e.resetPrefix()
+			advance(base[:3], true)
+			advance(base[3:], true)
+			advance([]int{101, 102, 103, 104}, true)
+			tail := make([]int, min(e.limit-15, max(20, e.slots+1)))
+			for j := range tail {
+				tail[j] = (13*j + 21) % 251
+			}
+			advance(tail, false)
+			if n, err := e.resume(ctx, base); err != nil || n != len(base) || len(e.points) != 2 {
+				t.Fatal(n, err)
+			}
+			check := func(a, b []float32) {
+				t.Helper()
+				for i, v := range a {
+					if !(math.Abs(float64(v-b[i])) < 1e-3) {
+						t.Fatalf("restored logit %d got %g want %g", i, b[i], v)
+					}
+				}
+			}
+			check(saved, advance(nil, true))
+			check(want, advance(suffix, true))
+			if n, err := e.resume(ctx, base[:3]); err != nil || n != 3 || len(e.points) != 1 {
+				t.Fatal(n, err)
+			}
+			check(saved, advance(base[3:], true))
+		})
 	}
 }
