@@ -118,13 +118,19 @@ kernel void wm_sampling_draw(device float *out [[buffer(0)]],device const wm_cho
         // Only scan individual weights in the selected tile.
         uint tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
         WM_PROB total=0;
-        for (uint i=0;i<tiles;i++) total+=weights[p.count+i];
-        WM_PROB mark=(WM_PROB(p.uniform)+WM_PROB(p.remainder))*total;
-        uint last=src[0].id;
+        uint lastTile=0;
         for (uint i=0;i<tiles;i++) {
             float sum=weights[p.count+i];
+            total+=sum;
+            if (sum>0) lastTile=i;
+        }
+        WM_PROB mark=(WM_PROB(p.uniform)+WM_PROB(p.remainder))*total;
+        uint last=src[0].id;
+        for (uint i=0;i<=lastTile;i++) {
+            float sum=weights[p.count+i];
             if (sum<=0) continue;
-            if (mark>=sum && i+1<tiles) {mark-=sum;continue;}
+            // A draw can round up to the total in single precision.
+            if (mark>=sum && i<lastTile) {mark-=sum;continue;}
             for (uint j=i*WM_SAMPLE_WIDTH;j<min((i+1)*WM_SAMPLE_WIDTH,p.count);j++) {
                 if (weights[j]>0) last=j;
                 mark-=weights[j];

@@ -61,6 +61,11 @@ func TestGPUTokenSelection(t *testing.T) {
 	x[vocab-1] = 10
 	pick(1, full, vocab-1)
 	x[vocab-1] = float32(math.Inf(-1))
+	// On Metal, a uniform very close to one may round to one. The last
+	// nonempty tile can precede thousands of masked tokens.
+	x[0], x[256] = 0, 0
+	pick(1, graph.Sampling{Temperature: 1, Uniform: math.Nextafter(1, 0)}, 256)
+	x[256] = float32(math.Inf(-1))
 	x[0], x[100], x[5000] = .3, .6, .7
 	d := graph.Sampling{TopK: 1, Reset: true, Penalty: 1}
 	pick(5000, d, 100)
