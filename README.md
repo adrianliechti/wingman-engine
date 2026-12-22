@@ -1251,6 +1251,13 @@ Both flags work independently in `wingman run` and the server. For example, to t
 task server REPO=Qwen/Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 -- -gpu-sampling -cuda-graphs
 ```
 
+To compare sampled decode throughput on the same prompt, run the following command with and without `GPU_SAMPLING=1 CUDA_GRAPHS=1`. Check the token checksum across runs. `RETRY=1` also checks that the cached retry returns exactly the same token IDs. On Metal, omit `CUDA_GRAPHS`.
+
+```sh
+task bench-sampled MODEL=Qwen4-35B-A3B BACKEND=cuda PROMPT="Write a Go Markdown renderer with unit tests." \
+  GENERATE=96 RUNS=2 RETRY=1 GPU_SAMPLING=1 CUDA_GRAPHS=1
+```
+
 ### Structured output
 
 Use `response_format` in Chat Completions or `text.format` in Responses. Both support `json_object` and `json_schema`. The engine checks each candidate token against the grammar before sampling.
