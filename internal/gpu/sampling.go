@@ -18,7 +18,8 @@ func (b *Executor) ForwardToken(ctx context.Context, token, pos int, p graph.Sam
 }
 
 func (b *Executor) pick(ctx context.Context, ops []C.wm_op, token, pos, count int, target bool, p graph.Sampling) (int, error) {
-	if b.sampleWork == nil || p.TopK < 1 || p.TopK > C.WM_SAMPLE_K || count < 1 || count > len(b.logits) || p.TopK > 1 && p.Temperature <= 0 {
+	if b.sampleWork == nil || p.TopK < 0 || p.TopK > C.WM_SAMPLE_K || count < 1 || count > len(b.logits) ||
+		p.TopK != 1 && p.Temperature <= 0 || p.TopK == 0 && p.TopP > 0 && p.TopP < 1 {
 		return -1, errors.New("invalid device sampling parameters")
 	}
 	uniform := C.float(p.Uniform)

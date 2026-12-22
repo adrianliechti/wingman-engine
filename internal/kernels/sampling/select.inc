@@ -50,13 +50,15 @@ kernel void wm_sampling_top(device wm_choice *out [[buffer(0)]],device const flo
                     seen[id]=used;
                     if (used) v-=p.penalty;
                 }
+                if (!p.k) seen[p.count+id]=wm_bits(v);
                 item.rank=wm_sampling_rank(v);
                 item.id=id;
             } else item=src[id];
         }
         localBest[i]=item;
     }
-    for (uint r=0;r<p.k;r++) {
+    uint k=p.k ? p.k : 1;
+    for (uint r=0;r<k;r++) {
         wm_choice best=localBest[0];
         uint winner=0;
         for (uint i=1;i<8;i++) {
@@ -70,21 +72,69 @@ kernel void wm_sampling_top(device wm_choice *out [[buffer(0)]],device const flo
         uint id=~wm_sampling_max(best.rank==rank ? ~best.id : 0u);
         if (!lane) {
             wm_choice item={rank,id};
-            out[row*p.k+r]=item;
+            out[row*k+r]=item;
         }
         if (id==best.id) localBest[winner].rank=0;
     }
 }
 
 #ifdef __CUDACC__
-__global__ void wm_sampling_draw(float *out,const wm_choice *src,wm_sampling p) {
+__global__ void wm_sampling_mass(float *weights,const wm_choice *src,wm_sampling p) {
+    uint row=blockIdx.x,lane=threadIdx.x;
+#else
+kernel void wm_sampling_mass(device float *weights [[buffer(0)]],device const wm_choice *src [[buffer(1)]],
+                             constant wm_sampling &p [[buffer(2)]],uint row [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+#endif
+    if (!src[0].rank || src[0].rank==0xffffffffu) return;
+    float high=wm_sampling_score(src[0].rank);
+    WM_PROB minimum=p.minP>0 ? WM_PROB(p.temperature)*log(WM_PROB(p.minP)) : -WM_PROB(INFINITY);
+    float total=0;
+    for (uint i=0;i<WM_SAMPLE_WIDTH;i+=32) {
+        uint id=row*WM_SAMPLE_WIDTH+i+lane;
+        if (id<p.count) {
+            float x=weights[id];
+            float mass=WM_PROB(x)-high<minimum ? 0 : float(exp(WM_PROB(x-high)/p.temperature));
+            weights[id]=mass;
+            total+=mass;
+        }
+    }
+    total=wm_sum(total);
+    if (!lane) weights[p.count+row]=total;
+}
+
+#ifdef __CUDACC__
+__global__ void wm_sampling_draw(float *out,const wm_choice *src,wm_sampling p,const float *weights) {
     if (threadIdx.x) return;
 #else
 kernel void wm_sampling_draw(device float *out [[buffer(0)]],device const wm_choice *src [[buffer(1)]],
-                             constant wm_sampling &p [[buffer(2)]],uint lane [[thread_index_in_threadgroup]]) {
+                             constant wm_sampling &p [[buffer(2)]],device const float *weights [[buffer(3)]],
+                             uint lane [[thread_index_in_threadgroup]]) {
     if (lane) return;
 #endif
     if (!src[0].rank || src[0].rank==0xffffffffu) {out[0]=-1;return;}
+    if (!p.k) {
+        // Use the same uniform draw and vocabulary order as the host.
+        // Only scan individual weights in the selected tile.
+        uint tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+        WM_PROB total=0;
+        for (uint i=0;i<tiles;i++) total+=weights[p.count+i];
+        WM_PROB mark=(WM_PROB(p.uniform)+WM_PROB(p.remainder))*total;
+        uint last=src[0].id;
+        for (uint i=0;i<tiles;i++) {
+            float sum=weights[p.count+i];
+            if (sum<=0) continue;
+            if (mark>=sum && i+1<tiles) {mark-=sum;continue;}
+            for (uint j=i*WM_SAMPLE_WIDTH;j<min((i+1)*WM_SAMPLE_WIDTH,p.count);j++) {
+                if (weights[j]>0) last=j;
+                mark-=weights[j];
+                if (mark<0) break;
+            }
+            break;
+        }
+        out[0]=float(last);
+        return;
+    }
     if (p.k==1) {out[0]=float(src[0].id);return;}
     // The shortlist is descending, with stable ascending token IDs on
     // ties. Apply min-p before the nucleus cutoff, as in the Go sampler.

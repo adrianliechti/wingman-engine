@@ -903,9 +903,9 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
 
 static size_t wm_encode_sample(WMMetal *m,id<MTLComputeCommandEncoder> enc,id<MTLBuffer> scores,
                                wm_sampling p,id<MTLBuffer> work) {
-    unsigned int tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
-    size_t src=p.count*sizeof(unsigned int),dst=src+tiles*p.k*sizeof(wm_choice);
-    size_t result=dst+tiles*p.k*sizeof(wm_choice);
+    wm_sample_plan b=wm_sample_buffers(p);
+    unsigned int tiles=b.tiles,count=p.count;
+    size_t src=b.src,dst=b.dst;
     [enc setComputePipelineState:m->pipeline[SAMPLING_TOP]];
     [enc setBuffer:scores offset:0 atIndex:1];
     [enc setBuffer:work offset:0 atIndex:3];
@@ -917,15 +917,22 @@ static size_t wm_encode_sample(WMMetal *m,id<MTLComputeCommandEncoder> enc,id<MT
         [enc dispatchThreadgroups:MTLSizeMake(tiles,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         size_t swap=src;src=dst;dst=swap;
         if (tiles==1) break;
-        p.count=tiles*p.k;
+        p.count=tiles*b.k;
         tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
     }
-    [enc setComputePipelineState:m->pipeline[SAMPLING_DRAW]];
-    [enc setBuffer:work offset:result atIndex:0];
+    p.count=count;
     [enc setBuffer:work offset:src atIndex:1];
     [enc setBytes:&p length:sizeof(p) atIndex:2];
+    if (!p.k) {
+        [enc setComputePipelineState:m->pipeline[SAMPLING_MASS]];
+        [enc setBuffer:work offset:b.mass atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(b.tiles,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    }
+    [enc setComputePipelineState:m->pipeline[SAMPLING_DRAW]];
+    [enc setBuffer:work offset:b.result atIndex:0];
+    [enc setBuffer:work offset:b.mass atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-    return result;
+    return b.result;
 }
 
 static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int count, const int *ids, int n, int pos,

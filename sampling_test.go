@@ -229,7 +229,8 @@ func TestGPUGenerationSampling(t *testing.T) {
 			for _, r := range []Request{
 				{}, {Temperature: 1, TopK: 3, TopP: .94, PresencePenalty: .7, MinP: .1, Seed: 98},
 				{Temperature: .7, TopK: 64, TopP: .9, Seed: 31}, {ModelSampling: true, Seed: 32},
-				{Temperature: .9, TopP: .97, Seed: 22},
+				{Temperature: .9, Seed: 11}, {Temperature: 1, MinP: .005, PresencePenalty: 1, Seed: 41},
+				{Temperature: .9, TopP: .97, Seed: 22}, {Temperature: .8, TopK: 130, Seed: 34},
 			} {
 				r.Prompt = "A few words about tests"
 				r.MaxTokens = 10
@@ -244,6 +245,9 @@ func TestGPUGenerationSampling(t *testing.T) {
 						t.Fatal(err)
 					}
 					draw, pick := e.decodingSampler(r, nil)
+					if want := enabled && (r.TopK > 0 && r.TopK <= 128 || r.TopK == 0 && r.TopP == 0); (pick != nil) != want {
+						t.Fatalf("request %+v, expected device=%t", r, want)
+					}
 					ids := []int{draw(scores)}
 					for len(ids) < r.MaxTokens {
 						last := ids[len(ids)-1]

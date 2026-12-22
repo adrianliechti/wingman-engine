@@ -178,6 +178,22 @@ int wm_write(void *device, void *buffer, const void *data, size_t bytes);
 int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,
            float *logits, size_t bytes, char *error);
 // A request shares one presence vector and two alternating shortlists.
+// An unrestricted draw uses a one-entry shortlist for the global maximum
+// and the remaining space for weights and per-tile sums in token ID order.
+typedef struct {
+    unsigned int tiles, k;
+    size_t mass, src, dst, result;
+} wm_sample_plan;
+static inline wm_sample_plan wm_sample_buffers(wm_sampling p) {
+    wm_sample_plan b;
+    b.tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
+    b.k=p.k ? p.k : 1;
+    b.mass=p.count*sizeof(unsigned int);
+    b.src=b.mass+(p.k ? 0 : (p.count+b.tiles)*sizeof(float));
+    b.dst=b.src+b.tiles*b.k*sizeof(wm_choice);
+    b.result=b.dst+b.tiles*b.k*sizeof(wm_choice);
+    return b;
+}
 static inline size_t wm_sampling_bytes(size_t vocab) {
     size_t tiles=(vocab+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
     return vocab*sizeof(unsigned int)+2*tiles*WM_SAMPLE_K*sizeof(wm_choice)+sizeof(float);

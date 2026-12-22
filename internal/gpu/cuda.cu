@@ -324,18 +324,21 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
 
 
 static float *wm_sample(cudaStream_t stream,const float *scores,wm_sampling p,void *work) {
-    uint *seen=(uint *)work;
-    uint tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
-    wm_choice *src=(wm_choice *)(seen+p.count), *dst=src+tiles*p.k;
-    float *result=(float *)(dst+tiles*p.k);
+    wm_sample_plan b=wm_sample_buffers(p);
+    char *base=(char *)work;
+    wm_choice *src=(wm_choice *)(base+b.src), *dst=(wm_choice *)(base+b.dst);
+    float *weights=(float *)(base+b.mass), *result=(float *)(base+b.result);
+    uint tiles=b.tiles, count=p.count;
     for (uint initial=1;;initial=0) {
-        wm_sampling_top<<<tiles,32,0,stream>>>(dst,scores,src,seen,p,initial);
+        wm_sampling_top<<<tiles,32,0,stream>>>(dst,scores,src,(uint *)work,p,initial);
         std::swap(src,dst);
         if (tiles==1) break;
-        p.count=tiles*p.k;
+        p.count=tiles*b.k;
         tiles=(p.count+WM_SAMPLE_WIDTH-1)/WM_SAMPLE_WIDTH;
     }
-    wm_sampling_draw<<<1,32,0,stream>>>(result,src,p);
+    p.count=count;
+    if (!p.k) wm_sampling_mass<<<b.tiles,32,0,stream>>>(weights,src,p);
+    wm_sampling_draw<<<1,32,0,stream>>>(result,src,p,weights);
     return result;
 }
 

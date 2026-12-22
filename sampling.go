@@ -65,7 +65,7 @@ func (e *Engine) decodingSampler(r Request, constraint *structured) (func([]floa
 	p := graph.Sampling{TopK: r.TopK, Temperature: r.Temperature, TopP: r.TopP, MinP: r.MinP, Penalty: float32(r.PresencePenalty), Reset: true}
 	if p.Temperature == 0 {
 		p.TopK = 1
-	} else if p.TopK < 1 || p.TopK > 128 || float32(p.Temperature) == 0 || p.Temperature > math.MaxFloat32 {
+	} else if p.TopK > 128 || p.TopK == 0 && p.TopP > 0 && p.TopP < 1 || float32(p.Temperature) == 0 || p.Temperature > math.MaxFloat32 {
 		return draw, nil
 	}
 	if m := e.cfg.Muse; m != nil {

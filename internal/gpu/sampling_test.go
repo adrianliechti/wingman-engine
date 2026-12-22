@@ -43,17 +43,24 @@ func TestGPUTokenSelection(t *testing.T) {
 		}
 	}
 	greedy := graph.Sampling{TopK: 1}
+	full := graph.Sampling{Temperature: 1, Uniform: .5}
 	pick(0, greedy, 0)
+	pick(0, full, vocab/2)
 	x[vocab-1], x[65536], x[5000] = 3, 3, 2
 	pick(0, greedy, 65536)
 	x[254] = float32(math.Inf(1))
 	pick(1, greedy, -1)
 	x[254] = float32(math.NaN())
 	pick(1, greedy, -1)
+	pick(1, full, -1)
 	for i := range x {
 		x[i] = float32(math.Inf(-1))
 	}
 	pick(1, greedy, -1)
+	pick(1, full, -1)
+	x[vocab-1] = 10
+	pick(1, full, vocab-1)
+	x[vocab-1] = float32(math.Inf(-1))
 	x[0], x[100], x[5000] = .3, .6, .7
 	d := graph.Sampling{TopK: 1, Reset: true, Penalty: 1}
 	pick(5000, d, 100)
@@ -105,6 +112,30 @@ func TestGPUTokenSelection(t *testing.T) {
 			for i, c := range mass {
 				if c > total*v {
 					pick(0, p, order[i])
+					break
+				}
+			}
+		}
+	}
+	// Without a shortlist, visit the full distribution in token order.
+	// Check both sides of tile boundaries and a partial final tile.
+	for _, minP := range []float64{0, .005, .1, 1} {
+		full.MinP, full.Temperature = minP, .75
+		high := x[order[0]]
+		weights := make([]float64, len(x))
+		var total float64
+		for id, score := range x {
+			if float64(score-high) >= full.Temperature*math.Log(minP) {
+				weights[id] = float64(float32(math.Exp(float64(score-high) / full.Temperature)))
+				total += weights[id]
+			}
+		}
+		for _, u := range []float64{0, .121, .355, .5, .649, .994, .99999} {
+			full.Uniform = u
+			mark := u * total
+			for id, weight := range weights {
+				if mark -= weight; mark < 0 {
+					pick(1, full, id)
 					break
 				}
 			}

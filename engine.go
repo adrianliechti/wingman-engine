@@ -29,7 +29,7 @@ import (
 
 type Options struct {
 	MTP                bool   // built-in predictor for Qwen4, Mistral 5 or Inkling
-	GPUSampling        bool   // select greedy and top-k (up to 128) decode tokens on CUDA or Metal
+	GPUSampling        bool   // sample decode tokens on CUDA or Metal when supported
 	CUDAGraphs         bool   // capture and replay single-token target decoding on CUDA
 	DFlash2            string // directory containing the paired Muse assistant
 	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal

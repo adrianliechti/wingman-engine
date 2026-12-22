@@ -66,7 +66,7 @@ func run(command string, args []string) error {
 	var opt engine.Options
 	var req engine.Request
 	f.StringVar(&opt.Backend, "backend", "cpu", "cpu, metal or cuda")
-	f.BoolVar(&opt.GPUSampling, "gpu-sampling", false, "select greedy and top-k decode tokens on CUDA or Metal")
+	f.BoolVar(&opt.GPUSampling, "gpu-sampling", false, "sample decode tokens on CUDA or Metal")
 	f.BoolVar(&opt.CUDAGraphs, "cuda-graphs", false, "capture and replay single-token target decoding on CUDA")
 	f.BoolVar(&opt.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
 	f.StringVar(&opt.DFlash2, "dflash2", "", "name or path of the matching Muse DFlash-2 assistant")
