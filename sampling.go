@@ -40,12 +40,16 @@ func (e *Engine) samplingDefaults(r Request) Request {
 // Retain state only for this generation. The verifier calls draw for
 // committed target positions in order, never for discarded proposals.
 func (e *Engine) sampler(r Request) func([]float32) int {
+	return e.newSampler(r, nil)
+}
+
+func (e *Engine) newSampler(r Request, constraint *structured) func([]float32) int {
 	if r.ModelSampling {
 		r = e.samplingDefaults(r)
 	}
 	rng := rand.New(rand.NewPCG(r.Seed, r.Seed+1))
 	filtered := r.Temperature != 0 && (r.TopK > 0 || r.TopP > 0 && r.TopP < 1)
-	if !filtered && r.PresencePenalty == 0 && r.MinP == 0 {
+	if constraint == nil && !filtered && r.PresencePenalty == 0 && r.MinP == 0 {
 		return func(logits []float32) int { return e.draw(logits, r.Temperature, rng) }
 	}
 	seen := make(map[int]struct{})
@@ -70,10 +74,20 @@ func (e *Engine) sampler(r Request) func([]float32) int {
 			logits[id] -= float32(r.PresencePenalty)
 		}
 		var id int
-		if filtered {
-			shortlist = filterLogits(shortlist[:0], logits, r, transform)
+		if constraint != nil && r.Temperature == 0 {
+			id = constraint.greedy(logits)
+		} else if filtered {
+			shortlist = filterAllowed(shortlist[:0], logits, r, transform, constraint)
 			id = sampleCandidates(shortlist, rng)
 		} else {
+			if constraint != nil {
+				// Mask after softcapping so -Inf cannot become a finite score.
+				for id := range logits {
+					if !constraint.allowed(id) {
+						logits[id] = float32(math.Inf(-1))
+					}
+				}
+			}
 			// With only min-p, a logit cutoff avoids sorting the vocabulary.
 			if r.MinP > 0 && r.Temperature > 0 {
 				minimum := float64(slices.Max(logits)) + r.Temperature*math.Log(r.MinP)
@@ -106,6 +120,10 @@ func compareTokens(a, b tokenCandidate) int {
 }
 
 func filterLogits(out []tokenCandidate, logits []float32, r Request, transform func(float32) float32) []tokenCandidate {
+	return filterAllowed(out, logits, r, transform, nil)
+}
+
+func filterAllowed(out []tokenCandidate, logits []float32, r Request, transform func(float32) float32, constraint *structured) []tokenCandidate {
 	// Keep a small sorted shortlist for the recommended K values.
 	// Unrestricted nucleus sampling needs a full sort instead.
 	k := r.TopK
@@ -116,6 +134,9 @@ func filterLogits(out []tokenCandidate, logits []float32, r Request, transform f
 		// also loses because we visit IDs in order. A higher raw score
 		// may still round to a tie, so compare the transformed values too.
 		if short && len(out) == k && x <= cutoff {
+			continue
+		}
+		if constraint != nil && !constraint.allowed(id) {
 			continue
 		}
 		if transform != nil {

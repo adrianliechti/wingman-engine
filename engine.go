@@ -55,8 +55,11 @@ type Request struct {
 	Cache           CacheControl
 	Prompt          string // raw completion, mutually exclusive with Messages
 	Messages        []Message
-	Tools           []Tool // functions available in this chat
-	MaxTokens       int    // zero defaults to 256, or 1024 for Mistral and high-effort Inkling
+	Tools           []Tool         // functions available in this chat
+	JSONSchema      map[string]any // constrain the response to a JSON Schema, {} accepts any JSON value
+	RequireTool     bool           // return exactly one schema-constrained function call
+	StrictTools     bool           // constrain function calls while allowing a direct answer
+	MaxTokens       int            // zero defaults to 256, or 1024 for Mistral and high-effort Inkling
 	Stop            []string
 	Temperature     float64 // zero for greedy decoding
 	TopK            int     // zero leaves the vocabulary unrestricted
@@ -104,6 +107,7 @@ type Engine struct {
 	visionErr     error
 	cfg           config
 	tok           *tokenizer.BPE
+	language      []grammarToken
 	limit         int
 	slot          chan struct{}
 	run           graph.Executor
@@ -339,6 +343,7 @@ func (e *Engine) Close() {
 		e.sessions.close()
 		e.run.Close()
 		e.run = nil
+		e.language = nil
 		e.resetPrefix()
 	}
 }
@@ -391,6 +396,9 @@ func (e *Engine) encodePrompt(r Request, media *mediaPrompt) ([]int, error) {
 }
 
 func (r Request) effort() string {
+	if r.JSONSchema != nil || r.RequireTool || r.StrictTools {
+		return "off"
+	}
 	switch r.ReasoningEffort {
 	case "":
 		if r.Thinking {
@@ -476,13 +484,19 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 
 // Benchmarks observe the complete token stream before stop handling,
 // special-token removal and filtering of private reasoning.
-func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) iter.Seq2[Chunk, error] {
+func (e *Engine) generate(ctx context.Context, request Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
 		if err := e.acquire(ctx, "generate"); err != nil {
 			yield(Chunk{}, err)
 			return
 		}
 		defer e.release()
+		r := request
+		constraint, err := e.constrain(&r)
+		if err != nil {
+			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			return
+		}
 		var media mediaPrompt
 		ids, err := e.encodePrompt(r, &media)
 		if err == nil && len(ids) >= e.limit {
@@ -551,12 +565,13 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 		if budget < maxTokens {
 			final.Finish = ContextLimit
 		}
-		draw := e.sampler(r)
+		draw := e.newSampler(r, constraint)
 		var input []int
 		pending := ""
 		recipient := e.recipient(r, thinking)
 		var verified []int
-		if e.draftTokens > 0 {
+		speculate := e.draftTokens > 0 && constraint == nil
+		if speculate {
 			defer func() {
 				// A stop string, cancellation or early iterator exit can leave
 				// verified tokens unconsumed. Limit reuse to the same boundary
@@ -578,7 +593,7 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 				id = draw(scores)
 			case len(verified) > 0:
 				id, verified = verified[0], verified[1:]
-			case e.draftTokens > 0 && final.OutputTokens > 0 && budget-final.OutputTokens >= 2:
+			case speculate && budget-final.OutputTokens >= 2:
 				verified, err = e.speculate(ctx, input[0], budget-final.OutputTokens, draw, &final.Speculation)
 				if err == nil {
 					id, verified = verified[0], verified[1:]
@@ -607,13 +622,28 @@ func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) ite
 				onToken(id)
 			}
 			final.OutputTokens++
+			input = []int{id}
+			if constraint != nil {
+				out, done, err := constraint.push(id, final.OutputTokens == budget)
+				if err != nil {
+					yield(Chunk{}, err)
+					return
+				}
+				if done {
+					if !yield(out, nil) {
+						return
+					}
+					final.Finish = EndTurn
+					break
+				}
+				continue
+			}
 			piece := e.tok.Piece(id)
 			end := e.isEnd(id, piece)
 			if piece == "" && !end {
 				yield(Chunk{}, fmt.Errorf("model selected undefined token %d", id))
 				return
 			}
-			input = []int{id}
 			if recipient != nil {
 				visible, call, err := recipient.Push(piece)
 				if err != nil {

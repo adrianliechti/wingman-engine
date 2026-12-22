@@ -1237,7 +1237,24 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{"model":"qwen","input":"Hello!"}'
 ```
 
-The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. Tool use and JSON formatting are prompted. The engine has no grammar-constrained decoder. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
+The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
+
+### Structured output
+
+Use `response_format` in Chat Completions or `text.format` in Responses. Both support `json_object` and `json_schema`. The engine checks each candidate token against the grammar before sampling.
+
+```sh
+curl http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen","input":"What is the capital of France?","text":{"format":{"type":"json_schema","name":"answer","strict":true,"schema":{"type":"object","properties":{"capital":{"type":"string"}},"required":["capital"],"additionalProperties":false}}}}'
+```
+
+In Go, set `Request.JSONSchema` to a schema map. An empty map accepts any JSON value. For chat, the engine adds the schema to the instructions. A raw prompt stays unchanged.
+
+* `tool_choice: "required"` (`Request.RequireTool`) selects one declared function and constrains its arguments to that function's object schema.
+* A strict function (`Request.StrictTools`) or a response schema alongside tools allows one constrained call or a direct answer. Ordinary automatic tool selection keeps the model's native syntax. The engine never executes the function.
+* Supported constraints include JSON types and type unions, nested objects and arrays, `properties`, `required`, `additionalProperties`, `items`, minimum and maximum item, property and string lengths, integer bounds, scalar `enum` and `const`, standalone `anyOf` and nonrecursive local definition references. Unsupported assertions such as `pattern` return an invalid request.
+* Constrained replies use direct target decoding with reasoning off. Omit stop strings. Streaming clients receive the complete value or call after validation. If the context or generation budget runs out first, the terminal chunk reports the limit and usage without exposing partial JSON.
 
 ### Jina HTTP requests
 
