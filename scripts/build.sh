@@ -68,7 +68,7 @@ case "$target" in
     if [ "${WM_INTERVALS:-}" = 1 ]; then timeout=2h; fi
     exec go test -tags "$tags" -count=1 -timeout "$timeout" -run '^TestThroughput$' -v .
     ;;
-  model-test) export WINGMAN_TEST_GPU="$backend" WINGMAN_TEST_MODEL="$WM_MODEL"; exec go test -tags "$tags" -count=1 -run '^TestPretrained$' -v . ;;
+  model-test) export WINGMAN_TEST_GPU="$backend" WINGMAN_TEST_MODEL="$WM_MODEL"; exec go test -tags "$tags" -count=1 -timeout 60m -run '^TestPretrained$' -v . ;;
   test) export WINGMAN_TEST_GPU="$backend"; exec go test -tags "$tags" -count=1 -run '^TestGPU' -v . ;;
   *) exit 2 ;;
 esac

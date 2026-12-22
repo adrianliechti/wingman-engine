@@ -212,7 +212,7 @@ func checkImageKernels(t *testing.T, backend string) {
 	}
 	want := make([]float32, n*h)
 	dense.Multiply(want, d, c, n, h, m)
-	if err := g.SwiGLU(y[:n*h], x, gate, up, down, h, m); err != nil {
+	if err := g.Gated(y[:n*h], x, gate, up, down, h, m, false); err != nil {
 		t.Fatal(err)
 	}
 	check(y[:n*h], want)

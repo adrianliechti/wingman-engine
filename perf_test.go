@@ -12,8 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
 // Use the same packing choices for model checks, chat and throughput.
@@ -32,7 +30,7 @@ func modelOptions(t *testing.T, backend string) Options {
 	}
 	group := number("WM_EXPERT_GROUP_SIZE", 0)
 	if group != 0 {
-		fmt.Printf("Qwen4 INT4 routed expert group size %d\n", group)
+		fmt.Printf("INT4 routed expert group size %d\n", group)
 	}
 	return Options{
 		Backend:         backend,
@@ -91,6 +89,13 @@ func TestThroughput(t *testing.T) {
 	dir, err := ModelPath(os.Getenv("WM_MODEL"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	c, err := readConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Jina != "" {
+		t.Fatalf("decode throughput requires a generative checkpoint, use task test-model for %s", c.Jina)
 	}
 	for _, mode := range []string{"KV", "WEIGHTS", "ACTIVATIONS"} {
 		if os.Getenv("WM_COMPARE_"+mode) == "1" {
@@ -193,11 +198,8 @@ func timeForward(t *testing.T, e *Engine, ids []int, prefill, decode int, verbos
 // distribution even when greedy generation would need only its maximum.
 func (e *Engine) fullLogits(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	logits, err := e.run.forward(ctx, ids, pos)
-	if err == nil && e.cfg.Ink != nil {
-		model.Softcap(logits, 1, e.cfg.Ink.Cap)
-	}
-	if err == nil && e.cfg.Muse != nil {
-		e.cfg.Muse.Softcap(logits)
+	if err == nil && e.Task() != "decide" {
+		e.softcap(logits)
 	}
 	return logits, err
 }

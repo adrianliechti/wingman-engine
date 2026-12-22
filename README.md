@@ -1,13 +1,15 @@
 # Wingman Engine
 
-Go text and image generation from raw Hugging Face safetensors. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
+Go inference from raw Hugging Face safetensors. Generate text and images, embed multimodal inputs, rerank passages and score decisions. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
 
-[Supported models](#supported-models) · [Setup](#setup) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
+[Supported models](#supported-models) · [Setup](#setup) · [Gemma 4](#gemma-4) · [Jina](#jina) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
 
 ## Supported models
 
 | Model | Text weights | Source download | Tested device |
 | --- | --- | ---: | --- |
+| Gemma 4 26B A4B ([instruction](https://huggingface.co/google/gemma-4-26B-A4B-it), [base](https://huggingface.co/google/gemma-4-26B-A4B)) | 4-bit, 8-bit or source precision, routed experts | 51.64 GB each | MacBook Air M4 and DGX Spark |
+| Gemma 4 31B ([instruction](https://huggingface.co/google/gemma-4-31B-it), [base](https://huggingface.co/google/gemma-4-31B)) | 4-bit, 8-bit or source precision, dense | 62.58 GB each | MacBook Air M4 and DGX Spark |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) | Pack locally to 4 or 8 bits, or keep source precision | 113.66 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Muse Glimmer 1.5 30B INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | Original fractional INT4, higher-precision activations | 16.05 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Original E2M1 weights with E4M3 block scales | 17.43 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
@@ -15,7 +17,7 @@ Go text and image generation from raw Hugging Face safetensors. The core module 
 | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c) | Original NVFP4 and MXFP8 experts, BF16 dense weights | 20.19 GB including DSpark | DGX Spark |
 | [Tiny Qwen4 fixture](internal/testmodel/write.go) | Deterministic chat reply of `OK` | Generated offline | `task demo` |
 
-The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. Video generation and audio are unsupported.
+The models above generate text. Their [vision encoders](#images-and-video) support questions about images and, for Gemma 4, Qwen4 and Muse, video. [Qwen-Image-2.1 and Turbo](#text-to-image) generate PNG images from text. The [Jina models](#jina) have separate inference methods for embeddings, reranking and decisions.
 
 On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. The Qwen4, Mistral 5 and Inkling snapshots include a predictor. Each Muse variant has a separate DFlash-2 assistant. The CPU reference supports ordinary decoding.
 
@@ -30,6 +32,75 @@ task demo
 bin/wingman models-dir
 bin/wingman weights-dir
 ```
+
+### Gemma 4
+
+Use an instruction checkpoint (`-it`) for chat, thinking, function calls, images and video. For plain completion with a base checkpoint, pass `-raw` or use `Request.Prompt` in Go. The base tokenizer adds the beginning-of-sequence token. The instruction tokenizer leaves that to the chat template.
+
+```sh
+task run REPO=google/gemma-4-26B-A4B-it BACKEND=metal PROMPT='What is in this picture?' -- -image photo.png
+task run REPO=google/gemma-4-31B-it BACKEND=cuda PROMPT='What is 17 times 19?' -- -thinking -max-tokens 256
+task run REPO=google/gemma-4-26B-A4B BACKEND=cpu PROMPT='The capital of Italy is Rome. The capital of France is' -- -raw
+task server REPO=google/gemma-4-31B-it NAME=gemma BACKEND=metal
+```
+
+Both sizes support `BITS=0` (source), `BITS=8` and the default `BITS=4`. Allow about 15.8 GB for the 26B 4-bit decoder or 19.2 GB for the 31B decoder, plus the KV cache, workspace and any vision weights. Use `task inspect REPO=...` for estimates and reduce `CONTEXT` or set `KV_BITS=8` or `4` on memory-constrained devices.
+
+The 26B mixture of experts supports independent `EXPERT_BITS` and `EXPERT_GROUP_SIZE` settings. For example, `BITS=8 EXPERT_BITS=4` keeps the dense matrices at 8 bits and packs the routed experts at 4 bits. The 31B model is dense. Quantization can change the next token even with greedy decoding. Use `BITS=0` when comparing outputs with the original checkpoint.
+
+### Jina
+
+Each model runs on `cpu`, `metal` and `cuda`. The links below include Jina's model cards and license terms. The download script preserves the task adapters under `adapters/`. All preprocessing, model execution and scoring run locally.
+
+| Checkpoint | Download | CLI | Go method | HTTP POST |
+| --- | ---: | --- | --- | --- |
+| [jina-embeddings-v5.1-omni-small](https://huggingface.co/jinaai/jina-embeddings-v5.1-omni-small) | 4.28 GB | `embed` | `Embed` | `/v1/embeddings` |
+| [jina-reranker-v3.5](https://huggingface.co/jinaai/jina-reranker-v3.5) | 1.21 GB | `rerank` | `Rerank` | `/v1/rerank` |
+| [jina-decision-v1](https://huggingface.co/jinaai/jina-decision-v1) | 51.65 GB | `decide` | `Decide` | `/v1/decisions` |
+
+`task run` selects the command from the snapshot name. For a custom directory, pass both `REPO=jinaai/...` and `MODEL=/path/to/snapshot`, or use the corresponding `bin/wingman` subcommand with `-model /path/to/snapshot`. Embeddings and reranking use source weights (`Options.Bits = 0`). Decision uses the Gemma 4 26B backbone with a dedicated scoring head and accepts the same weight and KV settings.
+
+```sh
+task run REPO=jinaai/jina-embeddings-v5.1-omni-small BACKEND=metal -- \
+  -input 'Where is Bern?' -prompt-name query -dimensions 256
+bin/wingman embed -backend metal -input 'Swiss cities' -image bern.png -fuse
+bin/wingman embed -backend metal -video tour.mp4 -audio guide.wav
+bin/wingman embed -backend metal -pdf guide.pdf
+task run REPO=jinaai/jina-reranker-v3.5 BACKEND=cpu -- \
+  -query 'Where is Bern?' -document 'Bern is in Switzerland.' -document 'Paris is in France.' -top-n 1
+```
+
+Each `-input`, `-image`, `-video`, `-audio` or `-pdf` produces one vector. Add `-fuse` to embed the ordered inputs together. Select `-task retrieval` (default), `classification`, `clustering` or `text-matching`. Use `-prompt-name query` for searches and `document` (default) for indexed content and non-retrieval tasks. The engine takes the requested prefix of the 1,024-dimensional vector before L2 normalization. It truncates text-only prompts at the context limit (default 32,768 tokens) and rejects oversize media prompts.
+
+The CLI uses FFmpeg (`ffprobe` and `ffmpeg`) to select up to 32 uniformly spaced frames from a local video and `ffmpeg` to decode audio. To include a video's soundtrack, pass the same file to `-video` and `-audio` with `-fuse`. PDF input uses Poppler's `pdftoppm` to render each page at 150 dpi. The pages share one context and produce a single embedding.
+
+The Go and HTTP APIs use every supplied frame, up to 600. Set `FPS` to their sample rate. Omni assumes 24 fps if you omit it. Supply mono 16 kHz audio as `[]float32` (321 to 480,000 samples, up to 30 seconds). A single `EmbeddingInput` can hold text, image, video and audio in that order. Use `EmbeddingInput.Parts` for a different order or multiple images such as rendered pages.
+
+The reranker scores passages together in groups of up to 125. It truncates the query at 1,024 tokens and each passage at 8,192 tokens. Results include the original text and zero-based document indices. Relevance scores are cosine similarities and can be negative. Use `-instruction` for additional guidance and `-return-embeddings` to include the selected document vectors.
+
+For long text inputs on CUDA, set `WINGMAN_CUDA_FP16=1` to enable fused attention for embeddings and reranking. This path uses FP16 operands and FP32 accumulation on supported Tensor Cores. These DGX Spark measurements include model loading and one CLI request per run.
+
+| Workload | Default | `WINGMAN_CUDA_FP16=1` | Difference from default |
+| --- | ---: | ---: | --- |
+| Omni classification, 32,768 tokens | 249.9 s | 23.7 s | Largest absolute change across 1,024 components was 0.000030 |
+| Rerank 16 passages, 131,584 tokens across two blocks | 1,494.0 s | 106.5 s | Identical ordering, all scores within 0.000344 |
+
+Decision accepts a JSON file via `-input` or reads standard input. Use `choice` for named options, `noul` for a yes/no probability and `score` for the expected zero-based index of an ordered scale. Each question is evaluated separately against the shared state.
+
+```sh
+task run REPO=jinaai/jina-decision-v1 BACKEND=metal -- -input - <<'JSON'
+{
+  "state": "The latest deploy failed. Customers cannot publish.",
+  "questions": {
+    "team": {"type":"choice","instructions":"Who should help?","criteria":{"billing":"Charges and refunds","support":"Technical failures"}},
+    "blocked": {"type":"noul","instructions":"Is the customer blocked?"},
+    "severity": {"type":"score","instructions":"Rate the impact.","criteria":["none","minor","major","critical"]}
+  }
+}
+JSON
+```
+
+Use `task verify REPO=jinaai/jina-reranker-v3.5` to check a download and `task test-model REPO=jinaai/jina-reranker-v3.5 BACKEND=cpu` to check inference. Substitute any checkpoint above. See [Jina HTTP requests](#jina-http-requests) for server examples.
 
 ### Text to image
 
@@ -86,13 +157,15 @@ Run `bin/wingman inspect -model NAME` to check the `Image` and `Video` fields fo
 
 | Checkpoint | Image input | Video input |
 | --- | --- | --- |
+| Gemma 4 26B A4B and 31B | Yes, up to 280 visual tokens | Yes, up to 70 tokens per frame |
+| Jina embeddings v5.1 Omni Small | Yes | Yes |
 | Qwen4-35B-A3B | Yes, up to 1,024 visual tokens | Yes |
 | Muse Glimmer INT4 and NVFP4 | Yes, up to 4,096 visual tokens | Yes |
 | Mistral 5 Nano Preview | Yes, up to 1,540 pixels per side after resizing | No |
 | Inkling-2-Mini | Yes, padded to a 40-pixel grid | No |
 | Tiny demo | No | No |
 
-Pass local files in the order they should appear before the question. The CLI accepts PNG, JPEG and GIF (first frame) with `-image`. Only `-video` needs FFmpeg on the path. It samples at two frames per second and fits each frame into 672 × 672 pixels. Use chat mode for media.
+Pass local files in the order they should appear before the question. The CLI accepts PNG, JPEG and GIF (first frame) with `-image`. For chat, `-video` uses FFmpeg to sample at two frames per second and fit each frame into 672 × 672 pixels. Gemma 4 selects up to 32 evenly spaced frames. [Jina embeddings](#jina) use a separate sampling procedure.
 
 ```sh
 bin/wingman run -backend metal -image screenshot.png -prompt 'Read the error message.'
@@ -113,7 +186,7 @@ req := engine.Request{
 }
 ```
 
-`FPS` describes the supplied frames and defaults to 2. Qwen4 and Muse encode pairs of frames, repeat an odd final frame and insert timestamps. Each pair costs up to 256 visual tokens plus delimiters and time. A clip can have up to 600 sampled frames. The CLI limits all decoded attachments together to about 134 million pixels. Choose a context large enough for the visual tokens, text and reply. A prompt that fills the context fails before the encoder runs.
+For generation, `Part.FPS` describes the supplied frames and defaults to 2. [Jina embeddings](#jina) default to 24 fps when the sample rate is missing. Qwen4 and Muse encode pairs of frames, repeat an odd final frame and insert timestamps. Each pair costs up to 256 visual tokens plus delimiters and time. A clip can have up to 600 sampled frames. The CLI limits all decoded attachments together to about 134 million pixels. Choose a context large enough for the visual tokens, text and reply. A prompt that fills the context fails before the encoder runs.
 
 The OpenAI server accepts still images via `image_url` in Chat Completions and `input_image` in Responses. Use a base64 data URL such as `data:image/png;base64,...` within the server's 4 MiB request limit. Use the CLI or Go API for video.
 
@@ -349,6 +422,7 @@ Greedy decoding is the default. Use `-model-sampling` on the CLI or server, or s
 
 | Model | Temperature | Top p | Top k | Min p | Presence penalty |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| [Gemma 4](https://huggingface.co/google/gemma-4-31B-it/blob/main/generation_config.json) | 1 | 0.95 | 64 | 0 | 0 |
 | [Qwen4, reasoning off](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices) | 0.7 | 0.80 | 20 | 0 | 1.5 |
 | [Qwen4, reasoning enabled](https://unsloth.ai/docs/models/qwen4) | 1 | 0.95 | 20 | 0 | 0 |
 | [Muse Glimmer, both formats](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/blob/a40eef960bfbb0afd41ced4ba1fc168f46d968bf/generation_config.json) | 1 | 0.95 | 64 | 0 | 0 |
@@ -366,6 +440,7 @@ For chat, `-reasoning-effort` or `Request.ReasoningEffort` overrides `-thinking`
 
 | Model | Off | Minimal | Low | Medium | High | Xhigh / max |
 | --- | --- | --- | --- | --- | --- | --- |
+| Gemma 4 instruction models | off | on | on | on | on | on |
 | Qwen4 | off | low | low | high | high | xhigh |
 | Muse Glimmer | 8, direct reply | 8 | 8 | 32 | 256 | 512 |
 | Mistral 5 Nano | low, no forced reasoning prefix | low | low | high | high | max |
@@ -449,7 +524,7 @@ Set `REPO` to download another model. Use `MODEL=alias` to name the snapshot in 
 task download REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4 MODEL=/data/wingman/models/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-**Qwen4 weight precision** uses the same source files for each setting in the table. For Muse, Mistral and Inkling, `BITS=4` and `BITS=0` keep the shipped weights. Only Mistral and Qwen4 accept `BITS=8`.
+**Qwen4 weight precision** uses the same source files for each setting in the table. For Muse, Mistral and Inkling, `BITS=4` and `BITS=0` keep the shipped weights. Mistral, Qwen4, Gemma 4 and Jina Decision accept `BITS=8`.
 
 | Task setting | Model weights | Suggested use |
 | --- | ---: | --- |
@@ -536,6 +611,8 @@ task bench PREFILL=32 DECODE=8 BACKEND=cpu # shorter CPU check
 
 | Device | Checkpoint | Prefill 128 | Prefill 512 | Prefill 2,048 | Decode at 512 |
 | --- | --- | ---: | ---: | ---: | ---: |
+| DGX Spark | Gemma 4 26B A4B IT 4-bit | 997.58 | 2,061.98 | 1,860.11 | 37.31 |
+| DGX Spark | Gemma 4 31B IT 4-bit | 291.17 | 343.31 | 308.58 | 8.08 |
 | DGX Spark | Qwen4 4-bit | 840.24 | 1,646.49 | 1,907.17 | 43.94 |
 | DGX Spark | Qwen4 4-bit, expert groups of 64 | 874.42 | 1,693.79 | 1,935.18 | 44.53 |
 | DGX Spark | Qwen4 4-bit, FP16 prefill | 960.87 | 1,939.15 | 2,395.77 | 44.71 |
@@ -1160,6 +1237,29 @@ curl http://127.0.0.1:8080/v1/responses \
 
 The provider maps text history, scoped instructions, stop strings, output limits, reasoning markers, function calls and results, finish reasons and token usage. It uses Wingman's protocol adapter for tools and strict JSON schema validation. Tool use and JSON formatting are prompted. The engine has no grammar-constrained decoder. The provider forwards reasoning effort to each [model template](#sampling-and-reasoning-effort). The server uses greedy sampling by default. Pass `-- -model-sampling` to `task server` to enable the model preset for every request. This Wingman completion interface has no per-request temperature field.
 
+### Jina HTTP requests
+
+Start one checkpoint per server. Each exposes `/v1/models` and the operation listed in the [Jina table](#jina). Run these server commands in separate terminals or substitute the port of an existing instance.
+
+```sh
+task server REPO=jinaai/jina-embeddings-v5.1-omni-small NAME=omni BACKEND=metal LISTEN=127.0.0.1:8080
+task server REPO=jinaai/jina-reranker-v3.5 NAME=rank BACKEND=cpu LISTEN=127.0.0.1:8081
+task server REPO=jinaai/jina-decision-v1 NAME=decision BACKEND=metal LISTEN=127.0.0.1:8082
+```
+
+```sh
+curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"model":"omni","input":["Where is Bern?"],"task":"retrieval","prompt_name":"query","dimensions":256}'
+curl http://127.0.0.1:8081/v1/rerank -H 'Content-Type: application/json' \
+  -d '{"model":"rank","query":"Where is Bern?","documents":["Paris is in France.",{"text":"Bern is in Switzerland."}],"top_n":1}'
+curl http://127.0.0.1:8082/v1/decisions -H 'Content-Type: application/json' \
+  -d '{"model":"decision","state":"Customers cannot publish.","questions":{"blocked":{"type":"noul","instructions":"Is publishing blocked?"}}}'
+```
+
+Embeddings accept a single input or a batch. Each input can be a string or an object with `text`, `image` (base64 image data URL), `video` (array of image data URLs), `fps` and `audio` (mono 16 kHz samples). A nested array such as `"input":[["Caption",{"image":"data:image/png;base64,..."}]]` combines the parts into one vector. Use `encoding_format` of `float` or `base64`. The server limits requests to 4 MiB and reads inline data only.
+
+Reranking also accepts `instruction`, `return_documents` and `return_embeddings`. Decisions support the keyed JSON format used by the CLI and Wingman's text `input` with a `questions` array of `predicate`, `choice` or `score` questions.
+
 ### Prompt reuse
 
 Send the full history on each turn. The engine compares rendered token IDs automatically, even when the client omits `prompt_cache_key`. It retains one active conversation per engine. A different key replaces the previous conversation. A key alone can never bypass token matching. The default idle lifetime is 30 minutes, checked on the next request.
@@ -1466,9 +1566,9 @@ Qwen4 selects eight routed experts per token plus a shared expert. In a separate
 
 ### Prompt formats
 
-The [Qwen](pkg/model/qwen), [Muse](pkg/model/muse), [Mistral](pkg/model/mistral) and [Inkling](pkg/model/inkling) packages implement model-specific text rendering and tokenization in Go. Qwen, Muse and Inkling include the downloaded Jinja templates as references. [Golden tests](template_test.go) check supported text examples. The runtime does not interpret arbitrary Jinja templates. Mistral uses Tekken v15 control tokens.
+The [Gemma](pkg/model/gemma), [Qwen](pkg/model/qwen), [Muse](pkg/model/muse), [Mistral](pkg/model/mistral) and [Inkling](pkg/model/inkling) packages implement model-specific text rendering and tokenization in Go. Qwen, Muse and Inkling include the downloaded Jinja templates as references. [Golden tests](template_test.go) check supported text examples. The runtime does not interpret arbitrary Jinja templates. Mistral uses Tekken v15 control tokens.
 
-The Go API accepts `Request.Tools`, assistant `Message.ToolCalls` and named tool results. Muse uses ATEM messages and Inkling uses named JSON invocations. Qwen4 uses [function and parameter tags](pkg/model/qwen/render.go) for assistant calls and a separate tool message for each result. Mistral uses [Tekken control tokens](pkg/model/mistral/tokenizer.go) for available tools, calls, arguments and results, following the [ds4 Mistral renderer](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_server.c#L3597-L3667). The engine emits native Muse, Inkling and Mistral calls in `Chunk.ToolCall`. The [server decoder](server/local/decode.go) also handles Qwen4 function tags and JSON inside `<tool_call>`. The server validates tool names and arguments. Only the client runs tools.
+The Go API accepts `Request.Tools`, assistant `Message.ToolCalls` and named tool results. Muse uses ATEM messages and Inkling uses named JSON invocations. Qwen4 uses [function and parameter tags](pkg/model/qwen/render.go) for assistant calls and a separate tool message for each result. Mistral uses [Tekken control tokens](pkg/model/mistral/tokenizer.go) for available tools, calls, arguments and results, following the [ds4 Mistral renderer](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/ds4_server.c#L3597-L3667). The engine emits native Gemma, Muse, Inkling and Mistral calls in `Chunk.ToolCall`. The [server decoder](server/local/decode.go) also handles Qwen4 function tags and JSON inside `<tool_call>`. The server validates tool names and arguments. Only the client runs tools.
 
 ## Embed the core
 
@@ -1488,3 +1588,52 @@ for chunk, err := range model.Generate(ctx, req) {
 ```
 
 Import `github.com/adrianliechti/wingman-engine` as `engine`. The iterator runs synchronously. Breaking the loop releases the generation slot. Each engine serializes requests. It continues an exact extension of the cached sequence and replays a changed prefix to rebuild the recurrent state. See [images and video](#images-and-video) for mixed content. Continuous batching and paged attention are outside this implementation.
+
+### Jina in Go
+
+Use `model.Task()` to select the operation for a loaded checkpoint. It returns `"embed"`, `"rerank"`, `"decide"` or `"generate"`. Each method accepts a context for cancellation. Use `errors.Is(err, engine.ErrInvalidRequest)` to detect invalid inputs and calls to the wrong operation.
+
+```go
+model, err := engine.Open("jina-embeddings-v5.1-omni-small", engine.Options{Backend: "cpu"})
+if err != nil {
+    return err
+}
+defer model.Close()
+out, err := model.Embed(ctx, engine.EmbedRequest{
+    Inputs: []engine.EmbeddingInput{{Text: "Where is Bern?"}},
+    Task: "retrieval", PromptName: "query", Dimensions: 256,
+})
+if err != nil {
+    return err
+}
+fmt.Println(out.Embeddings[0])
+```
+
+With `jina-reranker-v3.5` open, pass the query and the complete list of candidate documents together.
+
+```go
+ranked, err := model.Rerank(ctx, engine.RerankRequest{
+    Query: "Where is Bern?", TopN: 1,
+    Documents: []string{"Paris is in France.", "Bern is in Switzerland."},
+})
+if err != nil {
+    return err
+}
+fmt.Println(ranked.Results[0].Index, ranked.Results[0].RelevanceScore)
+```
+
+With `jina-decision-v1` open, ask one or more questions about the same state. Use `json.RawMessage` for ordered choice criteria or decode the [CLI input](#jina) into an `engine.DecisionRequest` with `encoding/json`. Option order controls the assignment of marker tokens. Go maps are encoded in sorted key order.
+
+```go
+result, err := model.Decide(ctx, engine.DecisionRequest{
+    State: "Customers cannot publish.",
+    Questions: map[string]engine.DecisionQuestion{
+        "team": {Type: "choice", Criteria: json.RawMessage(`{"support":"Technical failures","billing":"Invoices"}`)},
+        "blocked": {Type: "noul", Instructions: "Is publishing blocked?"},
+    },
+})
+if err != nil {
+    return err
+}
+fmt.Println(result.Answers["team"].Choice, *result.Answers["blocked"].Noul)
+```

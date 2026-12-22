@@ -78,3 +78,32 @@ func TestMappedCacheChecksum(t *testing.T) {
 	check(data[:len(data)-1], false)
 	check(append(data, 0), false)
 }
+
+func TestLoadCPUSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shard")
+	// The safetensors header rarely ends on a page boundary.
+	tensor := Tensor{File: path, DType: "BF16", Shape: []int{512, 1024}, Offset: int64(os.Getpagesize() + 118), Size: 1 << 20}
+	data := make([]byte, tensor.Offset+tensor.Size)
+	binary.LittleEndian.PutUint16(data[tensor.Offset:], 0x3f80)
+	binary.LittleEndian.PutUint16(data[len(data)-2:], 0x4000)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := tensor.LoadCPU(0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !w.Mapped() || !bytes.Equal(w.Data, data[tensor.Offset:]) {
+		t.Error("incorrect source mapping")
+	}
+	w.Close()
+	if w.Mapped() || w.Data != nil {
+		t.Error("source still mapped after close")
+	}
+	if err := os.Truncate(path, int64(len(data)-1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tensor.LoadCPU(0, ""); err == nil {
+		t.Fatal("mapped truncated source")
+	}
+}

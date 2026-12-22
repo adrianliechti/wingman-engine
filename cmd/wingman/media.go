@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 
 	engine "github.com/adrianliechti/wingman-engine"
 	"github.com/adrianliechti/wingman-engine/internal/media"
@@ -35,43 +37,32 @@ func (a attachment) read(ctx context.Context, pixels *int) (engine.Part, error) 
 		img, err := media.Decode(f, pixels)
 		return engine.Part{Image: img}, err
 	}
-	// Decode containers only at the CLI boundary. Keep the engine usable
-	// with caller-supplied frames and no external runtime dependencies.
+	frames, err := decodeVideo(ctx, path, pixels, "fps=2:round=up,scale='min(iw,672)':'min(ih,672)':force_original_aspect_ratio=decrease", 600)
+	return engine.Part{Video: frames, FPS: 2}, err
+}
+
+// Decode containers only at the CLI boundary. Preserve the selected frames
+// even when they have uneven timestamps.
+func decodeVideo(ctx context.Context, path string, pixels *int, filter string, limit int) ([]image.Image, error) {
+	return decodePNGs(ctx, pixels, limit, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path,
+		"-map", "0:v:0", "-an", "-vf", filter, "-fps_mode", "passthrough",
+		"-frames:v", strconv.Itoa(limit+1), "-c:v", "png", "-f", "image2pipe", "pipe:1")
+}
+
+// Stream video frames or document pages without writing intermediate files.
+func decodePNGs(ctx context.Context, pixels *int, limit int, tool string, args ...string) ([]image.Image, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path,
-		"-an", "-vf", "fps=2:round=up,scale='min(iw,672)':'min(ih,672)':force_original_aspect_ratio=decrease",
-		"-frames:v", "601", "-c:v", "png", "-f", "image2pipe", "pipe:1")
+	cmd := exec.CommandContext(ctx, tool, args...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return engine.Part{}, err
+		return nil, err
 	}
 	cmd.Stderr = os.Stderr
 	if err = cmd.Start(); err != nil {
-		return engine.Part{}, fmt.Errorf("video input requires ffmpeg: %w", err)
+		return nil, fmt.Errorf("start %s: %w", tool, err)
 	}
-	reader := bufio.NewReader(pipe)
-	var frames []image.Image
-	for {
-		if _, err = reader.Peek(1); errors.Is(err, io.EOF) {
-			err = nil
-			break
-		}
-		if err != nil {
-			break
-		}
-		var img image.Image
-		img, err = png.Decode(reader)
-		if err != nil {
-			break
-		}
-		*pixels -= img.Bounds().Dx() * img.Bounds().Dy()
-		if len(frames) >= 600 || *pixels < 0 {
-			err = errors.New("video exceeds frame or pixel budget")
-			break
-		}
-		frames = append(frames, img)
-	}
+	frames, err := readPNGs(bufio.NewReader(pipe), pixels, limit)
 	if err != nil {
 		cancel()
 	}
@@ -79,10 +70,37 @@ func (a attachment) read(ctx context.Context, pixels *int) (engine.Part, error) 
 		err = wait
 	}
 	if err != nil {
-		return engine.Part{}, fmt.Errorf("decode video: %w", err)
+		return nil, fmt.Errorf("decode with %s: %w", tool, err)
+	}
+	return frames, nil
+}
+
+func readPNGs(reader *bufio.Reader, pixels *int, limit int) ([]image.Image, error) {
+	var frames []image.Image
+	for {
+		if _, err := reader.Peek(1); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, err
+		}
+		// Check the pixel budget before allocating the entire frame.
+		var header bytes.Buffer
+		cfg, err := png.DecodeConfig(io.TeeReader(reader, &header))
+		if err != nil {
+			return nil, err
+		}
+		if len(frames) >= limit || cfg.Height > 32768 || cfg.Width > 32768 || cfg.Width*cfg.Height > *pixels {
+			return nil, errors.New("media exceeds frame or pixel budget")
+		}
+		*pixels -= cfg.Width * cfg.Height
+		img, err := png.Decode(io.MultiReader(&header, reader))
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, img)
 	}
 	if len(frames) == 0 {
-		return engine.Part{}, errors.New("video yielded no frames at 2 fps")
+		return nil, errors.New("no images")
 	}
-	return engine.Part{Video: frames, FPS: 2}, nil
+	return frames, nil
 }

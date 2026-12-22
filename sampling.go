@@ -18,7 +18,7 @@ func (r Request) validSampling() bool {
 		r.PresencePenalty >= -2 && r.PresencePenalty <= 2
 }
 
-// The pinned Muse and Inkling generation configs and the Qwen and
+// The pinned Gemma, Muse and Inkling generation configs and the Qwen and
 // Mistral model cards define these settings. Greedy stays the default.
 func (e *Engine) samplingDefaults(r Request) Request {
 	r.Temperature = 1
@@ -28,7 +28,7 @@ func (e *Engine) samplingDefaults(r Request) Request {
 		if r.effort() == "off" {
 			r.Temperature, r.TopP, r.PresencePenalty = .7, .8, 1.5
 		}
-	case e.cfg.Muse != nil:
+	case e.cfg.Muse != nil || e.cfg.Gemma != nil:
 		r.TopK, r.TopP = 64, .95
 	case e.cfg.M5 != nil:
 		r.MinP = .005
@@ -55,6 +55,8 @@ func (e *Engine) sampler(r Request) func([]float32) int {
 	if filtered && r.PresencePenalty == 0 && r.TopK > 0 && r.TopK <= 128 {
 		if m := e.cfg.Muse; m != nil {
 			transform = model.SoftcapFunc(m.Multiplier, m.Cap)
+		} else if m := e.cfg.Gemma; m != nil {
+			transform = model.SoftcapFunc(1, m.Cap)
 		} else if m := e.cfg.Ink; m != nil {
 			transform = model.SoftcapFunc(1, m.Cap)
 		}
@@ -187,6 +189,9 @@ func sampleCandidates(items []tokenCandidate, rng *rand.Rand) int {
 }
 
 func (e *Engine) softcap(logits []float32) {
+	if g := e.cfg.Gemma; g != nil {
+		model.Softcap(logits, 1, g.Cap)
+	}
 	if m := e.cfg.Ink; m != nil {
 		model.Softcap(logits, 1, m.Cap)
 	}
@@ -198,6 +203,9 @@ func (e *Engine) softcap(logits []float32) {
 // Greedy selection can compare only the maxima before softcapping.
 func (e *Engine) draw(logits []float32, temperature float64, rng *rand.Rand) int {
 	if temperature == 0 {
+		if g := e.cfg.Gemma; g != nil {
+			return model.GreedyCapped(logits, 1, g.Cap)
+		}
 		if m := e.cfg.Ink; m != nil {
 			return model.GreedyCapped(logits, 1, m.Cap)
 		}

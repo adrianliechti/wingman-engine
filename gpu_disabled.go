@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 )
 
@@ -16,4 +17,8 @@ func newGPU(*graph.Program, Options) (runner, error) {
 
 func newImageGPU(context.Context, string, int) (qwenimage.Device, error) {
 	return nil, errors.New("image GPU support requires cgo and a platform build with task gpu")
+}
+
+func newJinaGPU(string) (jina.Device, error) {
+	return nil, errors.New("Jina GPU support requires cgo and a platform build with task gpu")
 }

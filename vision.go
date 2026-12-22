@@ -73,14 +73,22 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 			}
 			if e.cfg.Q4 != nil {
 				add("<|vision_start|>")
-			} else {
+			} else if e.cfg.Muse != nil {
 				add("<|vid_start|>")
 			}
 		} else {
 			frames = []image.Image{part.Image}
 		}
-		for i := 0; i < len(frames); i += 2 {
-			j := min(i+1, len(frames)-1)
+		temporal, count := 2, len(frames)
+		if e.cfg.Gemma != nil {
+			temporal = 1
+			count = min(count, 32)
+		}
+		for index := 0; index < count; index += temporal {
+			// Gemma samples up to 32 uniformly spaced frames. Retain
+			// their original indexes for the mm:ss prompt timestamps.
+			i := index * len(frames) / count
+			j := min(i+temporal-1, len(frames)-1)
 			f, problem := e.vision.Frame(frames[i], frames[j], video)
 			if problem != nil {
 				return nil, problem
@@ -91,6 +99,19 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 			var token int
 			stride := f.Width
 			switch {
+			case e.cfg.Gemma != nil:
+				if video {
+					seconds := int(float64(i) / fps)
+					stamp := fmt.Sprintf("%02d:%02d ", seconds/60, seconds%60)
+					if i > 0 {
+						stamp = " " + stamp
+					}
+					ids = append(ids, e.tok.Encode(stamp)...)
+					token = marker("<|video|>")
+				} else {
+					token = marker("<|image|>")
+				}
+				add("<|image>")
 			case e.cfg.Q4 != nil:
 				if video {
 					ids = append(ids, e.tok.Encode(fmt.Sprintf("<%.1f seconds>", float64(i+j)/(2*fps)))...)
@@ -136,6 +157,8 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 			}
 			if e.cfg.Q4 != nil {
 				add("<|vision_end|>")
+			} else if e.cfg.Gemma != nil {
+				add("<image|>")
 			}
 			if err != nil {
 				return nil, err
@@ -144,7 +167,7 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 		if video {
 			if e.cfg.Q4 != nil {
 				add("<|vision_end|>")
-			} else {
+			} else if e.cfg.Muse != nil {
 				add("<|vid_end|>")
 			}
 		} else if e.cfg.Muse != nil {

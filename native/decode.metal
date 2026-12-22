@@ -122,8 +122,8 @@ kernel void wm_expert_in4(
     uint4 rows=base+uint4(0,1,p.stride,p.stride+1);
     float4 gu=wm_sum4(wm_affine_rows(w,x+t*p.xStep,rows,p,lane));
     if (!lane) {
-        out[t*p.outStep+r]=wm_silu_f(gu.x)*gu.z;
-        out[t*p.outStep+r+1]=wm_silu_f(gu.y)*gu.w;
+        out[t*p.outStep+r]=wm_expert_gate(gu.x,p)*gu.z;
+        out[t*p.outStep+r+1]=wm_expert_gate(gu.y,p)*gu.w;
     }
 }
 

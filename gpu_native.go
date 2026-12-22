@@ -23,6 +23,7 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
 )
@@ -76,34 +77,34 @@ type kvStorage struct {
 const kvPageRows = 4096
 
 type nativeGPU struct {
-	media               mediaInput
-	inkling             bool
-	draft               *graph.Draft
-	draftOps, verifyOps []C.wm_op
-	draftReady          int
-	many                []float32
-	snapshots           []stateCopy
-	rings               []stateCopy
-	device              buffer
-	buffers             []buffer
-	kv                  []kvStorage
-	kvRows, kvLimit     int
-	commands            []C.wm_op
-	historyOps, minTail int
-	logits              []float32
-	table               graph.Table
-	mapped              []*checkpoint.Weight
-	ple                 buffer
-	lexical             []float32
-	tokens              []C.int
-	chunk               int
-	scoreHeads          int
-	scoreWidth          int
-	scoreSpace          int
-	compactPitch        int
-	fusedLimit          int
-	profile             bool
-	ngramTime           time.Duration
+	media                    mediaInput
+	inkling, visionAttention bool
+	draft                    *graph.Draft
+	draftOps, verifyOps      []C.wm_op
+	draftReady               int
+	many                     []float32
+	snapshots                []stateCopy
+	rings                    []stateCopy
+	device                   buffer
+	buffers                  []buffer
+	kv                       []kvStorage
+	kvRows, kvLimit          int
+	commands                 []C.wm_op
+	historyOps, minTail      int
+	logits                   []float32
+	table                    graph.Table
+	mapped                   []*checkpoint.Weight
+	ple                      buffer
+	lexical                  []float32
+	tokens                   []C.int
+	chunk                    int
+	scoreHeads               int
+	scoreWidth               int
+	scoreSpace               int
+	compactPitch             int
+	fusedLimit               int
+	profile                  bool
+	ngramTime                time.Duration
 }
 
 func openNativeDevice() (buffer, error) {
@@ -132,7 +133,7 @@ func newGPU(p *graph.Program, opt Options) (runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &nativeGPU{device: device, logits: make([]float32, c.Vocab), inkling: c.Type == "inkling2_loop"}
+	b := &nativeGPU{device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
 	if err := b.bindProgram(p, opt); err != nil {
 		b.close()
 		return nil, err
@@ -268,6 +269,17 @@ func (b *nativeGPU) batchSize(pos, remaining int, prompt bool) int {
 	n := min(b.chunk, remaining)
 	if prompt && len(b.media.rows) > 0 {
 		visual := b.media.rows[pos] != nil
+		if b.visionAttention && visual {
+			// A Gemma image is one attention block. The direct kernel
+			// does not need space for materialized attention scores.
+			n = min(len(b.tokens), remaining)
+			for i := 1; i < n; i++ {
+				if b.media.rows[pos+i] == nil {
+					return i
+				}
+			}
+			return n
+		}
 		for i := 1; i < n; i++ {
 			if (b.media.rows[pos+i] != nil) != visual {
 				n = i
@@ -289,6 +301,25 @@ func (b *nativeGPU) batchSize(pos, remaining int, prompt bool) int {
 		return n
 	}
 	return min(n, b.scoreSpace/min(b.scoreWidth, b.scoreHeads*(pos+n)))
+}
+
+// Replace each attention triplet for a block of image embeddings.
+// Absolute positions and K/V slots still come from the normal program.
+// Global heads remain causal. Only sliding layers see future patches.
+func gemmaMediaOps(ops []C.wm_op) []C.wm_op {
+	media := make([]C.wm_op, 0, len(ops))
+	for i := 0; i < len(ops); i++ {
+		op := ops[i]
+		if op.kind == C.SCORE {
+			mix := ops[i+2]
+			op.kind, op.out, op.weight = C.CAUSAL_ATTENTION, mix.out, mix.y
+			op.params.outStep = mix.params.outStep
+			op.params.queryScale = C.float(1 / math.Sqrt(float64(op.params.width)))
+			i += 2
+		}
+		media = append(media, op)
+	}
+	return media
 }
 
 func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool) ([]float32, error) {
@@ -328,12 +359,15 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 					rows = append(rows, b.media.rows[pos+i+j]...)
 				}
 			}
-			if C.wm_write(first.out, (*C.float)(&rows[0]), C.size_t(4*len(rows))) != 0 {
+			if C.wm_write(b.device, first.out, unsafe.Pointer(&rows[0]), C.size_t(4*len(rows))) != 0 {
 				return nil, errors.New("vision embedding upload failed")
 			}
 			ops = ops[1:]
 			if b.inkling {
 				ops = ops[1:]
+			}
+			if b.visionAttention {
+				ops = gemmaMediaOps(ops)
 			}
 		}
 		if target && b.table != nil {
@@ -352,7 +386,7 @@ func (b *nativeGPU) execute(ctx context.Context, commands []C.wm_op, ids []int, 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if C.wm_write(b.ple, (*C.float)(&b.lexical[0]), C.size_t(4*n*width)) != 0 {
+			if C.wm_write(b.device, b.ple, unsafe.Pointer(&b.lexical[0]), C.size_t(4*n*width)) != 0 {
 				return nil, errors.New("n-gram upload failed")
 			}
 		}
@@ -484,6 +518,7 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 		"mix":           C.MIX,
 		"add":           C.ADD,
 		"gate":          C.GATE,
+		"geglu":         C.GEGLU,
 		"embed4":        C.Q_EMBED4,
 		"rms":           C.Q_RMS,
 		"silu":          C.Q_SILU,
@@ -521,6 +556,9 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 			batch, maxBatch, workspace = 512, 512, 64<<20
 		}
 	}
+	if p.Config.Type == "gemma4" {
+		batch, maxBatch, workspace = gemma.MaxBatch, gemma.MaxBatch, 64<<20
+	}
 	if p.Config.Type == "muse_glimmer" {
 		// Match the spare slots in the target and assistant KV rings.
 		batch, maxBatch, workspace = muse.MaxBatch, muse.MaxBatch, 64<<20
@@ -540,6 +578,10 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 	b.chunk = min(batch, opt.Context)
 	scores := b.planAttention(p.Steps, workspace)
 	batch = b.chunk
+	if b.visionAttention {
+		// A smaller configured text batch must not split an image.
+		batch = max(batch, min(opt.Context, 280))
+	}
 	b.draft = p.Draft
 	block := 0
 	var draftOnly map[*graph.Buffer]bool
@@ -734,7 +776,7 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 		b.buffers = append(b.buffers, ptr)
 		bound[v] = deviceWeight{ptr: ptr, format: C.uint(format), elements: C.uint(v.N), q4Group64: q4Group64}
 	}
-	if p.Config.Type == "muse_glimmer" && p.Slots < opt.Context {
+	if (p.Config.Type == "muse_glimmer" || p.Config.Type == "gemma4") && p.Slots < opt.Context {
 		for _, v := range p.SlidingKV() {
 			b.rings = append(b.rings, stateCopy{live: bound[v].ptr, bytes: C.size_t(v.N * 4)})
 		}
@@ -780,7 +822,13 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 		if op.Epsilon != 0 {
 			params.eps = C.float(op.Epsilon)
 		}
-		if kind == C.Q_ROPE4 && op.Stride == 0 || kind == C.IK_CLIP || kind == C.M_ROUTE {
+		if op.Theta != 0 {
+			params.theta = C.float(op.Theta)
+		}
+		if op.GELU {
+			params.gelu = 1
+		}
+		if op.QueryScale != 0 {
 			params.queryScale = C.float(op.QueryScale)
 		}
 		if op.Indirect {
@@ -794,7 +842,7 @@ func (b *nativeGPU) bindProgram(p *graph.Program, opt Options) error {
 		cmd := C.wm_op{kind: kind, groups: C.uint(op.Groups), minPosition: C.uint(op.MinPosition),
 			out: bound[op.Dst].ptr, x: bound[op.X].ptr, y: bound[op.Y].ptr, weight: w.ptr, params: params}
 		switch kind {
-		case C.ADD, C.GATE, C.M_SQRELU, C.Q_SILU, C.Q_MIX_STREAMS, C.Q_SHARED, C.TAP, C.HISTORY, C.DFLASH_CONV:
+		case C.ADD, C.GATE, C.GEGLU, C.M_SQRELU, C.Q_SILU, C.Q_MIX_STREAMS, C.Q_SHARED, C.TAP, C.HISTORY, C.DFLASH_CONV:
 			cmd.groups = C.uint((op.Width + 31) / 32)
 		}
 		if index >= len(p.Steps) {

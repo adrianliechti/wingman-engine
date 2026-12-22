@@ -126,7 +126,7 @@ func (g *imageGPU) upload(b *imageBuffer, x []float32) error {
 	if err := g.reserve(b, len(x)*4); err != nil {
 		return err
 	}
-	if C.wm_write(b.ptr, (*C.float)(&x[0]), C.size_t(len(x)*4)) != 0 {
+	if C.wm_write(g.device, b.ptr, unsafe.Pointer(&x[0]), C.size_t(len(x)*4)) != 0 {
 		return fmt.Errorf("%s image upload failed", nativeBackend)
 	}
 	return nil
@@ -171,8 +171,8 @@ func (g *imageGPU) matrix(slot int, p checkpoint.Visual) (deviceWeight, error) {
 	if cached, ok := g.cache[key]; ok {
 		return cached, nil
 	}
-	// Only the diffusion transformer has a weight cache. Keep small input
-	// and output projections, the text tower and the decoder in source format.
+	// Jina caches source matrices. Only the diffusion transformer enables
+	// packing, which skips small input and output projections.
 	pack := g.cache != nil && len(t.Shape) == 2 && min(t.Shape[0], t.Shape[1]) >= 256 && t.Packed(g.bits) && !t.Q4Group64
 	if pack {
 		b = &g.packing
@@ -197,7 +197,7 @@ func (g *imageGPU) matrix(slot int, p checkpoint.Visual) (deviceWeight, error) {
 	if err != nil {
 		return w, err
 	}
-	if ptr == nil && C.wm_write(w.ptr, (*C.float)(unsafe.Pointer(&data[0])), C.size_t(t.Size)) != 0 {
+	if ptr == nil && C.wm_write(g.device, w.ptr, unsafe.Pointer(&data[0]), C.size_t(t.Size)) != 0 {
 		return w, fmt.Errorf("%s image weight upload failed", nativeBackend)
 	}
 	if pack {
@@ -274,7 +274,7 @@ func (g *imageGPU) Project(dst, x []float32, p checkpoint.Visual, in, out int) e
 	return g.batches(dst, x, in, out, []C.wm_op{op})
 }
 
-func (g *imageGPU) SwiGLU(dst, x []float32, gate, up, down checkpoint.Visual, h, m int) error {
+func (g *imageGPU) Gated(dst, x []float32, gate, up, down checkpoint.Visual, h, m int, gelu bool) error {
 	rows := len(x) / h
 	if err := g.prepare(rows, h, h); err != nil {
 		return err
@@ -298,6 +298,9 @@ func (g *imageGPU) SwiGLU(dst, x []float32, gate, up, down checkpoint.Visual, h,
 		{kind: C.GATE, groups: C.uint((m + 31) / 32), out: g.tmp.ptr, x: g.tmp.ptr, y: g.aux.ptr,
 			params: C.wm_params{width: C.uint(m), xStep: C.uint(m), yStep: C.uint(m), outStep: C.uint(m)}},
 		imageProjection(g.output.ptr, g.tmp.ptr, w[2], m, h),
+	}
+	if gelu {
+		ops[2].kind = C.GEGLU
 	}
 	return g.batches(dst, x, h, h, ops)
 }
@@ -336,15 +339,21 @@ func (g *imageGPU) GELU(dst, x, bias []float32, up, down checkpoint.Visual, h, m
 }
 
 func (g *imageGPU) Attention(q, k, v, pk, pv []float32, heads, kvHeads, d int, causal bool) error {
+	if len(pk) > 0 {
+		k = slices.Concat(pk, k)
+		v = slices.Concat(pv, v)
+	}
+	return g.attention(q, k, v, heads, kvHeads, d, 0, float32(1/math.Sqrt(float64(d))), causal)
+}
+
+// The final query sees the last key. Earlier causal queries stop one key
+// sooner per row, even when K/V include a previous batch of text.
+func (g *imageGPU) attention(q, k, v []float32, heads, kvHeads, d, window int, scale float32, causal bool) error {
 	if err := g.upload(&g.input, q); err != nil {
 		return err
 	}
 	if err := g.reserve(&g.output, len(q)*4); err != nil {
 		return err
-	}
-	if len(pk) > 0 {
-		k = slices.Concat(pk, k)
-		v = slices.Concat(pv, v)
 	}
 	if err := g.upload(&g.tmp, k); err != nil {
 		return err
@@ -352,14 +361,19 @@ func (g *imageGPU) Attention(q, k, v, pk, pv []float32, heads, kvHeads, d int, c
 	if err := g.upload(&g.aux, v); err != nil {
 		return err
 	}
-	var count C.uint
-	if !causal {
-		count = C.uint(len(k) / (kvHeads * d))
-	}
-	rows := len(q) / (heads * d)
+	rows, keys := len(q)/(heads*d), len(k)/(kvHeads*d)
 	op := C.wm_op{kind: C.IMAGE_ATTENTION, groups: C.uint((rows + 3) / 4 * heads), out: g.output.ptr, x: g.input.ptr, y: g.tmp.ptr, weight: g.aux.ptr,
 		params: C.wm_params{width: C.uint(d), slots: C.uint(heads), elements: C.uint(rows), stride: C.uint(kvHeads * d),
-			headsPerKV: C.uint(heads / kvHeads), state: count, queryScale: C.float(1 / math.Sqrt(float64(d)))}}
+			headsPerKV: C.uint(heads / kvHeads), state: C.uint(keys), window: C.uint(window), queryScale: C.float(scale)}}
+	if !causal {
+		op.params.bidirectional = 1
+	}
+	if d > 128 {
+		if !causal || d > 512 {
+			return fmt.Errorf("unsupported attention head width %d", d)
+		}
+		op.kind, op.groups, op.params.state = C.CAUSAL_ATTENTION, C.uint(rows*heads), C.uint(keys-rows)
+	}
 	return g.run([]C.wm_op{op}, q, 1, 0)
 }
 
@@ -437,7 +451,7 @@ func (g *imageGPU) Denoise(x, modulation, rotations []float32, layers []qwenimag
 			rotate(aux, aux, weights[8], 0),
 			{kind: C.IMAGE_ATTENTION, groups: C.uint((n + 3) / 4 * heads), out: tmp, x: g.query.ptr, y: aux, weight: g.value.ptr,
 				params: C.wm_params{width: C.uint(d), slots: C.uint(heads), stride: C.uint(h), headsPerKV: 1,
-					elements: C.uint(n), window: C.uint(pre), state: C.uint(n + pre), queryScale: C.float(1 / math.Sqrt(float64(d)))}},
+					elements: C.uint(n), bidirectional: 1, window: C.uint(pre), state: C.uint(n + pre), queryScale: C.float(1 / math.Sqrt(float64(d)))}},
 			imageProjection(norm, tmp, weights[3], h, h),
 			modulate(1), modulate(2),
 			imageProjection(tmp, norm, weights[4], h, m),

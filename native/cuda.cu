@@ -111,15 +111,19 @@ size_t wm_image_budget(void *) {
     return cudaMemGetInfo(&available,&total)==cudaSuccess ? available*3/4 : 0;
 }
 
-void *wm_buffer(void *device, const void *data, size_t bytes) {
+int wm_write(void *device, void *buffer, const void *data, size_t bytes) {
+    // A pageable host copy on the default stream can finish staging before
+    // the device has received the data. Order uploads with the nonblocking
+    // inference stream and finish before returning the source buffer to Go.
     cudaStream_t stream = ((Device *)device)->stream;
+    cudaError_t rc = cudaMemcpyAsync(buffer, data, bytes, cudaMemcpyHostToDevice, stream);
+    return cudaStreamSynchronize(stream) == cudaSuccess && rc == cudaSuccess ? 0 : -1;
+}
+
+void *wm_buffer(void *device, const void *data, size_t bytes) {
     char *buf = nullptr;
     if (cudaMalloc(&buf, (bytes + 3) & ~(size_t)3) != cudaSuccess) return nullptr;
-    if (!data) return buf;
-
-    // Copies must complete before returning to Go, which owns the host data.
-    cudaError_t rc = cudaMemcpyAsync(buf, data, bytes, cudaMemcpyHostToDevice, stream);
-    if (cudaStreamSynchronize(stream) != cudaSuccess || rc != cudaSuccess) {
+    if (data && wm_write(device, buf, data, bytes) != 0) {
         cudaFree(buf);
         return nullptr;
     }
@@ -156,10 +160,6 @@ unsigned int wm_prompt_pitch(void *device,const wm_op *ops,int count) {
     return ((Device *)device)->attention ? wm_qwen_pitch(ops,count,1) : 0;
 }
 
-int wm_write(void *buffer, const float *data, size_t bytes) {
-    return cudaMemcpy(buffer, data, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
-}
-
 // Pick a backend path by operation first. Each helper owns its eligibility
 // checks and reports exactly how many operations it consumed.
 static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,int n,const wm_tree *tree) {
@@ -171,6 +171,8 @@ static Launch wm_launch(Device *d,const wm_op *ops,int j,int count,wm_params p,i
     switch (op.kind) {
     case PROJECT:
         return wm_launch_projection(d,&op,count-j,p,n);
+    case IMAGE_ATTENTION:
+        return wm_encoder_attention(d,op,p);
     case GATE:
         return wm_muse_gate(d,&op,count-j,p);
     case Q_EXPERT_IN:
@@ -323,6 +325,8 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
                 LAUNCH(IMAGE_MODULATE, wm_image_modulate);
                 LAUNCH(IMAGE_QK, wm_image_qk);
                 LAUNCH(IMAGE_PACK, wm_image_pack);
+                LAUNCH(CAUSAL_ATTENTION, wm_causal_attention);
+                LAUNCH(GEGLU, wm_geglu);
                 LAUNCH(SCORE, wm_score);
                 LAUNCH(SOFTMAX, wm_softmax);
                 LAUNCH(MIX, wm_mix);

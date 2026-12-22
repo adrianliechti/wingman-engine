@@ -49,24 +49,24 @@ struct wm_relative {
 };
 
 // One warp computes eight queries sharing a KV head. For the usual
-// GQA layouts these are eight heads at one position. For Inkling
-// they are eight positions of one head, with a learned bias and sink.
-template<uint D,uint Selection,bool Relative=false>
+// GQA layouts these are eight heads at one position. Jina and Inkling
+// group eight positions of one head. Only Inkling uses a bias and sink.
+template<uint D,uint Selection,bool Relative=false,bool TimeTile=Relative>
 __global__ void wm_flash(float *out,const float *q,const uint2 *packed,
                           const float *list,wm_params p,uint first,uint size,uint step,
                           wm_relative relative={}) {
-    uint t=(blockIdx.x*blockDim.y+threadIdx.y)*(Relative ? 8 : 1);
+    uint t=(blockIdx.x*blockDim.y+threadIdx.y)*(TimeTile ? 8 : 1);
     if (t>=p.batch) return;
     uint lane=threadIdx.x, g=lane/4, l=lane%4;
-    uint h=blockIdx.y*(Relative ? 1 : 8);
-    uint token=Relative ? min(t+g,p.batch-1) : t;
-    q+=token*p.xStep+(Relative ? h : h+g)*D+4*l;
+    uint h=blockIdx.y*(TimeTile ? 1 : 8);
+    uint token=TimeTile ? min(t+g,p.batch-1) : t;
+    q+=token*p.xStep+(TimeTile ? h : h+g)*D+4*l;
     packed+=(h/p.headsPerKV)*size*(D/2)+l;
     uint end=p.position+t+1;
     // A selected row starts at its absolute key position. For a
     // sliding window without a selector the row follows the KV ring.
     uint count=p.window ? min(end,p.window) : end;
-    if (Relative) {
+    if (TimeTile) {
         // Include the union of the eight causal windows. The boundary
         // lanes mask future positions and evicted keys independently.
         uint extra=min(7u,p.batch-t-1);
@@ -122,11 +122,11 @@ __global__ void wm_flash(float *out,const float *q,const uint2 *packed,
                 uint key=base+8*i+g;
                 s*=D==256 ? 0.0625f : 0.08838834764831845f;
                 bool visible=key<count;
-                if (Relative) {
+                if (TimeTile) {
                     uint pos=p.position+min(t+2*l+u,p.batch-1);
                     uint lag=pos-(end-count+key);
                     visible=visible && lag<(p.window ? p.window : pos+1);
-                    if (lag<relative.extent) {
+                    if (Relative && lag<relative.extent) {
                         float bias=0;
                         #pragma unroll
                         for (int j=0;j<16;j++) bias+=features[u][j]*relative.projection[j*relative.extent+lag];
@@ -173,8 +173,8 @@ __global__ void wm_flash(float *out,const float *q,const uint2 *packed,
         #pragma unroll
         for (uint i=4;i<=16;i*=2) den+=__shfl_xor_sync(0xffffffff,den,i);
         float inv=1.0f/den;
-        if (Relative && t+2*l+u>=p.batch) continue;
-        float *dest=out+(Relative ? (t+2*l+u)*step+h*D : t*step+(h+2*l+u)*D)+g;
+        if (TimeTile && t+2*l+u>=p.batch) continue;
+        float *dest=out+(TimeTile ? (t+2*l+u)*step+h*D : t*step+(h+2*l+u)*D)+g;
         #pragma unroll
         for (uint j=0;j<D/16;j++) {
             dest[j*16]=acc[j][u]*inv;

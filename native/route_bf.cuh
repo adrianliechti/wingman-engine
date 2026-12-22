@@ -197,8 +197,8 @@ __global__ void wm_expert_bf(float *__restrict__ out,const uint4 *__restrict__ x
             uint id=(tile+u/2)*p.stride*4+(row/64)*256+((channel%8)/2)*64+(u%2)*32+tok*4+channel/16;
             auto dst=reinterpret_cast<uint4 *>(out)+id;
             if (Gate) {
-                float a=Ink ? wm_ink_gate(acc[u][0],acc[u][2]) : wm_silu_f(acc[u][0])*acc[u][2];
-                float b=Ink ? wm_ink_gate(acc[u][1],acc[u][3]) : wm_silu_f(acc[u][1])*acc[u][3];
+                float a=Ink ? wm_ink_gate(acc[u][0],acc[u][2]) : wm_expert_gate(acc[u][0],p)*acc[u][2];
+                float b=Ink ? wm_ink_gate(acc[u][1],acc[u][3]) : wm_expert_gate(acc[u][1],p)*acc[u][3];
                 uint2 bits=wm_bf_exchange(a,b,g&1);
                 uint *q=reinterpret_cast<uint *>(dst)+(channel%16)/8;
                 q[0]=bits.x;

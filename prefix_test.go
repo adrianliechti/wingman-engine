@@ -80,7 +80,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 			t.Fatalf("ring logit %d = %f, want %f", i, got[i], v)
 		}
 	}
-	if e.cfg.Muse == nil {
+	if e.cfg.Muse == nil && e.cfg.Gemma == nil {
 		return
 	}
 	// Fill the spare slots, then overwrite the first key needed to

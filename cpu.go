@@ -41,7 +41,11 @@ func loadBuffer(b *graph.Buffer, o Options) (*checkpoint.Weight, []float32, erro
 		return w, nil, err
 	}
 	t := weightTensor(b, o)
-	w, err := t.LoadMapped(b.Bits(o.Bits, o.ExpertBits), o.CacheDir)
+	load := t.LoadMapped
+	if o.Backend == "" || o.Backend == "cpu" {
+		load = t.LoadCPU
+	}
+	w, err := load(b.Bits(o.Bits, o.ExpertBits), o.CacheDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", b.Name, err)
 	}
@@ -108,10 +112,17 @@ func (b *cpuRunner) parallel(count, width int, work func(lo, hi int, row []float
 }
 func sigmoid(x float32) float32 { return float32(1 / (1 + math.Exp(-float64(x)))) }
 func silu(x float32) float32    { return x * sigmoid(x) }
+func gelu(x float32) float32 {
+	v := float64(x)
+	return float32(.5 * v * (1 + math.Tanh(math.Sqrt(2/math.Pi)*(v+.044715*v*v*v))))
+}
 func invSqrt(x float32) float32 { return float32(1 / math.Sqrt(float64(x))) }
 
 func (b *cpuRunner) forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	p := b.p
+	if p.Config.Type == "gemma4" && len(ids) > 1 {
+		return b.gemmaPrompt(ctx, ids, pos)
+	}
 	for i, id := range ids {
 		if p.Lexical != nil {
 			if err := p.Table.Fetch(b.values[p.Lexical], ids[i:i+1], pos+i); err != nil {
@@ -171,7 +182,17 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 		b.inkling(op, pos)
 	case "embed4":
 		for j := range n {
-			w.Row(dst[j*d:][:d], id)
+			row := dst[j*d:][:d]
+			if y != nil && id >= a {
+				copy(row, y[(id-a)*d:])
+			} else {
+				w.Row(row, id)
+			}
+			if op.QueryScale != 0 {
+				for i := range row {
+					row[i] *= op.QueryScale
+				}
+			}
 		}
 	case "project":
 		b.parallel(n, d, func(lo, hi int, row []float32) {
@@ -209,31 +230,47 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 						v *= 1 + y[h*d+j]
 					case graph.RMSPlain:
 						v *= y[h*d+j]
+						if op.QueryScale != 0 {
+							v *= op.QueryScale
+						}
 					}
 				case "gated_rms":
 					v *= vec[j] * sigmoid(y[h*d+j])
 				case "rope4":
 					if a < 5 {
 						v *= 1 + y[j]
-					} else if op.QueryScale != 0 {
-						v *= op.QueryScale
+					} else {
+						if a >= 7 {
+							v *= y[j]
+						}
+						if op.QueryScale != 0 {
+							v *= op.QueryScale
+						}
 					}
 				}
 				out[j] = v
 			}
 			if op.Kind == "rope4" {
 				half := b.p.Config.Dim / 8
-				if a == 5 {
+				if a == 5 || a >= 7 {
 					half = d / 2
 				} else if a == 6 {
 					continue
 				}
-				for j := range half {
+				pairs := half
+				if a == 8 {
+					pairs /= 4
+				}
+				theta := b.p.Config.Theta
+				if op.Theta != 0 {
+					theta = op.Theta
+				}
+				for j := range pairs {
 					coordinate := anglePos
 					if b.media.positions != nil {
 						coordinate = int(b.media.positions[anglePos][j%3])
 					}
-					sn, cs := math.Sincos(float64(coordinate) * math.Pow(b.p.Config.Theta, -float64(j)/float64(half)))
+					sn, cs := math.Sincos(float64(coordinate) * math.Pow(theta, -float64(j)/float64(half)))
 					u, v := out[j], out[j+half]
 					out[j], out[j+half] = u*float32(cs)-v*float32(sn), u*float32(sn)+v*float32(cs)
 				}
@@ -538,6 +575,9 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 		}
 		for i := range s {
 			dst[2*i+1] /= sum
+			if op.Kind == "route" && y != nil {
+				dst[2*i+1] *= y[int(dst[2*i])]
+			}
 			if op.Kind == "m_route" {
 				if op.QueryScale != 0 {
 					dst[2*i+1] *= op.QueryScale
@@ -566,7 +606,12 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 				w.Row(row, start)
 				g := dot(row, x)
 				w.Row(row, start+s)
-				dst[i] = silu(g) * dot(row, x)
+				if op.GELU {
+					g = gelu(g)
+				} else {
+					g = silu(g)
+				}
+				dst[i] = g * dot(row, x)
 			}
 		})
 	case "expert_out":
@@ -580,6 +625,10 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 				}
 			}
 		})
+	case "geglu":
+		for i := range d {
+			dst[i] = gelu(x[i]) * y[i]
+		}
 	case "gate":
 		for i := range d {
 			dst[i] = silu(x[i]) * y[i]
@@ -590,8 +639,16 @@ func (b *cpuRunner) step(op graph.Step, id, pos int) {
 			dst[i] = x[i] + y[i]*g
 		}
 	case "add":
+		scale := float32(1)
+		if vec != nil {
+			scale = vec[0]
+		}
 		for i := range d {
-			dst[i] = x[i] + y[i]
+			j := i
+			if s != 0 {
+				j = i % s
+			}
+			dst[i] = (x[i] + y[j]) * scale
 		}
 	default:
 		panic("unknown decoder op " + op.Kind)

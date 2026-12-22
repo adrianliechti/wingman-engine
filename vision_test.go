@@ -130,6 +130,11 @@ func checkVisionDevice(t *testing.T, backend string) {
 	t.Helper()
 	t.Setenv("WINGMAN_METAL_BATCH", "7")
 	e, dir := visionFixture(t)
+	checkVisualPrompts(t, backend, e, dir)
+}
+
+func checkVisualPrompts(t *testing.T, backend string, e *Engine, dir string) {
+	t.Helper()
 	s, err := checkpoint.Open(dir)
 	if err != nil {
 		t.Fatal(err)

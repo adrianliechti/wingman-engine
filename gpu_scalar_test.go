@@ -13,6 +13,8 @@ import (
 )
 
 func TestKernels(t *testing.T) {
+	t.Run("gemma", func(t *testing.T) { checkGemmaDevice(t, nativeBackend) })
+	t.Run("jina", func(t *testing.T) { checkJinaDevice(t, nativeBackend) })
 	t.Run("vision", func(t *testing.T) { checkVisionDevice(t, nativeBackend) })
 	t.Run("image", func(t *testing.T) { checkImageKernels(t, nativeBackend) })
 	checkPredictors(t, nativeBackend)

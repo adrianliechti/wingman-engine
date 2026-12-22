@@ -48,10 +48,10 @@ func main() {
 	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address, no authentication")
 	flag.StringVar(&opts.Backend, "backend", "cpu", "cpu, metal or cuda")
 	flag.IntVar(&opts.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
-	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8)")
+	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8); defaults to 0 for embedding and ranking models")
 	imageBits := flag.Int("image-bits", 0, "GPU diffusion weight bits (0 for source, 4 or 8)")
-	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "Qwen4 routed expert bits (4 or 8, 0 inherits -bits)")
-	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "Qwen4 INT4 routed expert group size (32 or 64, default 32)")
+	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "routed expert bits (4 or 8, 0 inherits -bits)")
+	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	flag.BoolVar(&opts.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
 	flag.StringVar(&opts.DFlash2, "dflash2", "", "name or path of the matching Muse DFlash-2 assistant")
@@ -68,6 +68,14 @@ func main() {
 	}
 	var api http.Handler
 	e, err := engine.Open(*model, opts)
+	if errors.Is(err, engine.ErrSourceWeights) {
+		explicit := false
+		flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "bits" })
+		if !explicit {
+			opts.Bits = 0
+			e, err = engine.Open(*model, opts)
+		}
+	}
 	switch {
 	case errors.Is(err, engine.ErrImageModel):
 		if *imageBits != 0 && ((*imageBits != 4 && *imageBits != 8) || opts.Backend == "cpu") {
@@ -79,6 +87,9 @@ func main() {
 		api = imageHandler(*name, local.NewRenderer(*model, opts.Backend, *imageBits))
 	case err != nil:
 		log.Fatal(err)
+	case e.Task() != "generate":
+		defer e.Close()
+		api = jinaHandler(*name, e)
 	default:
 		defer e.Close()
 		api = handler(*name, &local.Completer{Model: *name, Engine: e, ModelSampling: *sampling})

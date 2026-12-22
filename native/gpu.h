@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-typedef enum { PROJECT, SCORE, SOFTMAX, MIX, ADD, GATE, Q_EMBED4, Q_RMS, Q_SILU, Q_MIX_STREAMS, Q_INJECT, Q_PLE, Q_CONV, Q_DECAY, Q_L2, Q_DELTA, Q_GATED_RMS, Q_ROPE4, Q_GATE4, Q_ROUTE, Q_EXPERT_IN, Q_EXPERT_OUT, Q_SHARED, Q_POOL, Q_INDEX_SCORE, Q_SELECT_BLOCKS, M_READ, M_WRITE, M_QKV, M_GDP, M_SQRELU, M_ROUTE, PACK_KV, DFLASH_CONV, DFLASH_TOP, DFLASH_CODES, DFLASH_EDGES, TAP, HISTORY, M_NORM, M_INDEX, M_SELECT, IK_PUSH, IK_DEPTH, IK_JOIN, IK_CONTROL, IK_CONV, IK_CLIP, IK_SOFTMAX, DS_MIX, DS_MASK, DS_CONTEXT, DS_INPUT, DS_GATE, DS_ADD, DS_PICK, IMAGE_ATTENTION, IMAGE_PATCH, IMAGE_NORM, IMAGE_GELU, IMAGE_MODULATE, IMAGE_QK, IMAGE_PACK, KERNEL_COUNT } wm_kernel;
+typedef enum { PROJECT, SCORE, SOFTMAX, MIX, ADD, GATE, Q_EMBED4, Q_RMS, Q_SILU, Q_MIX_STREAMS, Q_INJECT, Q_PLE, Q_CONV, Q_DECAY, Q_L2, Q_DELTA, Q_GATED_RMS, Q_ROPE4, Q_GATE4, Q_ROUTE, Q_EXPERT_IN, Q_EXPERT_OUT, Q_SHARED, Q_POOL, Q_INDEX_SCORE, Q_SELECT_BLOCKS, M_READ, M_WRITE, M_QKV, M_GDP, M_SQRELU, M_ROUTE, PACK_KV, DFLASH_CONV, DFLASH_TOP, DFLASH_CODES, DFLASH_EDGES, TAP, HISTORY, M_NORM, M_INDEX, M_SELECT, IK_PUSH, IK_DEPTH, IK_JOIN, IK_CONTROL, IK_CONV, IK_CLIP, IK_SOFTMAX, DS_MIX, DS_MASK, DS_CONTEXT, DS_INPUT, DS_GATE, DS_ADD, DS_PICK, IMAGE_ATTENTION, IMAGE_PATCH, IMAGE_NORM, IMAGE_GELU, IMAGE_MODULATE, IMAGE_QK, IMAGE_PACK, CAUSAL_ATTENTION, GEGLU, KERNEL_COUNT } wm_kernel;
 
 typedef struct {
     wm_kernel kind;
@@ -157,7 +157,7 @@ int wm_copy(void *device, void *dst, size_t dst_offset, void *src, size_t src_of
 void *wm_contents(void *buffer);
 void *wm_mapped(void *device, void *page, size_t bytes);
 void wm_release(void *buffer);
-int wm_write(void *buffer, const float *data, size_t bytes);
+int wm_write(void *device, void *buffer, const void *data, size_t bytes);
 // Image batches pass NULL for ids. Rows are pixels or patches and do not
 // need the token staging buffer used by the text kernels.
 int wm_run(void *device, const wm_op *ops, int count, const int *ids, int n, int pos,

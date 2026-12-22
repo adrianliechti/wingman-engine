@@ -1,3 +1,8 @@
+inline float4 wm_expert_activation(float4 v, constant wm_params &p) {
+    if (!p.gelu) return v/(1.0f+exp(-v));
+    return 0.5f*v*(1.0f+tanh(clamp(0.7978845608f*v*(1.0f+0.044715f*v*v),-20.0f,20.0f)));
+}
+
 // A slot is one (token, top-k rank) pair. Each expert sees at most one
 // slot per token. Collect these in groups of up to four. Slots are one
 // based in the list so zero means inactive. Only the first slot of a
@@ -74,7 +79,7 @@ kernel void wm_group_project(
     float4 v=wm_group_dot(w,x,offset,list,p,lane);
     if (!p.headsPerKV) {
         float4 up=wm_group_dot(w,x,offset+p.stride*p.width,list,p,lane);
-        v=v/(1.0f+exp(-v))*up;
+        v=wm_expert_activation(v,p)*up;
     }
     if (lane==0) {
         for (uint i=0;i<4;i++) if (list[i])
@@ -240,7 +245,7 @@ inline void wm_routed_mm(
         device float4 *dst=reinterpret_cast<device float4 *>(out+slot*p.stride+row);
         for (uint i=0;i<2;i++) {
             float4 v=mem[2*tid+i];
-            if (Pair) v=v/(1.0f+exp(-v))*mem[256+2*tid+i];
+            if (Pair) v=wm_expert_activation(v,p)*mem[256+2*tid+i];
             else if (!p.headsPerKV) {
                 v=max(0.0f,16.0f*tanh(v/16.0f));
                 v*=v;

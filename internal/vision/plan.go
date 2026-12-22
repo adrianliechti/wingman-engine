@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	Gemma   = "gemma4"
 	Qwen    = "qwen4_moe"
 	Muse    = "muse_glimmer"
 	Mistral = "mistral5_nano"
@@ -24,7 +25,8 @@ type linear struct {
 }
 type norm struct{ gain, bias param }
 type block struct {
-	n1, n2                     norm
+	n1, n2, post1, post2       norm
+	qNorm, kNorm               param
 	q, k, v, o, up, gate, down linear
 	scale1, scale2             param
 	window                     bool
@@ -32,10 +34,12 @@ type block struct {
 
 type Encoder struct {
 	kind                               string
+	omni                               bool
 	patch, hidden, heads, grid, output int
 	epsilon                            float32
 	patches                            linear
 	positions, class, classPos         param
+	stdBias, stdScale                  param
 	pre, post                          norm
 	layers                             []block
 	project                            []linear
@@ -45,38 +49,63 @@ type Encoder struct {
 // New checks metadata only. Text inference remains available if a snapshot
 // omits the tower or uses a different vision architecture.
 func New(kind string, output int, raw json.RawMessage, s *checkpoint.Snapshot) (*Encoder, error) {
+	return newEncoder(kind, output, raw, s, "model.visual.", "model.visual.merger.")
+}
+
+// NewOmni uses the Qwen3-VL encoder with Jina's task-specific merger.
+func NewOmni(output int, raw json.RawMessage, s *checkpoint.Snapshot, task string) (*Encoder, error) {
+	return newEncoder(Qwen, output, raw, s, "visual.", "mergers."+task+".")
+}
+
+func newEncoder(kind string, output int, raw json.RawMessage, s *checkpoint.Snapshot, visual, merger string) (*Encoder, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
 	var c struct {
-		Hidden     int      `json:"hidden_size"`
-		MLP        int      `json:"intermediate_size"`
-		Heads      int      `json:"num_attention_heads"`
-		Layers     int      `json:"num_hidden_layers"`
-		Types      []string `json:"layer_types"`
-		Patch      int      `json:"patch_size"`
-		Temporal   int      `json:"temporal_patch_size"`
-		Merge      int      `json:"spatial_merge_size"`
-		Depth      int      `json:"depth"`
-		QHeads     int      `json:"num_heads"`
-		Positions  int      `json:"num_position_embeddings"`
-		DeepStack  []int    `json:"deepstack_visual_indexes"`
-		Height     int      `json:"pos_emb_height"`
-		Width      int      `json:"pos_emb_width"`
-		MuseMerge  int      `json:"merge_size"`
-		MuseTime   int      `json:"patch_temporal"`
-		Native     int      `json:"native_patch_size"`
-		Adapter    int      `json:"adapter_merge_size"`
-		Grid       int      `json:"posemb_grid_size"`
-		Projection int      `json:"projection_hidden_dim"`
-		Ratio      float64  `json:"mlp_ratio"`
+		Hidden       int      `json:"hidden_size"`
+		MLP          int      `json:"intermediate_size"`
+		Heads        int      `json:"num_attention_heads"`
+		Layers       int      `json:"num_hidden_layers"`
+		Types        []string `json:"layer_types"`
+		Patch        int      `json:"patch_size"`
+		Temporal     int      `json:"temporal_patch_size"`
+		Merge        int      `json:"spatial_merge_size"`
+		Depth        int      `json:"depth"`
+		QHeads       int      `json:"num_heads"`
+		Positions    int      `json:"num_position_embeddings"`
+		DeepStack    []int    `json:"deepstack_visual_indexes"`
+		Height       int      `json:"pos_emb_height"`
+		Width        int      `json:"pos_emb_width"`
+		MuseMerge    int      `json:"merge_size"`
+		MuseTime     int      `json:"patch_temporal"`
+		Native       int      `json:"native_patch_size"`
+		Adapter      int      `json:"adapter_merge_size"`
+		Grid         int      `json:"posemb_grid_size"`
+		Projection   int      `json:"projection_hidden_dim"`
+		Ratio        float64  `json:"mlp_ratio"`
+		Pool         int      `json:"pooling_kernel_size"`
+		PositionSize int      `json:"position_embedding_size"`
+		Epsilon      float32  `json:"rms_norm_eps"`
+		Dim          int      `json:"head_dim"`
+		KVHeads      int      `json:"num_key_value_heads"`
+		Clipped      bool     `json:"use_clipped_linears"`
+		Standard     bool     `json:"standardize"`
+		Rope         struct {
+			Theta float64 `json:"rope_theta"`
+		} `json:"rope_parameters"`
 	}
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return nil, err
 	}
 	e := &Encoder{kind: kind, output: output, hidden: c.Hidden, epsilon: 1e-5}
 	switch kind {
+	case Gemma:
+		c.Merge, e.grid, e.epsilon = c.Pool, c.PositionSize, c.Epsilon
+		if c.Heads != c.KVHeads || c.Dim*c.Heads != c.Hidden || c.Dim > 128 || c.Clipped || !c.Standard || c.Epsilon <= 0 || c.Rope.Theta != 100 || e.grid < 840 || e.grid > 16384 {
+			return nil, fmt.Errorf("unsupported Gemma 4 vision layout")
+		}
 	case Qwen:
+		e.omni = visual == "visual."
 		c.Heads, c.Layers = c.QHeads, c.Depth
 		e.grid = int(math.Sqrt(float64(max(0, c.Positions))))
 		e.epsilon = 1e-6
@@ -103,8 +132,8 @@ func New(kind string, output int, raw json.RawMessage, s *checkpoint.Snapshot) (
 	}
 	h, m := c.Hidden, c.MLP
 	if h < 1 || h > 4096 || c.Heads < 1 || c.Heads > 128 || h%(4*c.Heads) != 0 || m < 1 || m > 16384 ||
-		c.Layers < 1 || c.Layers > 128 || c.Merge != 2 || c.Patch < 1 || c.Patch > 32 ||
-		(kind != Mistral && (e.grid < 1 || e.grid > 128)) {
+		c.Layers < 1 || c.Layers > 128 || c.Merge != e.mergeSize() || c.Patch < 1 || c.Patch > 32 ||
+		(kind != Mistral && kind != Gemma && (e.grid < 1 || e.grid > 128)) {
 		return nil, fmt.Errorf("invalid %s vision dimensions", kind)
 	}
 	e.patch, e.heads = c.Patch, c.Heads
@@ -127,18 +156,24 @@ func New(kind string, output int, raw json.RawMessage, s *checkpoint.Snapshot) (
 	}
 	ln := func(name string) norm {
 		n := norm{gain: get(name+".weight", h)}
-		if kind != Mistral {
+		if kind != Mistral && kind != Gemma {
 			n.bias = get(name+".bias", h)
 		}
 		return n
 	}
 	p := c.Patch
 	switch kind {
+	case Gemma:
+		const base = "model.vision_tower."
+		e.patches = dense(base+"patch_embedder.input_proj", 3*p*p, h, false)
+		e.positions = get(base+"patch_embedder.position_embedding_table", 2, e.grid, h)
+		e.stdBias, e.stdScale = get(base+"std_bias", h), get(base+"std_scale", h)
+		e.project = []linear{dense("model.embed_vision.embedding_projection", h, output, false)}
 	case Qwen:
-		e.patches = linear{get("model.visual.patch_embed.proj.weight", h, 3, 2, p, p), get("model.visual.patch_embed.proj.bias", h), 6 * p * p, h}
-		e.positions = get("model.visual.pos_embed.weight", c.Positions, h)
-		e.post = ln("model.visual.merger.norm")
-		e.project = []linear{dense("model.visual.merger.linear_fc1", 4*h, 4*h, true), dense("model.visual.merger.linear_fc2", 4*h, output, true)}
+		e.patches = linear{get(visual+"patch_embed.proj.weight", h, 3, 2, p, p), get(visual+"patch_embed.proj.bias", h), 6 * p * p, h}
+		e.positions = get(visual+"pos_embed.weight", c.Positions, h)
+		e.post = ln(merger + "norm")
+		e.project = []linear{dense(merger+"linear_fc1", 4*h, 4*h, true), dense(merger+"linear_fc2", 4*h, output, true)}
 	case Muse:
 		e.patches = dense("model.vision_tower.patch_embedder.patch_embedding", 6*p*p, h, false)
 		e.positions = get("model.vision_tower.patch_embedder.position_embedding_table.weight", e.grid*e.grid, h)
@@ -159,8 +194,21 @@ func New(kind string, output int, raw json.RawMessage, s *checkpoint.Snapshot) (
 	for i := range c.Layers {
 		var b block
 		switch kind {
+		case Gemma:
+			base := fmt.Sprintf("model.vision_tower.encoder.layers.%d.", i)
+			attn := base + "self_attn."
+			b.n1, b.post1 = ln(base+"input_layernorm"), ln(base+"post_attention_layernorm")
+			b.n2, b.post2 = ln(base+"pre_feedforward_layernorm"), ln(base+"post_feedforward_layernorm")
+			b.qNorm, b.kNorm = get(attn+"q_norm.weight", c.Dim), get(attn+"k_norm.weight", c.Dim)
+			b.q = dense(attn+"q_proj.linear", h, h, false)
+			b.k = dense(attn+"k_proj.linear", h, h, false)
+			b.v = dense(attn+"v_proj.linear", h, h, false)
+			b.o = dense(attn+"o_proj.linear", h, h, false)
+			b.gate = dense(base+"mlp.gate_proj.linear", h, m, false)
+			b.up = dense(base+"mlp.up_proj.linear", h, m, false)
+			b.down = dense(base+"mlp.down_proj.linear", m, h, false)
 		case Qwen:
-			base := fmt.Sprintf("model.visual.blocks.%d.", i)
+			base := fmt.Sprintf("%sblocks.%d.", visual, i)
 			b.n1, b.n2 = ln(base+"norm1"), ln(base+"norm2")
 			b.q = dense(base+"attn.qkv", h, 3*h, true)
 			b.o = dense(base+"attn.proj", h, h, true)
@@ -205,4 +253,13 @@ func New(kind string, output int, raw json.RawMessage, s *checkpoint.Snapshot) (
 	return e, nil
 }
 
-func (e *Encoder) Video() bool { return e != nil && (e.kind == Qwen || e.kind == Muse) }
+func (e *Encoder) Video() bool {
+	return e != nil && (e.kind == Qwen || e.kind == Muse || e.kind == Gemma)
+}
+
+func (e *Encoder) mergeSize() int {
+	if e.kind == Gemma {
+		return 3
+	}
+	return 2
+}

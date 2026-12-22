@@ -155,10 +155,10 @@ func (e *Engine) rewindAfter(written int) int {
 	return e.rewindFloor
 }
 
-// Only copy Muse's sliding KV when the next write would first evict
+// Only copy sliding KV when the next write would first evict
 // history needed to retry this prompt. Short replies incur no copy.
 func (e *Engine) protectWindow(written int) {
-	if e.cfg.Muse != nil && e.savedAt > 0 && !e.savedWindow &&
+	if (e.cfg.Muse != nil || e.cfg.Gemma != nil) && e.savedAt > 0 && !e.savedWindow &&
 		e.rewindFloor <= e.savedAt && e.rewindAfter(written) > e.savedAt {
 		e.savedWindow = e.run.windowCheckpoint(true)
 	}

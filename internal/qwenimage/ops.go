@@ -53,7 +53,7 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 	}
 	if w.Device != nil {
 		out := make([]float32, len(x))
-		w.err = w.Device.SwiGLU(out, x, b.gate.weight, b.up.weight, b.down.weight, b.gate.in, b.gate.out)
+		w.err = w.Device.Gated(out, x, b.gate.weight, b.up.weight, b.down.weight, b.gate.in, b.gate.out, false)
 		return out
 	}
 	gate := w.project(b.gate, x)

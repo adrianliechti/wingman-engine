@@ -10,7 +10,7 @@ import (
 	"github.com/adrianliechti/wingman-engine/internal/dense"
 )
 
-// Visual describes a vision or diffusion parameter expanded into reusable scratch.
+// Visual describes a parameter streamed through reusable projection scratch.
 type Visual struct {
 	value, scale, minimum Tensor
 	nv                    *NVFP4

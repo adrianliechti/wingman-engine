@@ -1,4 +1,4 @@
-// Package tokenizer implements the byte-level BPE used by local text models.
+// Package tokenizer implements the BPE variants used by local text models.
 package tokenizer
 
 import (
@@ -15,7 +15,9 @@ type pair struct{ a, b int }
 type merge struct{ rank, id int }
 type BPE struct {
 	Split  func(string) int
+	nfc    bool
 	bytes  [256]int
+	chars  map[rune]int // Gemma starts from Unicode characters with byte fallback
 	rules  map[pair]merge
 	whole  map[string]int // optional ignore_merges lookup for an entire pre-token
 	pieces []string
@@ -23,16 +25,22 @@ type BPE struct {
 }
 
 func Load(file string, vocabSize int) (*BPE, error) {
+	return load(file, vocabSize, false)
+}
+
+func load(file string, vocabSize int, gemma bool) (*BPE, error) {
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
 	}
 	var data struct {
-		Model struct {
+		Normalizer struct{ Type string }
+		Model      struct {
 			Type         string
 			Vocab        map[string]int
 			Merges       []json.RawMessage
 			IgnoreMerges bool `json:"ignore_merges"`
+			ByteFallback bool `json:"byte_fallback"`
 		}
 		Added []struct {
 			Content string
@@ -42,40 +50,19 @@ func Load(file string, vocabSize int) (*BPE, error) {
 	if err = json.Unmarshal(raw, &data); err != nil {
 		return nil, err
 	}
-	if data.Model.Type != "BPE" {
-		return nil, fmt.Errorf("expected byte-level BPE, found %q", data.Model.Type)
+	if data.Model.Type != "BPE" || gemma && !data.Model.ByteFallback {
+		return nil, fmt.Errorf("incompatible BPE tokenizer %q", data.Model.Type)
 	}
 	vocab := data.Model.Vocab
 	b := &BPE{Split: split, rules: make(map[pair]merge, len(data.Model.Merges)), pieces: make([]string, vocabSize), Added: map[string]int{}}
-	// Invert the GPT byte alphabet used by the ByteLevel decoder.
-	alphabet := map[rune]byte{}
-	extra := rune(256)
-	for i := range b.bytes {
-		ch := rune(i)
-		if i < 33 || (i > 126 && i < 161) || i == 173 {
-			ch = extra
-			extra++
-		}
-		alphabet[ch] = byte(i)
-		id, ok := vocab[string(ch)]
-		if !ok {
-			return nil, fmt.Errorf("missing byte %02x", i)
-		}
-		b.bytes[i] = id
+	b.nfc = data.Normalizer.Type == "NFC"
+	if gemma {
+		err = b.gemmaVocabulary(vocab)
+	} else {
+		err = b.byteVocabulary(vocab)
 	}
-	for s, id := range vocab {
-		if id < 0 || id >= vocabSize || b.pieces[id] != "" || s == "" {
-			return nil, fmt.Errorf("invalid BPE id %d", id)
-		}
-		var piece strings.Builder
-		for _, r := range s {
-			x, ok := alphabet[r]
-			if !ok {
-				return nil, fmt.Errorf("invalid ByteLevel symbol %q", r)
-			}
-			piece.WriteByte(x)
-		}
-		b.pieces[id] = piece.String()
+	if err != nil {
+		return nil, err
 	}
 	if data.Model.IgnoreMerges {
 		b.whole = make(map[string]int, len(vocab))
@@ -115,6 +102,40 @@ func Load(file string, vocabSize int) (*BPE, error) {
 	return b, nil
 }
 
+func (b *BPE) byteVocabulary(vocab map[string]int) error {
+	// Invert the GPT byte alphabet used by the ByteLevel decoder.
+	alphabet := map[rune]byte{}
+	extra := rune(256)
+	for i := range b.bytes {
+		ch := rune(i)
+		if i < 33 || (i > 126 && i < 161) || i == 173 {
+			ch = extra
+			extra++
+		}
+		alphabet[ch] = byte(i)
+		id, ok := vocab[string(ch)]
+		if !ok {
+			return fmt.Errorf("missing byte %02x", i)
+		}
+		b.bytes[i] = id
+	}
+	for s, id := range vocab {
+		if id < 0 || id >= len(b.pieces) || b.pieces[id] != "" || s == "" {
+			return fmt.Errorf("invalid BPE id %d", id)
+		}
+		var piece strings.Builder
+		for _, r := range s {
+			x, ok := alphabet[r]
+			if !ok {
+				return fmt.Errorf("invalid ByteLevel symbol %q", r)
+			}
+			piece.WriteByte(x)
+		}
+		b.pieces[id] = piece.String()
+	}
+	return nil
+}
+
 func (b *BPE) Piece(id int) string { return b.pieces[id] }
 
 // Chat preserves the extra lexical tokens used in function declarations
@@ -142,6 +163,12 @@ func (b *BPE) Chat(s string) []int {
 // Encode encodes ordinary text only. The chat formatter inserts control
 // tokens by ID so that literal markers in user text cannot change roles.
 func (b *BPE) Encode(s string) []int {
+	if b.nfc {
+		s = nfc(s)
+	}
+	if b.chars != nil {
+		return b.encodeGemma(s)
+	}
 	var ids []int
 	for s != "" {
 		n := b.Split(s)
@@ -156,7 +183,14 @@ func newline(r rune) bool { return r == '\r' || r == '\n' }
 // split consumes one match of Qwen's pre-tokenizer, including the
 // whitespace lookahead and single-digit rule absent from Go's regexp.
 func split(s string) int {
-	letter := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsMark(r) }
+	return splitWord(s, true)
+}
+
+// Qwen2Split treats combining marks as non-letters, as in the Qwen3 tokenizer.
+func Qwen2Split(s string) int { return splitWord(s, false) }
+
+func splitWord(s string, marks bool) int {
+	letter := func(r rune) bool { return unicode.IsLetter(r) || marks && unicode.IsMark(r) }
 	punct := func(r rune) bool { return !unicode.IsSpace(r) && !letter(r) && !unicode.IsNumber(r) }
 	if s[0] == '\'' {
 		for _, end := range []string{"s", "t", "re", "ve", "m", "ll", "d"} {
@@ -239,14 +273,19 @@ func (b *BPE) appendPiece(ids []int, s string) []int {
 			return append(ids, id)
 		}
 	}
-	type node struct{ id, prev, next int }
 	list := make([]node, len(s))
 	for i := range list {
 		list[i] = node{b.bytes[s[i]], i - 1, i + 1}
 	}
+	return b.merge(ids, list)
+}
+
+type node struct{ id, prev, next int }
+
+func (b *BPE) merge(ids []int, list []node) []int {
 	var q queue
 	offer := func(i int) {
-		if i < 0 || list[i].next == len(s) {
+		if i < 0 || list[i].next == len(list) {
 			return
 		}
 		key := pair{list[i].id, list[list[i].next].id}
@@ -260,19 +299,19 @@ func (b *BPE) appendPiece(ids []int, s string) []int {
 	for len(q) > 0 {
 		c := heap.Pop(&q).(candidate)
 		a := &list[c.at]
-		if a.id != c.key.a || a.next == len(s) || list[a.next].id != c.key.b {
+		if a.id != c.key.a || a.next == len(list) || list[a.next].id != c.key.b {
 			continue
 		}
 		right := &list[a.next]
 		right.id = -1
 		a.id, a.next = c.id, right.next
-		if a.next < len(s) {
+		if a.next < len(list) {
 			list[a.next].prev = c.at
 		}
 		offer(a.prev)
 		offer(c.at)
 	}
-	for i := 0; i < len(s); i = list[i].next {
+	for i := 0; i < len(list); i = list[i].next {
 		ids = append(ids, list[i].id)
 	}
 	return ids

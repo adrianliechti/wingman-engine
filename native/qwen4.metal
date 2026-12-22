@@ -4,8 +4,12 @@ WM_INLINE float wm_sigmoid(float v) { return 1.0f/(1.0f+exp(-v)); }
 WM_INLINE float wm_silu_f(float v) { return v*wm_sigmoid(v); }
 
 WM_TOKEN_KERNEL(wm_embed4) {
-    for (uint i=lane; i<p.width; i+=WM_LANES)
-        out[row*p.width+i]=wm_read(w,p.token*p.width+i,p.format,p.elements);
+    float scale=p.queryScale>0 ? p.queryScale : 1.0f;
+    for (uint i=lane; i<p.width; i+=WM_LANES) {
+        float v=p.headsPerKV && p.token>=p.headsPerKV ?
+            y[(p.token-p.headsPerKV)*p.width+i] : wm_read(w,p.token*p.width+i,p.format,p.elements);
+        out[row*p.width+i]=v*scale;
+    }
 }
 
 WM_KERNEL(wm_rms) {
@@ -13,6 +17,7 @@ WM_KERNEL(wm_rms) {
     float ss=0;
     for (uint i=lane;i<p.width;i+=WM_LANES) ss+=x[start+i]*x[start+i];
     float scale=1.0f/sqrt(wm_sum(ss)/float(p.width)+p.eps);
+    if (p.queryScale>0) scale*=p.queryScale;
     for (uint i=lane;i<p.width;i+=WM_LANES)
         out[start+i]=x[start+i]*scale*(p.headsPerKV==1 ? 1.0f :
             (p.headsPerKV==2 ? y[start+i] : 1.0f+y[start+i]));
@@ -275,11 +280,17 @@ WM_INLINE void wm_rope_at(WM_DEVICE float *out, WM_DEVICE const float *x, WM_DEV
         for (uint i=lane;i<p.width;i+=WM_LANES) out[dst+i]=x[src+i]*scale;
         return;
     }
-    // DFlash-2 uses a learned RMS gain on the full rotary head.
-    if (p.headsPerKV==5 || p.headsPerKV==7) pairs=p.width/2;
+    // DFlash and Gemma use learned gains. Gemma's global layers
+    // rotate a quarter of the pairs, keeping the full half-head distance.
+    if (p.headsPerKV==5 || p.headsPerKV>=7) pairs=p.width/2;
     for (uint i=lane;i<pairs;i+=WM_LANES) {
-        float a=x[src+i]*scale*(p.headsPerKV==7 ? y[i] : p.headsPerKV==5 ? 1.0f : 1.0f+y[i]);
-        float b=x[src+i+pairs]*scale*(p.headsPerKV==7 ? y[i+pairs] : p.headsPerKV==5 ? 1.0f : 1.0f+y[i+pairs]);
+        float a=x[src+i]*scale*(p.headsPerKV>=7 ? y[i] : p.headsPerKV==5 ? 1.0f : 1.0f+y[i]);
+        float b=x[src+i+pairs]*scale*(p.headsPerKV>=7 ? y[i+pairs] : p.headsPerKV==5 ? 1.0f : 1.0f+y[i+pairs]);
+        if (p.headsPerKV==8 && i>=pairs/4) {
+            out[dst+i]=a;
+            out[dst+i+pairs]=b;
+            continue;
+        }
         uint coordinate=p.mrope ? coords[3*anglePos+i%3] : anglePos;
         float angle=float(coordinate)*pow(p.theta,-float(i)/float(pairs));
         float cs=cos(angle),sn=sin(angle);
@@ -321,11 +332,18 @@ WM_KERNEL(wm_route) {
         }
         sum+=prob;
     }
-    if (lane==0) for (uint i=0;i<p.stride;i++) out[2*i+1]/=sum;
+    if (lane==0) for (uint i=0;i<p.stride;i++) {
+        out[2*i+1]/=sum;
+        if (p.headsPerKV) out[2*i+1]*=y[uint(out[2*i])];
+    }
 }
 
 WM_INLINE float wm_ink_gate(float g,float u) {
     return 4.f*tanh(g/4.f)*wm_sigmoid(g)*(25.f*tanh(u/25.f));
+}
+
+WM_INLINE float wm_expert_gate(float v,wm_params p) {
+    return p.gelu ? wm_gelu_f(v) : wm_silu_f(v);
 }
 
 WM_KERNEL(wm_expert_in) {
@@ -346,7 +364,7 @@ WM_KERNEL(wm_expert_in) {
     uint base=(2*expert*p.stride+row%p.stride)*p.width;
     float g=wm_sum(wm_dot(w,x,base,p,lane));
     float u=wm_sum(wm_dot(w,x,base+p.stride*p.width,p,lane));
-    if (lane==0) out[row]=wm_silu_f(g)*u;
+    if (lane==0) out[row]=wm_expert_gate(g,p)*u;
 }
 
 WM_KERNEL(wm_expert_out) {

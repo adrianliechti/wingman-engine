@@ -1,4 +1,4 @@
-// Command wingman inspects a safetensors snapshot or streams one generation.
+// Command wingman inspects and runs local safetensors models.
 package main
 
 import (
@@ -24,7 +24,7 @@ func main() {
 	}
 }
 
-const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
+const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
 
 func run(command string, args []string) error {
 	switch command {
@@ -42,6 +42,8 @@ func run(command string, args []string) error {
 		}
 		_, err = fmt.Println(root)
 		return err
+	case "embed", "rerank", "decide":
+		return runJina(command, args, os.Stdin, os.Stdout)
 	case "image":
 		return generateImage(args)
 	case "inspect", "run":
@@ -70,9 +72,9 @@ func run(command string, args []string) error {
 	f.IntVar(&opt.DraftTokens, "draft-tokens", 0, "proposals per step (1-3 for Qwen4, 1 for Mistral, 1-7 for DSpark, 1-15 for DFlash-2)")
 	f.IntVar(&opt.Context, "context", 0, "context length")
 	f.IntVar(&opt.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
-	f.IntVar(&opt.Bits, "bits", 4, "0 for source, 4/8 for Qwen4, 4 for packed Muse, Inkling or Mistral, 8 for Mistral INT8 dense")
-	f.IntVar(&opt.ExpertBits, "expert-bits", 0, "Qwen4 routed expert bits (4 or 8, 0 inherits -bits)")
-	f.IntVar(&opt.ExpertGroupSize, "expert-group-size", 0, "Qwen4 INT4 routed expert group size (32 or 64, default 32)")
+	f.IntVar(&opt.Bits, "bits", 4, "0 for source, 4/8 for Qwen4 and Gemma 4, 4 for packed Muse, Inkling or Mistral, 8 for Mistral INT8 dense")
+	f.IntVar(&opt.ExpertBits, "expert-bits", 0, "Qwen4 or Gemma 4 routed expert bits (4 or 8, 0 inherits -bits)")
+	f.IntVar(&opt.ExpertGroupSize, "expert-group-size", 0, "Qwen4 or Gemma 4 INT4 routed expert group size (32 or 64, default 32)")
 	f.StringVar(&opt.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	prompt := f.String("prompt", "", "user prompt")
 	var files []attachment

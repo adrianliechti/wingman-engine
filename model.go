@@ -10,8 +10,10 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
+	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
 	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
@@ -20,11 +22,14 @@ import (
 
 type config struct {
 	graph.Config
-	Vision json.RawMessage `json:"vision_config"`
-	Ink    *inkling.Config `json:"-"`
-	M5     *mistral.Config `json:"-"`
-	Muse   *muse.Config    `json:"-"`
-	Q4     *qwen.Config    `json:"-"`
+	Gemma        *gemma.Config     `json:"-"`
+	Jina         string            `json:"-"`
+	Temperatures jina.Temperatures `json:"-"`
+	Vision       json.RawMessage   `json:"vision_config"`
+	Ink          *inkling.Config   `json:"-"`
+	M5           *mistral.Config   `json:"-"`
+	Muse         *muse.Config      `json:"-"`
+	Q4           *qwen.Config      `json:"-"`
 }
 
 func configuredBatch(key string, fallback, limit int) (int, error) {
@@ -60,6 +65,41 @@ func readConfig(dir string) (config, error) {
 	if err != nil {
 		return c, err
 	}
+	// Some conditional models use an array of EOS ids at the top level.
+	// Identify them before decoding the scalar text configuration.
+	var header struct {
+		Type          string          `json:"model_type"`
+		Architectures []string        `json:"architectures"`
+		Vision        json.RawMessage `json:"vision_config"`
+	}
+	if err = json.Unmarshal(raw, &header); err != nil {
+		return c, err
+	}
+	if len(header.Architectures) == 1 {
+		switch arch := header.Architectures[0]; arch {
+		case jina.Omni, jina.Ranking:
+			c.Jina, c.Type = arch, arch
+			return c, nil
+		case jina.Decision:
+			c.Jina = arch
+		}
+	}
+	if header.Type == "gemma4" {
+		c.Config, c.Gemma, err = gemma.Parse(raw)
+		if err != nil {
+			return c, err
+		}
+		if c.Jina == jina.Decision {
+			c.Gemma.Markers = jina.MarkerCount
+			c.Temperatures, err = jina.LoadTemperatures(dir)
+		} else {
+			c.Vision = header.Vision
+		}
+		return c, err
+	}
+	if c.Jina != "" {
+		return c, fmt.Errorf("expected a Gemma 4 decision backbone")
+	}
 	if err = json.Unmarshal(raw, &c); err != nil {
 		return c, err
 	}
@@ -94,7 +134,11 @@ func readConfig(dir string) (config, error) {
 }
 
 func (c config) validate() error {
-	if c.Ink != nil {
+	if c.Gemma != nil {
+		if err := c.Gemma.Validate(c.Config); err != nil {
+			return err
+		}
+	} else if c.Ink != nil {
 		if err := c.Ink.Validate(c.Config); err != nil {
 			return err
 		}
@@ -116,7 +160,7 @@ func (c config) validate() error {
 	} else if c.Type == "muse_glimmer" {
 		return errors.New("muse_glimmer requires packed fractional_q4 INT4 or ModelOpt NVFP4 weights")
 	} else {
-		return fmt.Errorf("unsupported architecture %q (expected qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
+		return fmt.Errorf("unsupported architecture %q (expected Gemma 4, Jina, qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
 	}
 	if c.Hidden <= 0 || c.Hidden > 65536 || c.Intermediate <= 0 || c.Intermediate > 262144 ||
 		c.Heads <= 0 || c.Heads > 512 || c.KVHeads <= 0 || c.Heads%c.KVHeads != 0 ||
@@ -130,7 +174,10 @@ func (c config) validate() error {
 // Report describes a local snapshot without allocating weights. Estimates
 // cover eligible matrices only and exclude activations and device overhead.
 type Report struct {
-	ImageGeneration                                          bool `json:",omitempty"`
+	Embeddings, Reranking, Decisions, Audio                  bool     `json:",omitempty"`
+	Dimensions                                               int      `json:",omitempty"`
+	Tasks                                                    []string `json:",omitempty"`
+	ImageGeneration                                          bool     `json:",omitempty"`
 	Architecture                                             string
 	Image, Video                                             bool
 	VisionReason                                             string `json:",omitempty"`
@@ -166,6 +213,9 @@ func Inspect(dir string) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
+		return inspectJina(dir, c.Jina)
+	}
 	s, err := checkpoint.Open(dir)
 	if err != nil {
 		return Report{}, err
@@ -178,6 +228,10 @@ func Inspect(dir string) (Report, error) {
 			report(plan, &r)
 			r.Supported = true
 			r.ContextLimit = c.MaxLen
+			if c.Jina == jina.Decision {
+				r.Architecture, r.Decisions = jina.Decision, true
+				return r, nil
+			}
 			encoder, problem := vision.New(c.Type, c.Hidden, c.Vision, s)
 			r.Image, r.Video = encoder != nil, encoder.Video()
 			if problem != nil {
@@ -191,6 +245,9 @@ func Inspect(dir string) (Report, error) {
 }
 
 func planModel(c config, s *checkpoint.Snapshot, limit int) (*graph.Program, error) {
+	if c.Gemma != nil {
+		return c.Gemma.Plan(c.Config, s, limit)
+	}
 	if c.Ink != nil {
 		return c.Ink.Plan(c.Config, s, limit)
 	}
@@ -203,6 +260,13 @@ func planModel(c config, s *checkpoint.Snapshot, limit int) (*graph.Program, err
 	return c.Q4.Plan(c.Config, s, limit)
 }
 func report(p *graph.Program, r *Report) {
+	hasExperts := false
+	for _, b := range p.Buffers {
+		if b.Expert {
+			hasExperts = true
+			break
+		}
+	}
 	r.WeightBytes4, r.WeightBytes8 = 0, 0
 	bits4 := 4
 	if p.Config.Type == "mistral5_nano" {
@@ -225,7 +289,7 @@ func report(p *graph.Program, r *Report) {
 		}
 		r.WeightBytes4 += size(bits4, 0)
 		r.WeightBytes8 += size(8, 0)
-		if p.Config.Type == "qwen4_moe" {
+		if p.Config.Type == "qwen4_moe" || p.Config.Type == "gemma4" && hasExperts {
 			if b.Expert {
 				expert := b.Tensor
 				expert.Q4Group64 = true

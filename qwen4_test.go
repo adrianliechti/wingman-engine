@@ -316,6 +316,12 @@ func checkFixture(t *testing.T, dir, backend string, tol float64, precisions []i
 						threshold = 0.02
 					}
 				}
+				// A one-step rounding difference in the INT8 cache can
+				// reach later Gemma attention layers. checkDevice also
+				// bounds the KL divergence of the whole distribution.
+				if kv == 8 && ref.cfg.Gemma != nil {
+					threshold = 0.01
+				}
 				checkDevice(t, device, ref.run, ref.cfg, bits, threshold, kv)
 				if bits == 4 {
 					plan := ref.run.(*cpuRunner).p
@@ -360,6 +366,14 @@ func TestPretrained(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer model.Close()
+	if model.Task() != "generate" {
+		testJinaModel(t, model)
+		return
+	}
+	if model.cfg.Gemma != nil {
+		testGemmaModel(t, model)
+		return
+	}
 	if model.cfg.Ink != nil {
 		ids, err := model.encode(Request{Messages: []Message{{Role: "user", Text: "Hello, world!"}}})
 		want := []int{200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004, 32269, 11, 150770, 0, 200010}

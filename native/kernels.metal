@@ -348,7 +348,9 @@ WM_KERNEL(wm_mix) {
 }
 
 WM_KERNEL(wm_add) {
-    for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES) out[i] = x[i]+y[p.stride ? i%p.stride : i];
+    float scale=p.headsPerKV ? wm_float(w[0]) : 1.0f;
+    for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES)
+        out[i] = (x[i]+y[p.stride ? i%p.stride : i])*scale;
 }
 
 WM_INLINE float wm_gate_value(float gate,float up) {
@@ -468,13 +470,16 @@ WM_KERNEL(wm_image_qk) {
 }
 
 // Use ds4's register-resident online softmax. Reuse the same K/V lanes for
-// four neighboring queries per SIMD group. state is the number of visible
-// keys including any clean prefix, or zero for a causal text prompt.
+// four neighboring queries per SIMD group. state is the number of keys.
+// Bidirectional diffusion uses window for a clean prefix in x. For causal
+// text, all keys are contiguous and window limits the visible history.
 WM_KERNEL(wm_image_attention) {
     const uint d=p.width, head=row%p.slots, first=4*(row/p.slots);
-    const uint count=p.state ? p.state : (first+4<p.elements ? first+4 : p.elements);
+    const uint pos=p.state-p.elements+first;
+    const uint count=p.bidirectional || pos+4>p.state ? p.state : pos+4;
+    const uint start=!p.bidirectional && p.window && pos+1>p.window ? pos+1-p.window : 0;
     const uint base=head/p.headsPerKV*d, pitch=p.slots*d;
-    const uint prefix=p.window*p.stride;
+    const uint pre=p.bidirectional ? p.window : 0, prefix=pre*p.stride;
     float q[4][128/WM_LANES], acc[4][128/WM_LANES];
     float peak[4], sum[4];
     for (uint j=0;j<4;j++) {
@@ -487,9 +492,9 @@ WM_KERNEL(wm_image_attention) {
         peak[j]=-3.4028234e38f;
         sum[j]=0.0f;
     }
-    for (uint t=0;t<count;t++) {
-        bool clean=t<p.window;
-        uint off=base+(clean ? t : t-p.window)*p.stride;
+    for (uint t=start;t<count;t++) {
+        bool clean=t<pre;
+        uint off=base+(clean ? t : t-pre)*p.stride;
         float k[128/WM_LANES], v[128/WM_LANES];
         for (uint i=0;i<128/WM_LANES;i++) {
             uint col=i*WM_LANES+lane;
@@ -497,7 +502,7 @@ WM_KERNEL(wm_image_attention) {
             v[i]=col<d ? (clean ? x[prefix+off+col] : wm_float(w[off+col])) : 0.0f;
         }
         for (uint j=0;j<4;j++) {
-            if (!p.state && t>first+j) continue;
+            if (!p.bidirectional && (t>pos+j || (p.window && t+p.window<=pos+j))) continue;
             float score=0.0f;
             for (uint i=0;i<128/WM_LANES;i++) score+=q[j][i]*k[i];
             score=wm_sum(score)*p.queryScale;
@@ -549,4 +554,54 @@ WM_KERNEL(wm_image_norm) {
         float a=x[start+j]*scale*y[j];
         out[start+j]=a/(1.0f+exp(-a));
     }
+}
+
+// Direct GQA keeps one result in registers. Jina packs queries into
+// the row index, with p.state preceding keys. A decoder image block uses
+// token pitches and absolute KV positions, including the sliding ring.
+WM_KERNEL(wm_causal_attention) {
+    bool image=p.xStep!=0;
+    uint d=p.width, head=image ? row : row%p.slots;
+    uint pos=image ? p.position : p.state+row/p.slots;
+    uint first=p.window && pos+1>p.window ? pos+1-p.window : 0;
+    uint last=image && p.window ? p.origin+p.batch-1 : pos;
+    WM_DEVICE const float *values=reinterpret_cast<WM_DEVICE const float *>(w);
+    uint base=head/p.headsPerKV*d;
+    float query[512/WM_LANES], acc[512/WM_LANES];
+    for (uint i=0;i<512/WM_LANES;i++) {
+        uint col=i*WM_LANES+lane;
+        query[i]=col<d ? x[row*d+col] : 0.0f;
+        acc[i]=0.0f;
+    }
+    float peak=-3.4028234e38f, sum=0.0f;
+    for (uint t=first;t<=last;t++) {
+        uint off=(image ? wm_slot(t,p) : t)*p.stride+base;
+        float score=0.0f;
+        for (uint i=0;i<512/WM_LANES;i++) {
+            uint col=i*WM_LANES+lane;
+            if (col<d) score+=query[i]*wm_kv(y,off+col,p.kvBits);
+        }
+        score=wm_sum(score)*p.queryScale;
+        float next=fmax(peak,score), rescale=exp(peak-next), prob=exp(score-next);
+        sum=sum*rescale+prob;
+        peak=next;
+        for (uint i=0;i<512/WM_LANES;i++) {
+            uint col=i*WM_LANES+lane;
+            if (col<d) acc[i]=acc[i]*rescale+prob*wm_kv(values,off+col,p.kvBits);
+        }
+    }
+    for (uint i=0;i<512/WM_LANES;i++) {
+        uint col=i*WM_LANES+lane;
+        if (col<d) out[row*d+col]=acc[i]/sum;
+    }
+}
+
+WM_INLINE float wm_gelu_f(float a) {
+    float z=0.7978845608f*a*(1.0f+0.044715f*a*a);
+    return 0.5f*a*(1.0f+tanh(fmax(-20.0f,fmin(20.0f,z))));
+}
+
+WM_KERNEL(wm_geglu) {
+    for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES)
+        out[i]=wm_gelu_f(x[i])*y[i];
 }

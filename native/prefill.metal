@@ -9,19 +9,26 @@ kernel void wm_image_tile(
     device const float *k [[buffer(2)]], device const float *v [[buffer(3)]],
     constant wm_params &p [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]) {
-    uint h=p.stride, first=tile.x*8*h+tile.y*128, pre=p.window*h;
+    uint h=p.stride, pitch=p.slots*128, row=tile.x*8, first=row*pitch+tile.y*128;
+    uint head=tile.y/p.headsPerKV, pre=p.bidirectional ? p.window : 0;
+    uint pos=p.state-p.elements+row;
+    uint start=!p.bidirectional && p.window && pos+1>p.window ? pos+1-p.window : 0;
     uint r=((lane>>2)&4u)+((lane>>1)&3u), c=((lane>>1)&4u)+2*(lane&1u);
     simdgroup_float8x8 q[16], acc[16];
     for (uint i=0;i<16;i++) {
-        simdgroup_load(q[i],x+2*pre+first+8*i,h,0,false);
+        device const float *src=x+2*pre*h+first+8*i;
+        if (row+8<=p.elements) simdgroup_load(q[i],src,pitch,0,false);
+        else for (uint a=0;a<2;a++)
+            q[i].thread_elements()[a]=row+r<p.elements ? src[r*pitch+c+a] : 0.0f;
         acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     }
     float peak=-3.4028234e38f, sum=0.0f;
     for (uint part=0;part<2;part++) {
-        uint count=part ? p.state-p.window : p.window;
-        device const float *keys=(part ? k : x)+tile.y*128;
-        device const float *values=(part ? v : x+pre)+tile.y*128;
-        for (uint t=0;t<count;t+=32) {
+        uint count=part ? p.state-pre : pre;
+        if (!p.bidirectional) count=min(count,pos+8);
+        device const float *keys=(part ? k : x)+head*128;
+        device const float *values=(part ? v : x+pre*h)+head*128;
+        for (uint t=start;t<count;t+=32) {
             simdgroup_float8x8 scores[4];
             float top=peak;
             for (uint j=0;j<4;j++) {
@@ -35,7 +42,10 @@ kernel void wm_image_tile(
                     simdgroup_multiply_accumulate(scores[j],q[i],b,scores[j]);
                 }
                 for (uint a=0;a<2;a++) {
-                    float s=key+c+a<count ? scores[j].thread_elements()[a]*p.queryScale : -3.4028234e38f;
+                    uint col=key+c+a;
+                    bool valid=col<count && (p.bidirectional ||
+                        (col<=pos+r && (!p.window || col+p.window>pos+r)));
+                    float s=valid ? scores[j].thread_elements()[a]*p.queryScale : -3.4028234e38f;
                     scores[j].thread_elements()[a]=s;
                     top=max(top,s);
                 }
@@ -67,7 +77,9 @@ kernel void wm_image_tile(
     }
     for (uint i=0;i<16;i++) {
         for (uint a=0;a<2;a++) acc[i].thread_elements()[a]/=sum;
-        simdgroup_store(acc[i],out+first+8*i,h,0,false);
+        if (row+8<=p.elements) simdgroup_store(acc[i],out+first+8*i,pitch,0,false);
+        else if (row+r<p.elements) for (uint a=0;a<2;a++)
+            out[first+8*i+r*pitch+c+a]=acc[i].thread_elements()[a];
     }
 }
 

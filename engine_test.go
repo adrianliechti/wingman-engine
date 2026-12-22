@@ -228,7 +228,7 @@ func checkDevice(t *testing.T, device, ref runner, cfg config, bits int, toleran
 				t.Fatalf("%s bits=%d position=%d count=%d logit %d got %g want %g", cfg.Type, bits, step.pos, len(step.ids), i, v, want[i])
 			}
 		}
-		if cfg.Ink != nil && kv != 32 {
+		if (cfg.Ink != nil || cfg.Gemma != nil) && kv != 32 {
 			// A half-step in a packed cache can round in opposite
 			// directions after batched BF16 projections. Compare the
 			// entire resulting distribution as well as its worst row.

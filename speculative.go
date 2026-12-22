@@ -92,6 +92,9 @@ func draftLength(c config, opt Options) (int, error) {
 }
 
 func (e *Engine) isEnd(id int, piece string) bool {
+	if e.cfg.Gemma != nil && e.cfg.Gemma.Chat && (piece == "<turn|>" || piece == "<|tool_response>") {
+		return true
+	}
 	return id == e.cfg.EOS || e.cfg.Q4 != nil && (piece == "<|im_end|>" || piece == "<|endoftext|>") || e.cfg.Muse != nil && piece == "<|eot|>"
 }
 

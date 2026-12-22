@@ -15,9 +15,11 @@ import (
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
+	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
 	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
@@ -31,11 +33,11 @@ type Options struct {
 	DraftTokens     int    // maximum speculative tokens per verification, 0 for model default
 	KVBits          int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
 	Backend         string // cpu (default), metal or cuda
-	Bits            int    // 0 keeps source precision, 4/8 pack Qwen4, 8 packs Mistral dense weights
-	ExpertBits      int    // Qwen4 routed experts only, 0 inherits Bits
-	ExpertGroupSize int    // Qwen4 INT4 routed experts only, 0/32 for standard or 64 to save memory
+	Bits            int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
+	ExpertBits      int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
+	ExpertGroupSize int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
 	CacheDir        string // defaults to WeightsDir(), "-" disables disk caching
-	Context         int    // defaults to the smaller of 4096 and the model limit
+	Context         int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
 }
 
 type Message = model.Message
@@ -80,7 +82,8 @@ type Chunk struct {
 	CacheWriteTokens                        int
 }
 
-var ErrInvalidRequest = errors.New("invalid request")
+// ErrInvalidRequest identifies input that the selected model cannot accept.
+var ErrInvalidRequest = model.ErrInvalidRequest
 
 type runner interface {
 	// forward overwrites the cache from pos and returns the last token's
@@ -92,6 +95,7 @@ type runner interface {
 }
 
 type Engine struct {
+	encoder                    *jina.Model
 	vision                     *vision.Encoder
 	visionErr                  error
 	mediaKey                   [32]byte
@@ -131,19 +135,23 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
+		return openJina(dir, c, opts)
+	}
 	if err = c.validate(); err != nil {
 		return nil, err
 	}
-	if opts.ExpertBits != 0 && (c.Q4 == nil || opts.ExpertBits != 4 && opts.ExpertBits != 8) {
-		return nil, errors.New("expert bits must be 4 or 8 and require Qwen4")
+	hasExperts := c.Q4 != nil || c.Gemma != nil && c.Gemma.MoE
+	if opts.ExpertBits != 0 && (!hasExperts || opts.ExpertBits != 4 && opts.ExpertBits != 8) {
+		return nil, errors.New("expert bits must be 4 or 8 and require Qwen4 or Gemma 4 MoE")
 	}
 	if n := opts.ExpertGroupSize; n != 0 {
 		bits := opts.ExpertBits
 		if bits == 0 {
 			bits = opts.Bits
 		}
-		if c.Q4 == nil || bits != 4 || (n != 32 && n != 64) {
-			return nil, errors.New("expert group size must be 32 or 64 and requires Qwen4 INT4 routed experts")
+		if !hasExperts || bits != 4 || (n != 32 && n != 64) {
+			return nil, errors.New("expert group size must be 32 or 64 and requires Qwen4 or Gemma 4 INT4 routed experts")
 		}
 	}
 	if c.Ink != nil && opts.Bits == 8 {
@@ -212,7 +220,15 @@ func Open(dir string, opts Options) (*Engine, error) {
 		tokPath = filepath.Join(dir, "tokenizer-compat", "tokenizer.json")
 	}
 	var tok *tokenizer.BPE
-	if c.M5 != nil {
+	if c.Gemma != nil {
+		tok, err = tokenizer.LoadGemma(tokPath, c.Vocab+c.Gemma.Markers)
+		if err == nil {
+			err = gemma.Configure(tok, c.Gemma.BOS, c.EOS)
+		}
+		if err == nil && c.Jina == jina.Decision {
+			err = jina.CheckMarkers(tok, c.Vocab)
+		}
+	} else if c.M5 != nil {
 		tok, err = mistral.Load(filepath.Join(dir, "tekken.json"), c.Vocab)
 	} else {
 		tok, err = tokenizer.Load(tokPath, c.Vocab)
@@ -231,7 +247,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 		}
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
-	e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
+	if c.Jina == "" {
+		e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
+	}
 	switch opts.Backend {
 	case "", "cpu":
 		e.run, err = newCPU(program, opts)
@@ -249,14 +267,64 @@ func Open(dir string, opts Options) (*Engine, error) {
 	return e, nil
 }
 
+// Task returns the inference method supported by this checkpoint.
+func (e *Engine) Task() string {
+	switch e.cfg.Jina {
+	case jina.Omni:
+		return "embed"
+	case jina.Ranking:
+		return "rerank"
+	case jina.Decision:
+		return "decide"
+	default:
+		return "generate"
+	}
+}
+
+func (e *Engine) acquire(ctx context.Context, task string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.Task() != task {
+		return fmt.Errorf("%w: model supports %s, requested %s", ErrInvalidRequest, e.Task(), task)
+	}
+	select {
+	case e.slot <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-e.slot
+		return err
+	}
+	if e.encoder == nil && e.run == nil {
+		<-e.slot
+		return errors.New("engine closed")
+	}
+	return nil
+}
+
+func (e *Engine) release() {
+	if e.encoder != nil && e.encoder.Device != nil {
+		e.encoder.Device.SetContext(context.Background())
+	}
+	<-e.slot
+}
+
 // StreamsThinking reports whether reasoning markers appear in the response.
-// Muse, Inkling and Mistral filter private blocks before streaming text.
+// Gemma, Muse, Inkling and Mistral filter private blocks before streaming text.
 func (e *Engine) StreamsThinking() bool { return e.cfg.Q4 != nil }
 
-// Close waits for the current generation. Call after leaving the iterator.
+// Close waits for the current request. Call after leaving a generation iterator.
 func (e *Engine) Close() {
 	e.slot <- struct{}{}
 	defer func() { <-e.slot }()
+	if e.encoder != nil {
+		if e.encoder.Device != nil {
+			e.encoder.Device.Close()
+		}
+		e.encoder = nil
+	}
 	if e.run != nil {
 		e.run.close()
 		e.run = nil
@@ -297,6 +365,11 @@ func (e *Engine) encodePrompt(r Request, media *mediaPrompt) ([]int, error) {
 		}
 		if e.cfg.M5 != nil {
 			return append([]int{e.tok.Added["<s>"]}, e.tok.Encode(r.Prompt)...), nil
+		}
+		// Base Gemma tokenizers prepend BOS. The instruction checkpoints
+		// leave it to the chat template, even when encoding plain text.
+		if e.cfg.Gemma != nil && !e.cfg.Gemma.Chat {
+			return append([]int{e.cfg.Gemma.BOS}, e.tok.Encode(r.Prompt)...), nil
 		}
 		if e.cfg.Muse != nil {
 			return append([]int{e.cfg.Muse.BOS}, e.tok.Encode(r.Prompt)...), nil
@@ -344,6 +417,8 @@ func (e *Engine) chat(messages []Message, tools []Tool, effort string, generatio
 	}
 	render := qwen.ChatWithTools
 	switch {
+	case e.cfg.Gemma != nil:
+		render = gemma.ChatWithTools
 	case e.cfg.Ink != nil:
 		render = inkling.ChatWithTools
 	case e.cfg.Muse != nil:
@@ -367,6 +442,9 @@ type recipient interface {
 func (e *Engine) recipient(r Request, thinking bool) recipient {
 	if r.Prompt == "" {
 		switch {
+		case e.cfg.Gemma != nil:
+			afterTool := len(r.Messages) > 0 && r.Messages[len(r.Messages)-1].Role == "tool"
+			return &gemma.Recipient{Thinking: thinking && afterTool, Tools: len(r.Tools) > 0}
 		case e.cfg.Ink != nil:
 			return &inkling.Recipient{Tools: len(r.Tools) > 0}
 		case e.cfg.Muse != nil:
@@ -389,21 +467,11 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 // special-token removal and filtering of private reasoning.
 func (e *Engine) generate(ctx context.Context, r Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
-		select {
-		case e.slot <- struct{}{}:
-			defer func() { <-e.slot }()
-		case <-ctx.Done():
-			yield(Chunk{}, ctx.Err())
-			return
-		}
-		if err := ctx.Err(); err != nil {
+		if err := e.acquire(ctx, "generate"); err != nil {
 			yield(Chunk{}, err)
 			return
 		}
-		if e.run == nil {
-			yield(Chunk{}, errors.New("engine closed"))
-			return
-		}
+		defer e.release()
 		var media mediaPrompt
 		ids, err := e.encodePrompt(r, &media)
 		if err == nil && len(ids) >= e.limit {

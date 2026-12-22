@@ -59,31 +59,9 @@ func (w *workspace) normalize(n norm, x []float32) []float32 {
 	if n.gain.Count == 0 {
 		return x
 	}
-	h := w.hidden
 	gain := slices.Clone(w.read(n.gain))
-	bias := w.read(n.bias)
 	out := make([]float32, len(x))
-	dense.Parallel(len(x)/h, h, func(i int) {
-		r := x[i*h:][:h]
-		var mean, ss float32
-		if len(bias) > 0 {
-			for _, v := range r {
-				mean += v
-			}
-			mean /= float32(h)
-		}
-		for _, v := range r {
-			ss += (v - mean) * (v - mean)
-		}
-		scale := float32(1 / math.Sqrt(float64(ss/float32(h)+w.epsilon)))
-		dst := out[i*h:][:h]
-		for j, v := range r {
-			dst[j] = (v - mean) * scale * gain[j]
-			if len(bias) > 0 {
-				dst[j] += bias[j]
-			}
-		}
-	})
+	dense.Normalize(out, x, gain, w.read(n.bias), w.hidden, w.epsilon)
 	return out
 }
 
@@ -97,24 +75,11 @@ func (w *workspace) residual(x, y []float32, p param) {
 	}
 }
 
-func gelu(x []float32, approx bool) {
-	dense.Parallel((len(x)+1023)/1024, 1024, func(i int) {
-		for j := i * 1024; j < min((i+1)*1024, len(x)); j++ {
-			v := float64(x[j])
-			if approx {
-				x[j] = float32(0.5 * v * (1 + math.Tanh(math.Sqrt(2/math.Pi)*(v+0.044715*v*v*v))))
-			} else {
-				x[j] = float32(0.5 * v * (1 + math.Erf(v/math.Sqrt2)))
-			}
-		}
-	})
-}
-
 func (w *workspace) mlp(b block, x []float32) []float32 {
 	if w.device != nil && w.err == nil {
 		out := make([]float32, len(x))
 		if b.gate.in != 0 {
-			w.err = w.device.SwiGLU(out, x, b.gate.weight, b.up.weight, b.down.weight, b.up.in, b.up.out)
+			w.err = w.device.Gated(out, x, b.gate.weight, b.up.weight, b.down.weight, b.up.in, b.up.out, w.kind == Gemma)
 		} else if bias := w.read(b.up.bias); w.err == nil {
 			w.err = w.device.GELU(out, x, bias, b.up.weight, b.down.weight, b.up.in, b.up.out, w.kind == Qwen)
 		}
@@ -124,11 +89,18 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 	y := w.apply(b.up, x)
 	if b.gate.in != 0 {
 		gate := w.apply(b.gate, x)
-		for i, g := range gate {
-			y[i] *= g / float32(1+math.Exp(-float64(g)))
+		if w.kind == Gemma {
+			dense.GELU(gate, true)
+			for i, g := range gate {
+				y[i] *= g
+			}
+		} else {
+			for i, g := range gate {
+				y[i] *= g / float32(1+math.Exp(-float64(g)))
+			}
 		}
 	} else {
-		gelu(y, w.kind == Qwen)
+		dense.GELU(y, w.kind == Qwen)
 	}
 	return w.apply(b.down, y)
 }
@@ -137,6 +109,12 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 // Muse and Inkling. Muse samples a transposed target grid with zero padding.
 func (e *Encoder) addPosition(dst, table []float32, x, y, width, height int) {
 	if len(table) == 0 {
+		return
+	}
+	if e.kind == Gemma {
+		for i := range dst {
+			dst[i] += table[x*e.hidden+i] + table[(e.grid+y)*e.hidden+i]
+		}
 		return
 	}
 	if e.kind == Muse {
@@ -171,6 +149,10 @@ func (e *Encoder) rotary(dst []rotation, x, y int) {
 	if e.kind == Inkling || e.kind == Muse {
 		y, x = x+1, y+1
 	}
+	theta := 10000.
+	if e.kind == Gemma {
+		x, y, theta = y, x, 100
+	}
 	quarter := len(dst) / 2
 	for j := range dst {
 		pos := y
@@ -181,7 +163,7 @@ func (e *Encoder) rotary(dst []rotation, x, y int) {
 		if e.kind == Mistral && j >= quarter {
 			freq += 0.5
 		}
-		s, c := math.Sincos(float64(pos) * math.Pow(10000, -freq/float64(quarter)))
+		s, c := math.Sincos(float64(pos) * math.Pow(theta, -freq/float64(quarter)))
 		dst[j] = rotation{float32(c), float32(s)}
 	}
 }
@@ -190,7 +172,11 @@ func (e *Encoder) rotatePair(qr, kr []float32, rot []rotation) {
 	d := len(qr)
 	for j, r := range rot {
 		a, b := j, j+d/2
-		if e.kind == Mistral || e.kind == Inkling {
+		if e.kind == Gemma {
+			// Each axis rotates two quarters of a head independently.
+			a = j + j/(d/4)*(d/4)
+			b = a + d/4
+		} else if e.kind == Mistral || e.kind == Inkling {
 			a, b = j*2, j*2+1
 		}
 		qr[a], qr[b] = qr[a]*r.cos-qr[b]*r.sin, qr[a]*r.sin+qr[b]*r.cos
@@ -312,8 +298,9 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 	if w.kind == Inkling {
 		cls = 1
 	}
-	rows := count*4 + cls*len(frames)
-	patches := make([]float32, 0, count*4*w.patches.in)
+	side := w.mergeSize()
+	rows := count*side*side + cls*len(frames)
+	patches := make([]float32, 0, rows*w.patches.in)
 	for _, f := range frames {
 		if w.err = w.ctx.Err(); w.err != nil {
 			return nil
@@ -321,6 +308,9 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		patches = append(patches, w.patchify(f)...)
 	}
 	embedded := w.apply(w.patches, patches)
+	if w.err != nil {
+		return nil
+	}
 	x := make([]float32, rows*h)
 	rot := make([]rotation, rows*d/2)
 	class := slices.Clone(w.read(w.class))
@@ -328,11 +318,14 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		class[i] += v
 	}
 	table := w.read(w.positions)
+	if w.err != nil {
+		return nil
+	}
 	var full, windows [][]int
 	var merge []int
 	offset := 0
 	for _, f := range frames {
-		width, height := 2*f.Width, 2*f.Height
+		width, height := side*f.Width, side*f.Height
 		n := width*height + cls
 		region := make([]int, n)
 		if cls > 0 {
@@ -357,8 +350,12 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 				id := v/w.grid*((width+w.grid-1)/w.grid) + u/w.grid
 				tiles[id] = append(tiles[id], row)
 			}
-			if u%2 == 0 && v%2 == 0 {
-				merge = append(merge, row, row+1, row+width, row+width+1)
+			if u%side == 0 && v%side == 0 {
+				for y := range side {
+					for x := range side {
+						merge = append(merge, row+y*width+x)
+					}
+				}
 			}
 		}
 		region[0] = offset - cls
@@ -380,18 +377,39 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		if w.err != nil {
 			return nil
 		}
+		if w.kind == Gemma {
+			dense.Normalize(q, q, w.read(b.qNorm), nil, d, w.epsilon)
+			dense.Normalize(k, k, w.read(b.kNorm), nil, d, w.epsilon)
+			if w.err != nil {
+				return nil
+			}
+			dense.Normalize(v, v, nil, nil, d, w.epsilon)
+			scale := float32(math.Sqrt(float64(d)))
+			for i := range q {
+				q[i] *= scale
+			}
+		}
 		regions := full
 		if b.window {
 			regions = windows
 		}
 		a := w.attend(q, k, v, rot, regions)
-		w.residual(x, w.apply(b.o, a), b.scale1)
+		if w.err != nil {
+			return nil
+		}
+		w.residual(x, w.normalize(b.post1, w.apply(b.o, a)), b.scale1)
 		in = w.normalize(b.n2, x)
+		if w.err != nil {
+			return nil
+		}
 		y := w.mlp(b, in)
 		if w.err != nil {
 			return nil
 		}
-		w.residual(x, y, b.scale2)
+		w.residual(x, w.normalize(b.post2, y), b.scale2)
+	}
+	if w.kind == Gemma {
+		return w.poolGemma(x, merge)
 	}
 	x = w.normalize(w.post, x)
 	merged := make([]float32, len(merge)*h)
@@ -408,8 +426,34 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 	for i, l := range w.project {
 		merged = w.apply(l, merged)
 		if i+1 < len(w.project) && !(w.kind == Mistral && i == 0) {
-			gelu(merged, w.kind == Mistral)
+			dense.GELU(merged, w.kind == Mistral)
 		}
 	}
 	return merged
+}
+
+// Gemma averages 3x3 patches in spatial order and standardizes the pooled
+// features before the unweighted RMS and language projection.
+func (w *workspace) poolGemma(x []float32, merge []int) []float32 {
+	h := w.hidden
+	pooled := make([]float32, len(merge)/9*h)
+	bias := slices.Clone(w.read(w.stdBias))
+	scale := w.read(w.stdScale)
+	if w.err != nil {
+		return nil
+	}
+	root := float32(math.Sqrt(float64(h)))
+	dense.Parallel(len(merge)/9, h*9, func(i int) {
+		row := pooled[i*h:][:h]
+		for _, patch := range merge[i*9:][:9] {
+			for j, v := range x[patch*h:][:h] {
+				row[j] += v / 9
+			}
+		}
+		for j, v := range row {
+			row[j] = (v*root - bias[j]) * scale[j]
+		}
+	})
+	dense.Normalize(pooled, pooled, nil, nil, h, w.epsilon)
+	return w.apply(w.project[0], pooled)
 }

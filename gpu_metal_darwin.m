@@ -162,7 +162,7 @@ void *wm_open(const char *source, char *error) {
             @"wm_ds_mix", @"wm_ds_mask", @"wm_ds_context", @"wm_ds_input", @"wm_ds_gate", @"wm_ds_add", @"wm_ds_pick",
             @"wm_image_attention", @"wm_image_patch", @"wm_image_norm", @"wm_image_gelu",
             @"wm_image_modulate", @"wm_image_qk",
-            @"wm_image_pack",
+            @"wm_image_pack", @"wm_causal_attention", @"wm_geglu",
             @"wm_group_slots", @"wm_group_project", @"wm_group_reduce", @"wm_project_mm", @"wm_project_streams", @"wm_project_small", @"wm_project_half",
             @"wm_half_input", @"wm_project_fractional", @"wm_project_nvfp4",
             @"wm_gate_fractional", @"wm_gate_nvfp4", @"wm_compact_routes",
@@ -237,7 +237,7 @@ void *wm_mapped(void *device, void *page, size_t bytes) {
 
 void wm_release(void *buffer) { [(id<MTLBuffer>)buffer release]; }
 
-int wm_write(void *buffer, const float *data, size_t bytes) {
+int wm_write(void *device, void *buffer, const void *data, size_t bytes) {
     memcpy([(id<MTLBuffer>)buffer contents], data, bytes);
     return 0;
 }
@@ -871,7 +871,7 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
         }
         break;
     case Q_RMS:
-        if ((p.width == 2048 || p.width == 3072 || p.width == 6656) &&
+        if (!p.queryScale && (p.width == 2048 || p.width == 3072 || p.width == 6656) &&
             m->pipeline[RMS_WIDE].maxTotalThreadsPerThreadgroup >= 512 &&
             m->device.maxThreadgroupMemoryLength >= (p.width + 4) * sizeof(float)) {
             g.kernel = RMS_WIDE;
@@ -880,9 +880,9 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
         }
         break;
     case IMAGE_ATTENTION:
-        if (m->pipeline[IMAGE_TILE] && p.state && p.width == 128 && p.headsPerKV == 1 && p.elements % 8 == 0) {
+        if (m->pipeline[IMAGE_TILE] && p.width == 128) {
             g.kernel = IMAGE_TILE;
-            g.gx = p.elements / 8;
+            g.gx = (p.elements+7) / 8;
             g.gy = p.slots;
         }
         break;
