@@ -24,7 +24,7 @@ func main() {
 	}
 }
 
-const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
+const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | speech -input TEXT [-output FILE.wav] | transcribe -input FILE [-timestamps] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
 
 func run(command string, args []string) error {
 	switch command {
@@ -42,6 +42,8 @@ func run(command string, args []string) error {
 		}
 		_, err = fmt.Println(root)
 		return err
+	case "speech", "transcribe":
+		return runAudio(command, args, os.Stdin, os.Stdout)
 	case "embed", "rerank", "decide":
 		return runJina(command, args, os.Stdin, os.Stdout)
 	case "image":

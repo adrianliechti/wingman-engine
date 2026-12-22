@@ -67,8 +67,8 @@ func (b *Executor) parallel(count, width int, work func(lo, hi int, row []float3
 // Forward updates the cache starting at pos and returns the final token's logits.
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	p := b.p
-	if p.Config.Type == "gemma4" && len(ids) > 1 {
-		return b.gemmaPrompt(ctx, ids, pos)
+	if (p.Config.Type == "gemma4" || p.Config.Type == "chatterbox_turbo") && len(ids) > 1 {
+		return b.batchedPrompt(ctx, ids, pos)
 	}
 	for i, id := range ids {
 		if p.Lexical != nil {

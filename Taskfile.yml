@@ -11,14 +11,14 @@ vars:
   MODEL: '{{default (printf "%s/%s" .MODEL_ROOT (base .REPO)) .MODEL}}'
   BACKEND: '{{default (ternary "metal" "cuda" (eq OS "darwin")) .BACKEND}}'
   KV_BITS: '{{default "32" .KV_BITS}}'
-  # An explicitly selected Jina repository also works with a local alias.
-  CHECKPOINT: '{{if hasPrefix "jinaai/" .REPO}}{{base .REPO}}{{else}}{{base .MODEL}}{{end}}'
-  SOURCE_ONLY: '{{or (hasPrefix "jina-embeddings-" .CHECKPOINT) (hasPrefix "jina-reranker-" .CHECKPOINT)}}'
+  # Select the right task for explicit repositories with local aliases.
+  CHECKPOINT: '{{if or (hasPrefix "jinaai/" .REPO) (eq .REPO "ResembleAI/chatterbox-turbo" "openai/whisper-large-v3-turbo")}}{{base .REPO}}{{else}}{{base .MODEL}}{{end}}'
+  SOURCE_ONLY: '{{or (hasPrefix "jina-embeddings-" .CHECKPOINT) (hasPrefix "jina-reranker-" .CHECKPOINT) (eq .CHECKPOINT "chatterbox-turbo" "whisper-large-v3-turbo")}}'
   BITS: '{{default (ternary "0" "4" (eq .SOURCE_ONLY "true")) .BITS}}'
   PROMPT: '{{default "What is the capital of Switzerland?" .PROMPT}}'
   LISTEN: '{{default "127.0.0.1:8080" .LISTEN}}'
   DEFAULT_NAME: >-
-    {{- if or (hasPrefix "google/gemma-4-" .REPO) (hasPrefix "gemma-4-" .CHECKPOINT) (hasPrefix "jina-" .CHECKPOINT) -}}{{base .MODEL}}
+    {{- if or (hasPrefix "google/gemma-4-" .REPO) (hasPrefix "gemma-4-" .CHECKPOINT) (hasPrefix "jina-" .CHECKPOINT) (eq .SOURCE_ONLY "true") -}}{{base .MODEL}}
     {{- else if contains "Muse-Glimmer" .MODEL -}}muse
     {{- else if contains "NemoChonk" .MODEL -}}mistral
     {{- else if contains "Inkling" .MODEL -}}inkling
@@ -61,7 +61,8 @@ tasks:
     cmds:
       - |
         if [ "$WM_MODEL" = "$WM_MODEL_ROOT/${WM_REPO##*/}" ] || [ "$WM_MODEL" = "${WM_REPO##*/}" ]; then
-          env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
+          # Keep stdout available for WAV or JSON from task run.
+          env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL" >&2
         fi
 
   run:
@@ -71,6 +72,8 @@ tasks:
       - task: gpu
       - |
         case "$WM_CHECKPOINT" in
+          chatterbox-turbo) set -- speech -input "$WM_PROMPT" ;;
+          whisper-large-v3-turbo) set -- transcribe ;;
           jina-embeddings-*) set -- embed ;;
           jina-reranker-*) set -- rerank ;;
           jina-decision-*) set -- decide ;;

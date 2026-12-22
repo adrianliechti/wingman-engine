@@ -85,7 +85,7 @@ type Step struct {
 	Iteration                  int     // one-based, sequential proposal within a masked block
 	Indirect                   bool    // W lists the absolute key positions for this attention row
 	Theta                      float64 // optional rotary base for this layer
-	GELU                       bool    // expert activation instead of SiLU
+	GELU                       bool    // GELU expert activation, or tanh approximation for a gelu step
 	QueryScale                 float32
 	Epsilon                    float32
 }
@@ -122,7 +122,7 @@ func (p *Program) Pitches() map[*Buffer]int {
 	for _, steps := range ops {
 		for _, op := range steps {
 			switch op.Kind {
-			case "project", "rope4", "pack_kv", "tap", "m_norm", "ik_clip":
+			case "project", "slice_bias", "rope4", "pack_kv", "tap", "m_norm", "ik_clip":
 				if op.Stride != 0 {
 					step[op.Dst] = 0
 				}

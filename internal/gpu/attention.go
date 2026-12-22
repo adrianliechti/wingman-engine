@@ -49,3 +49,29 @@ func (g *Device) GroupedAttention(q, k, v []float32, heads, kvHeads, d, window i
 	}
 	return g.run([]C.wm_op{op}, q, 1, 0)
 }
+
+// RelativeAttention applies the two learned query biases and a projected
+// relative position for each query/key offset. Heads have 64 channels.
+func (g *Device) RelativeAttention(q, k, v, pos, u, b []float32, heads int) error {
+	n := len(q) / (heads * 64)
+	g.prefix = append(g.prefix[:0], q...)
+	g.prefix = append(g.prefix, u...)
+	g.prefix = append(g.prefix, b...)
+	if err := g.upload(&g.input, g.prefix); err != nil {
+		return err
+	}
+	g.prefix = append(g.prefix[:0], k...)
+	g.prefix = append(g.prefix, pos...)
+	if err := g.upload(&g.tmp, g.prefix); err != nil {
+		return err
+	}
+	if err := g.upload(&g.aux, v); err != nil {
+		return err
+	}
+	if err := g.reserve(&g.output, len(q)*4); err != nil {
+		return err
+	}
+	op := C.wm_op{kind: C.ATTENTION_RELATIVE, groups: C.uint(heads * n), out: g.output.ptr, x: g.input.ptr, y: g.tmp.ptr, weight: g.aux.ptr,
+		params: C.wm_params{slots: C.uint(heads), elements: C.uint(n)}}
+	return g.run([]C.wm_op{op}, q, 1, 0)
+}

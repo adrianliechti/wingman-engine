@@ -9,7 +9,7 @@ import (
 // LoadGemma loads a SentencePiece-style BPE with a space replacement and
 // explicit <0xXX> fallback tokens. vocabSize includes any extra marker rows.
 func LoadGemma(file string, vocabSize int) (*BPE, error) {
-	return load(file, vocabSize, true)
+	return load(file, vocabSize, gemmaBPE)
 }
 
 func (b *BPE) gemmaVocabulary(vocab map[string]int) error {

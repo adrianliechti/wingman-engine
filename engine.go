@@ -13,12 +13,14 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
+	"github.com/adrianliechti/wingman-engine/internal/whisper"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
@@ -38,7 +40,7 @@ type Options struct {
 	ExpertBits      int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
 	ExpertGroupSize int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
 	CacheDir        string // defaults to WeightsDir(), "-" disables disk caching
-	Context         int    // defaults to min(4096, model limit), or the full limit for embedding and ranking
+	Context         int    // defaults to min(4096, model limit), full limit for embedding and ranking, fixed for speech
 }
 
 type Message = model.Message
@@ -86,7 +88,12 @@ type Chunk struct {
 // ErrInvalidRequest identifies input that the selected model cannot accept.
 var ErrInvalidRequest = model.ErrInvalidRequest
 
+// ErrSourceWeights indicates that the model requires Options.Bits to be zero.
+var ErrSourceWeights = errors.New("model requires source weights (bits=0)")
+
 type Engine struct {
+	speech                     *chatterbox.Model
+	transcriber                *whisper.Model
 	encoder                    *jina.Model
 	vision                     *vision.Encoder
 	visionErr                  error
@@ -129,6 +136,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
 		return openJina(dir, c, opts)
+	}
+	if c.Type == chatterbox.Architecture || c.Type == whisper.Architecture {
+		return openAudio(dir, c, opts)
 	}
 	if err = c.validate(); err != nil {
 		return nil, err
@@ -261,6 +271,12 @@ func Open(dir string, opts Options) (*Engine, error) {
 
 // Task returns the inference method supported by this checkpoint.
 func (e *Engine) Task() string {
+	switch e.cfg.Type {
+	case chatterbox.Architecture:
+		return "speech"
+	case whisper.Architecture:
+		return "transcribe"
+	}
 	switch e.cfg.Jina {
 	case jina.Omni:
 		return "embed"
@@ -289,7 +305,7 @@ func (e *Engine) acquire(ctx context.Context, task string) error {
 		<-e.slot
 		return err
 	}
-	if e.encoder == nil && e.run == nil {
+	if e.encoder == nil && e.run == nil && e.speech == nil && e.transcriber == nil {
 		<-e.slot
 		return errors.New("engine closed")
 	}
@@ -308,6 +324,14 @@ func (e *Engine) StreamsThinking() bool { return e.cfg.Q4 != nil }
 func (e *Engine) Close() {
 	e.slot <- struct{}{}
 	defer func() { <-e.slot }()
+	if e.speech != nil {
+		e.speech.Close()
+		e.speech = nil
+	}
+	if e.transcriber != nil {
+		e.transcriber.Close()
+		e.transcriber = nil
+	}
 	if e.encoder != nil {
 		if e.encoder.Device != nil {
 			e.encoder.Device.Close()
