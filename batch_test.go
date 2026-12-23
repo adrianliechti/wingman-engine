@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 )
 
 // Simulate an optional batched backend using the same CPU model. The
@@ -238,6 +239,92 @@ func TestBatchFailure(t *testing.T) {
 		r.Messages[0].Text = key
 		if text, c, err := collect(e, r); err != nil || text != "OK" || c.CachedTokens != 0 {
 			t.Fatal(text, c, err)
+		}
+	}
+}
+
+func TestBatchPanic(t *testing.T) {
+	e := fixture(t, Options{Parallel: 2, SessionCacheBytes: 32 << 20})
+	failure := errors.New("panic after advancing both histories")
+	advanced := 0
+	e.run = &batchProbe{Executor: e.run, afterRow: func() error {
+		advanced++
+		if advanced == 2 {
+			panic(failure)
+		}
+		return nil
+	}}
+	readers := make([]batchReader, 2)
+	for i, key := range []string{"a", "b"} {
+		r := startReader(t, e, context.Background(), key)
+		// Simulate a server recovering a panic at the request boundary.
+		next := r.next
+		r.next = func() (c Chunk, err error, ok bool) {
+			defer func() {
+				if v := recover(); v != nil {
+					if v != failure {
+						panic(v)
+					}
+					err, ok = failure, true
+				}
+			}()
+			return next()
+		}
+		readers[i] = r
+	}
+	results := stepTogether(t, e, readers...)
+	for _, r := range readers {
+		r.stop()
+	}
+	got := []error{results[0].err, results[1].err}
+	if !slices.Contains(got, failure) || !slices.Contains(got, errBatchInterrupted) {
+		t.Fatalf("want original panic and peer failure, got %v", got)
+	}
+	for _, key := range []string{"a", "b"} {
+		r := schedulerRequest(key)
+		r.Messages[0].Text = key
+		if text, c, err := collect(e, r); err != nil || text != "OK" || c.CachedTokens != 0 {
+			t.Fatal(text, c, err)
+		}
+	}
+}
+
+type panicWindow struct{ graph.Executor }
+
+func (panicWindow) WindowCheckpoint(bool) bool { panic("window") }
+
+func TestBatchPanicAfterLeaderCanceled(t *testing.T) {
+	e := fixture(t, Options{Parallel: 3})
+	e.run = panicWindow{e.run}
+	e.cfg.Gemma, e.window, e.slots = &gemma.Config{}, 2, 2
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.prefix = []int{44}
+	leader := &generation{e: e, parked: cachedSession{session: e.session, state: e.run.Session()}, step: decodeStep{ctx: ctx}}
+	peers := make([]*generation, 2)
+	for i := range peers {
+		s, err := e.run.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		p := cachedSession{state: s, session: session{prefix: []int{1, 2}, savedAt: 1}}
+		peers[i] = &generation{e: e, parked: p, step: decodeStep{ctx: context.Background()}}
+	}
+	func() {
+		defer func() {
+			if v := recover(); v != "window" {
+				t.Fatalf("window panic = %v", v)
+			}
+		}()
+		leader.forwardBatch(&batchProbe{Executor: e.run}, []*generation{leader, peers[0], peers[1]})
+	}()
+	if e.run.Session() != leader.parked.state || !slices.Equal(e.prefix, []int{44}) || leader.step.err != nil {
+		t.Fatal("untouched leader was invalidated or left unbound")
+	}
+	for _, p := range peers {
+		if p.step.err != errBatchInterrupted {
+			t.Fatalf("peer error = %v", p.step.err)
 		}
 	}
 }
