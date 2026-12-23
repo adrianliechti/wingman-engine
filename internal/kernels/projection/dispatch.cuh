@@ -190,9 +190,17 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
     } else if (decode && p.format==1 && p.width==8192 && p.groups==4 && !p.stride) {
         wm_projection_bf16_gate<<<dim3(4,p.batch),256,0,stream>>>((float *)op.out,(const float *)op.x,
             (const uint *)op.weight,p);
-    } else if (p.batch==2 && p.format==1 && p.width%32==0 && p.groups%4==0) {
-        wm_projection_bf16_pair<<<p.groups/4,dim3(32,4),0,stream>>>((float *)op.out,(const float *)op.x,
-            (const uint *)op.weight,p);
+    } else if ((p.batch==2 || (op.decodeRows>2 && p.batch<=8)) &&
+               p.format==1 && p.width%32==0 && p.groups%4==0) {
+        auto out=(float *)op.out;
+        auto x=(const float *)op.x;
+        auto w=(const uint *)op.weight;
+        if (p.batch==2)
+            wm_projection_bf16_rows<2><<<p.groups/4,dim3(32,4),0,stream>>>(out,x,w,p);
+        else if (p.batch<=4)
+            wm_projection_bf16_rows<4><<<p.groups/4,dim3(32,4),0,stream>>>(out,x,w,p);
+        else
+            wm_projection_bf16_rows<8><<<p.groups/4,dim3(32,4),0,stream>>>(out,x,w,p);
     } else if (d->museInt24 && p.format==WM_FRACTIONAL &&
                p.batch<=16 && !p.stride && p.groups>=512 && p.groups%16==0 &&
                p.width%256==0 && p.xStep%4==0) {

@@ -51,6 +51,7 @@ func TestGPUDecodeBatch(t *testing.T) {
 		mtp      bool
 	}{
 		{"qwen", 4, 32, false},
+		{"qwen-bf16", 0, 32, false},
 		{"qwen-mtp", 4, 4, true},
 		{"qwen-int8", 8, 8, false},
 	} {
