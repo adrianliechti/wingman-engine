@@ -195,7 +195,7 @@ func TestSchedulerAllocationFailure(t *testing.T) {
 
 // A barrier after the first token forces all sessions to exist together.
 // Compare all sampled IDs, including hidden tokens, against isolated runs.
-func checkParallelTokens(t *testing.T, opt Options) {
+func checkParallelTokens(t *testing.T, opt Options, keys ...string) (*Engine, *Engine) {
 	t.Helper()
 	dir := t.TempDir()
 	write := testmodel.Random
@@ -213,8 +213,13 @@ func checkParallelTokens(t *testing.T, opt Options) {
 		t.Cleanup(e.Close)
 		return e
 	}
-	ref := open(opt)
-	opt.Parallel = 3
+	baseline := opt
+	baseline.ExpertCacheBytes = 0
+	ref := open(baseline)
+	if len(keys) == 0 {
+		keys = []string{"", "", "named"}
+	}
+	opt.Parallel = len(keys)
 	opt.PrefillQuantum = 7
 	e := open(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -222,8 +227,9 @@ func checkParallelTokens(t *testing.T, opt Options) {
 	gate := make(chan struct{})
 	var arrived atomic.Int32
 	run := func(model *Engine, r Request, joined bool) ([]int, error) {
+		serial := model.scheduler == nil || model.scheduler.batchLimit == 1
 		var ids []int
-		for _, err := range model.generate(ctx, r, func(id int) {
+		for c, err := range model.generate(ctx, r, func(id int) {
 			ids = append(ids, id)
 			if joined && len(ids) == 1 {
 				if arrived.Add(1) == int32(opt.Parallel) {
@@ -238,11 +244,14 @@ func checkParallelTokens(t *testing.T, opt Options) {
 			if err != nil {
 				return ids, err
 			}
+			if c.Finish != "" && (c.OutputTokens != len(ids) || serial && c.BatchedTokens != 0) {
+				return ids, fmt.Errorf("unexpected usage for %d sampled IDs: %+v", len(ids), c)
+			}
 		}
 		return ids, nil
 	}
 	var done sync.WaitGroup
-	for i, key := range []string{"", "", "named"} {
+	for i, key := range keys {
 		r := Request{Prompt: fmt.Sprintf("Prompt %d: test", i), MaxTokens: 8, Cache: CacheControl{Key: key}, Temperature: .75, TopK: 16, PresencePenalty: 1.5, Seed: uint64(100 + i)}
 		want, err := run(ref, r, false)
 		if err != nil || len(want) < 2 {
@@ -266,6 +275,7 @@ func checkParallelTokens(t *testing.T, opt Options) {
 		}
 		seen[idle.cacheKey] = true
 	}
+	return ref, e
 }
 
 func TestSchedulerTokens(t *testing.T) {
@@ -279,6 +289,33 @@ func TestGPUScheduler(t *testing.T) {
 	}
 	for _, mtp := range []bool{false, true} {
 		checkParallelTokens(t, Options{Backend: backend, GPUSampling: true, MTP: mtp, Bits: 4, CacheDir: "-", KVBits: 8, SessionCacheBytes: 32 << 20})
+	}
+}
+
+func TestGPUParallelExpertOffload(t *testing.T) {
+	backend := os.Getenv("WINGMAN_TEST_GPU")
+	if backend != "cuda" && backend != "metal" {
+		t.Skip("run task test-gpu")
+	}
+	// Match the scheduler's prefill quantum and allow native grouping.
+	// Staging the experts forces the two decodes to run individually.
+	t.Setenv("WINGMAN_METAL_BATCH", "7")
+	t.Setenv("WINGMAN_CUDA_BATCH", "7")
+	const budget = 32 << 10
+	ref, e := checkParallelTokens(t, Options{
+		Backend: backend, Bits: 4, CacheDir: "-", KVBits: 8, CUDAGraphs: backend == "cuda",
+		SessionCacheBytes: 32 << 20, ExpertCacheBytes: budget,
+	}, "first", "second")
+	want, got := ref.Metrics(), e.Metrics()
+	if e.scheduler.batchLimit != 1 || got.Completed != 2 || got.DecodeBatches != 0 || got.BatchedTokens != 0 ||
+		got.CUDAGraphReplays != 0 || got.InputTokens != want.InputTokens || got.OutputTokens != want.OutputTokens {
+		t.Fatalf("staged usage: limit %d, completed %d, batches %d (%d tokens), tokens %d/%d, replays %d",
+			e.scheduler.batchLimit, got.Completed, got.DecodeBatches, got.BatchedTokens, got.InputTokens, got.OutputTokens, got.CUDAGraphReplays)
+	}
+	a, b := want.ExpertCache, got.ExpertCache
+	if a.DeviceBytes != a.WeightBytes || a.UploadBytes != 0 || b.WeightBytes != a.WeightBytes ||
+		b.DeviceBytes <= 0 || b.DeviceBytes >= a.DeviceBytes || b.DeviceBytes > budget || b.UploadBytes == 0 {
+		t.Fatalf("resident %+v, staged %+v", a, b)
 	}
 }
 
