@@ -136,7 +136,7 @@ func (r *requestMetrics) token(first bool) {
 
 func (r *requestMetrics) finish() {
 	elapsed := time.Since(r.start)
-	failed := r.err != nil && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, context.DeadlineExceeded)
+	canceled := errors.Is(r.err, context.Canceled) || errors.Is(r.err, context.DeadlineExceeded)
 	s := r.stats
 	s.mu.Lock()
 	if r.active {
@@ -147,13 +147,13 @@ func (r *requestMetrics) finish() {
 		s.data.QueueTime.observe(elapsed)
 	}
 	switch {
-	case failed:
-		s.data.Failed++
 	case r.completed:
 		s.data.Completed++
-	default:
-		// A canceled context or an early break ends without a final chunk.
+	case canceled:
 		s.data.Canceled++
+	default:
+		// Includes panics that unwind before reporting an error.
+		s.data.Failed++
 	}
 	s.data.RequestTime.observe(elapsed)
 	s.mu.Unlock()

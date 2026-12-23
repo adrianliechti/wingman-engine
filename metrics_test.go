@@ -63,6 +63,26 @@ func TestMetricsLifecycle(t *testing.T) {
 	}
 }
 
+func TestMetricsTerminalPanic(t *testing.T) {
+	e := fixture(t, Options{})
+	defer func() {
+		if v := recover(); v != "reader" {
+			t.Fatalf("reader panic = %v", v)
+		}
+		if m := e.Metrics(); m.Failed != 1 || m.Completed != 0 || m.Canceled != 0 || m.Active != 0 {
+			t.Fatal(m)
+		}
+	}()
+	for c, err := range e.Generate(context.Background(), schedulerRequest("one")) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Finish != "" {
+			panic("reader")
+		}
+	}
+}
+
 func TestMetricsCache(t *testing.T) {
 	e := fixture(t, Options{SessionCacheBytes: 32 << 20})
 	e.run = &replayExecutor{Executor: e.run}
