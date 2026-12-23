@@ -165,7 +165,10 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
     if (d->museFP4(p) && p.calibrated && p.format==WM_NVFP4 && !p.stride && p.groups%64==0 && p.width%64==0)
         return {1,wm_launch_projection_muse_fp4(d,op,p)};
 #endif
-    if (p.batch>=8 && p.groups%64==0 && p.width%32==0) {
+    // Independent sessions must keep the same reduction as single-token
+    // decode even when eight requests are ready in the same turn.
+    bool decode=p.batch<8 || op.decodeRows;
+    if (!decode && p.groups%64==0 && p.width%32==0) {
         if (p.format==0 || p.format==2) {
             wm_projection_dense_mm<<<dim3(p.groups/64,(p.batch+31)/32),128,0,stream>>>(
                 (float *)op.out,(const float *)op.x,(const uint *)op.weight,p);
@@ -184,7 +187,7 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
             wm_projection_bf16_narrow<8,2><<<blocks,dim3(32,4),0,stream>>>(out,x,w,p);
         else
             wm_projection_bf16_narrow<1,8><<<blocks,32,0,stream>>>(out,x,w,p);
-    } else if (p.batch<8 && p.format==1 && p.width==8192 && p.groups==4 && !p.stride) {
+    } else if (decode && p.format==1 && p.width==8192 && p.groups==4 && !p.stride) {
         wm_projection_bf16_gate<<<dim3(4,p.batch),256,0,stream>>>((float *)op.out,(const float *)op.x,
             (const uint *)op.weight,p);
     } else if (p.batch==2 && p.format==1 && p.width%32==0 && p.groups%4==0) {
@@ -196,7 +199,7 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
         rc=reserve(d,sizeof(wm_s24_block)*(p.width/256)*((p.batch+7)/8));
         if (rc!=cudaSuccess) return {1,rc};
         wm_launch_projection_muse_int24(stream,op,p,reinterpret_cast<wm_s24_block *>(d->packed));
-    } else if ((p.verify || p.batch<8) && p.groups%4==0 && p.width%8==0 && p.xStep%4==0 &&
+    } else if ((p.verify || decode) && p.groups%4==0 && p.width%8==0 && p.xStep%4==0 &&
                (p.format==WM_FRACTIONAL || p.format==4 || p.format==8 || p.format==WM_NVFP4)) {
         if (p.format==WM_FRACTIONAL) wm_launch_projection_mv<WM_FRACTIONAL>(stream,op,p);
         else if (p.format==WM_NVFP4) wm_launch_projection_mv<WM_NVFP4>(stream,op,p);

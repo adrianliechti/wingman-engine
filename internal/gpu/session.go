@@ -12,6 +12,7 @@ import (
 )
 
 type session struct {
+	owner              *decodeWorkspace
 	history            []deviceBuffer
 	snapshots, rings   []stateCopy
 	kvRows, draftReady int
@@ -94,7 +95,7 @@ func (b *Executor) linkHistory() map[buffer]int {
 func (b *Executor) Session() graph.Session { return b.session }
 
 func (b *Executor) NewSession() (graph.Session, error) {
-	s := &session{kvRows: min(kvPageRows, b.kvLimit)}
+	s := &session{owner: b.group, kvRows: min(kvPageRows, b.kvLimit)}
 	for _, binding := range b.bindings {
 		ptr := C.wm_buffer(b.device, nil, C.size_t(binding.initial))
 		if ptr == nil {

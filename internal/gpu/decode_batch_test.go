@@ -1,0 +1,154 @@
+//go:build cgo && (darwin || (linux && cuda) || kerneltest)
+
+package gpu
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"testing"
+
+	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/testmodel"
+	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
+)
+
+func TestGPUDecodeBatch(t *testing.T) {
+	if Backend != "scalar-test" && os.Getenv("WINGMAN_TEST_GPU") != Backend {
+		t.Skip("run task test-gpu")
+	}
+	const limit = 128
+	cfg, q, snap := qwenFixture(t, testmodel.MTP)
+	raw, gsnap := fixture(t, func(dir string) error { return testmodel.Gemma(dir, true, false) })
+	gcfg, g, err := gemma.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		bits, kv   int
+		mtp, gemma bool
+	}{
+		{"qwen", 4, 32, false, false},
+		{"qwen-mtp", 4, 4, true, false},
+		{"qwen-int8", 8, 8, false, false},
+		{"gemma", 4, 8, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p *graph.Program
+			var err error
+			switch {
+			case tc.gemma:
+				p, err = g.Plan(gcfg, gsnap, limit)
+			case tc.mtp:
+				p, err = q.PlanMTP(cfg, snap, limit)
+			default:
+				p, err = q.Plan(cfg, snap, limit)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.PackKV(tc.kv); err != nil {
+				t.Fatal(err)
+			}
+			r, err := New(p, Options{
+				Backend: Backend, Context: limit, KVBits: tc.kv, MTP: tc.mtp, CUDAGraphs: Backend == "cuda",
+				WeightOptions: graph.WeightOptions{Bits: tc.bits, Mapped: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			checkBatch(t, r.(*Executor))
+		})
+	}
+}
+
+func checkBatch(t *testing.T, b *Executor) {
+	t.Helper()
+	ctx := context.Background()
+	original := b.Session()
+	var grouped, serial [maxDecodeRows]graph.Session
+	pos := []int{0, 2, 3, 6, 8, 15, 16, 67}
+	for i, start := range pos {
+		ids := make([]int, start)
+		for j := range ids {
+			ids[j] = 1 + (i*17+j)%127
+		}
+		for _, state := range []*graph.Session{&grouped[i], &serial[i]} {
+			s, err := b.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			*state = s
+			b.BindSession(s)
+			if start > 0 {
+				if _, err := b.Forward(ctx, ids, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	b.BindSession(original)
+	// Mix dense and sparse attention positions, including the first
+	// pooled index rows. Reuse plans with a different set of sessions.
+	for step, n := range []int{2, 4, 8, 3, 2, 4, 5, 6, 7, 8} {
+		rows := make([]graph.DecodeRow, n)
+		want := make([][]float32, n)
+		for i := range n {
+			id := (i*3 + step) % len(grouped)
+			token := 1 + (step*31+id*19)%129
+			b.BindSession(serial[id])
+			scores, err := b.Forward(ctx, []int{token}, pos[id])
+			if err != nil {
+				t.Fatal(err)
+			}
+			want[i] = slices.Clone(scores)
+			rows[i] = graph.DecodeRow{Session: grouped[id], Token: token, Pos: pos[id], Logits: make([]float32, len(scores))}
+			pos[id]++
+		}
+		b.BindSession(original)
+		if step == 0 {
+			invalid := slices.Clone(rows)
+			invalid[1].Session = rows[0].Session
+			if handled, err := b.ForwardBatch(ctx, invalid); handled || err != nil {
+				t.Fatalf("duplicate session: handled=%t, err=%v", handled, err)
+			}
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := b.ForwardBatch(canceled, rows); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled batch: %v", err)
+			}
+		}
+		if handled, err := b.ForwardBatch(ctx, rows); !handled || err != nil {
+			t.Fatalf("step %d handled=%t: %v", step, handled, err)
+		}
+		if b.Session() != original {
+			t.Fatal("batch changed bound session")
+		}
+		for i, row := range rows {
+			for j, w := range want[i] {
+				if v := row.Logits[j]; v != w {
+					t.Fatalf("step %d batch %d row %d pos %d logit %d: got %g, serial %g", step, n, i, row.Pos, j, v, w)
+				}
+			}
+		}
+	}
+	// Check that ordinary execution can resume each independent history.
+	for i, start := range pos {
+		b.BindSession(serial[i])
+		scores, err := b.Forward(ctx, []int{55}, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := slices.Clone(scores)
+		b.BindSession(grouped[i])
+		got, err := b.Forward(ctx, []int{55}, start)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("row %d changed after batch: %v", i, err)
+		}
+	}
+	b.BindSession(original)
+}
