@@ -26,7 +26,7 @@ type session struct {
 func (s *session) Bytes() int64 {
 	n := int64(s.presence.bytes)
 	for _, v := range s.history {
-		n += int64(v.bytes)
+		n += int64(v.retainedBytes())
 	}
 	for _, states := range [][]stateCopy{s.snapshots, s.rings} {
 		for _, v := range states {
