@@ -122,9 +122,12 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		b.Close()
 		return nil, err
 	}
-	if (c.Type == "qwen4_moe" || c.Type == "gemma4") && len(b.logits) == c.Vocab {
-		b.group = &decodeWorkspace{limit: opt.Context}
-		b.session.owner = b.group
+	switch c.Type {
+	case "qwen4_moe", "gemma4", "muse_glimmer", "mistral5_nano", "inkling2_loop":
+		if len(b.logits) == c.Vocab && (p.Draft == nil || c.Type == "qwen4_moe") {
+			b.group = &decodeWorkspace{limit: opt.Context}
+			b.session.owner = b.group
+		}
 	}
 	if opt.GPUSampling {
 		b.sampleWork = C.wm_buffer(device, nil, C.wm_sampling_bytes(C.size_t(len(b.logits))))
