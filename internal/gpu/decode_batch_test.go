@@ -50,7 +50,6 @@ func TestGPUDecodeBatch(t *testing.T) {
 		mtp      bool
 	}{
 		{"qwen", 4, 32, false},
-		{"qwen-bf16", 0, 32, false},
 		{"qwen-mtp", 4, 4, true},
 		{"qwen-int8", 8, 8, false},
 	} {
@@ -63,6 +62,13 @@ func TestGPUDecodeBatch(t *testing.T) {
 			run(t, p, err, tc.bits, tc.kv, limit)
 		})
 	}
+	t.Run("qwen-bf16", func(t *testing.T) {
+		// Wide has a 1024-row BF16 query projection as well as narrow
+		// mixers. Exercise both CUDA decode paths at every group size.
+		c, m, s := qwenFixture(t, testmodel.Wide)
+		p, err := m.Plan(c, s, limit)
+		run(t, p, err, 0, 32, limit)
+	})
 	t.Run("qwen-compact", func(t *testing.T) {
 		c, m, s := qwenFixture(t, testmodel.Compact)
 		c.PromptBatch = maxDecodeRows
