@@ -44,7 +44,7 @@ func privateSpan(op *C.wm_op, history map[buffer]int) int {
 		return 4
 	case C.ATTENTION_SCORE:
 		return 3
-	case C.ATTENTION_ROPE:
+	case C.ATTENTION_ROPE, C.NORMALIZATION_INKLING_CLIP:
 		return 1
 	}
 	if op.minPosition != 0 || history[op.out] != 0 || history[op.x] != 0 || history[op.y] != 0 || history[op.weight] != 0 {
@@ -58,7 +58,7 @@ func (p *decodePlan) addPrivate(op C.wm_op, row int, history map[buffer]int) {
 	op.decodeRows = 1
 	steps := [4]C.uint{op.params.outStep, op.params.xStep, op.params.yStep, op.params.wStep}
 	switch op.kind {
-	case C.ATTENTION_SCORE:
+	case C.ATTENTION_SCORE, C.ATTENTION_INKLING_SOFTMAX:
 		steps[0] = 0
 	case C.ATTENTION_SOFTMAX:
 		steps[0], steps[1] = 0, 0

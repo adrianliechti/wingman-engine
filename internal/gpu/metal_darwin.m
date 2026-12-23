@@ -759,7 +759,7 @@ static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, co
                                 wm_params p) {
     WMGrid g = wm_grid(op, p);
     int consumed = 1;
-    if (m->pipeline[PROJECTION_DENSE_FRAGMENT] && p.groups % 16 == 0 && p.width % 32 == 0 && p.xStep % 4 == 0 &&
+    if (!op->decodeRows && m->pipeline[PROJECTION_DENSE_FRAGMENT] && p.groups % 16 == 0 && p.width % 32 == 0 && p.xStep % 4 == 0 &&
         p.batch <= 16 &&
         ((p.format == WM_FRACTIONAL && (p.verify || p.batch >= 4)) ||
          (p.format == WM_NVFP4 && (p.verify || p.batch >= 2)))) {

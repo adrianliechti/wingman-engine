@@ -10,8 +10,11 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/testgraph"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
+	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
+	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
 )
 
 func TestGPUDecodeBatch(t *testing.T) {
@@ -19,50 +22,78 @@ func TestGPUDecodeBatch(t *testing.T) {
 		t.Skip("run task test-gpu")
 	}
 	const limit = 128
-	cfg, q, snap := qwenFixture(t, testmodel.MTP)
-	raw, gsnap := fixture(t, func(dir string) error { return testmodel.Gemma(dir, true, false) })
-	gcfg, g, err := gemma.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
+	run := func(t *testing.T, p *graph.Program, err error, bits, kv, limit int) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.PackKV(kv); err != nil {
+			t.Fatal(err)
+		}
+		r, err := New(p, Options{
+			Backend: Backend, Context: limit, KVBits: kv, MTP: p.Draft != nil, CUDAGraphs: Backend == "cuda",
+			WeightOptions: graph.WeightOptions{Bits: bits, Mapped: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		checkBatch(t, r.(*Executor))
 	}
+	cfg, q, snap := qwenFixture(t, testmodel.MTP)
 	for _, tc := range []struct {
-		name       string
-		bits, kv   int
-		mtp, gemma bool
+		name     string
+		bits, kv int
+		mtp      bool
 	}{
-		{"qwen", 4, 32, false, false},
-		{"qwen-mtp", 4, 4, true, false},
-		{"qwen-int8", 8, 8, false, false},
-		{"gemma", 4, 8, false, true},
+		{"qwen", 4, 32, false},
+		{"qwen-mtp", 4, 4, true},
+		{"qwen-int8", 8, 8, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var p *graph.Program
-			var err error
-			switch {
-			case tc.gemma:
-				p, err = g.Plan(gcfg, gsnap, limit)
-			case tc.mtp:
-				p, err = q.PlanMTP(cfg, snap, limit)
-			default:
-				p, err = q.Plan(cfg, snap, limit)
+			plan := q.Plan
+			if tc.mtp {
+				plan = q.PlanMTP
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := p.PackKV(tc.kv); err != nil {
-				t.Fatal(err)
-			}
-			r, err := New(p, Options{
-				Backend: Backend, Context: limit, KVBits: tc.kv, MTP: tc.mtp, CUDAGraphs: Backend == "cuda",
-				WeightOptions: graph.WeightOptions{Bits: tc.bits, Mapped: true},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer r.Close()
-			checkBatch(t, r.(*Executor))
+			p, err := plan(cfg, snap, limit)
+			run(t, p, err, tc.bits, tc.kv, limit)
 		})
 	}
+	t.Run("gemma", func(t *testing.T) {
+		raw, s := fixture(t, func(dir string) error { return testmodel.Gemma(dir, true, false) })
+		c, g, err := gemma.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := g.Plan(c, s, limit)
+		run(t, p, err, 4, 8, limit)
+	})
+	for _, tc := range []struct {
+		name  string
+		write func(string) error
+	}{{"muse", testmodel.Muse}, {"muse-nvfp4", testmodel.MuseNVFP4}} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, s := fixture(t, tc.write)
+			c, m, err := muse.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := m.Plan(c, s, limit)
+			run(t, p, err, 0, 32, limit)
+		})
+	}
+	t.Run("mistral", func(t *testing.T) {
+		run(t, testgraph.Mistral(t, false), nil, 8, 4, 512)
+	})
+	t.Run("inkling", func(t *testing.T) {
+		raw, s := fixture(t, testmodel.Inkling)
+		c, m, err := inkling.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := m.Plan(c, s, limit)
+		run(t, p, err, 0, 32, limit)
+	})
 }
 
 func checkBatch(t *testing.T, b *Executor) {

@@ -62,7 +62,7 @@ int wm_run(void *, const wm_op *ops, int count, const int *ids, int n, int pos,
         for (uint t = 0; t < wm_rows(&op,batch); t++) {
             uint i = batch.first+t;
             wm_params p = batch;
-            p.position += p.bidirectional ? batch.batch-1 : i;
+            p.position += p.bidirectional ? n-1 : i;
             p.token = ids ? ids[p.streams>1 ? i/p.streams : i] : 0;
             for (uint r = 0; r < wm_groups(&op,batch); r++) {
                 kernels[op.kind]((float *)op.out+i*p.outStep, (const float *)op.x+i*p.xStep,
