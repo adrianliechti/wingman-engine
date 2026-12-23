@@ -71,7 +71,7 @@ func (b *Executor) resizePages(rows int, trim bool) error {
 		h := &b.history[v.slot]
 		binding := b.bindings[v.slot]
 		size := max(binding.page, kvpages.Aligned(rows*v.rowBytes, binding.page))
-		if (trim && size < h.bytes) || (!trim && size > h.bytes) {
+		if (trim && size < h.retainedBytes()) || (!trim && size > h.bytes) {
 			next, err := h.pages.resize(b.device, h.deviceBuffer, size)
 			if err != nil {
 				return fmt.Errorf("resize paged KV to %d bytes: %w", size, err)

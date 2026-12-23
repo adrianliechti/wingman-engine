@@ -19,6 +19,14 @@ type pageMapping struct {
 
 func kvGranularity() int { return kvpages.PageSize }
 
+// Shrinking the Metal view can succeed even if the OS keeps its suffix.
+func (h historyBuffer) retainedBytes() int {
+	if h.pages != nil {
+		return h.pages.Used
+	}
+	return h.bytes
+}
+
 func (m *pageMapping) reserve(capacity, page int) error {
 	var err error
 	m.Host, err = kvpages.Reserve(capacity)
@@ -26,6 +34,11 @@ func (m *pageMapping) reserve(capacity, page int) error {
 }
 
 func (m *pageMapping) resize(device buffer, old deviceBuffer, size int) (deviceBuffer, error) {
+	if old.bytes == size {
+		// Retry a failed discard without replacing the current view.
+		m.Resize(size)
+		return old, nil
+	}
 	ptr := C.wm_view(device, unsafe.Pointer(&m.Data[0]), C.size_t(size))
 	if ptr == nil {
 		return old, errors.New("cannot bind paged KV on Metal")

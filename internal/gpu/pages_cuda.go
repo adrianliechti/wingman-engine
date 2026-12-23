@@ -19,6 +19,8 @@ type pageMapping struct {
 
 func kvGranularity() int { return int(C.wm_kv_granularity()) }
 
+func (h historyBuffer) retainedBytes() int { return h.bytes }
+
 func (m *pageMapping) reserve(capacity, page int) error {
 	m.base = C.wm_kv_reserve(C.size_t(capacity))
 	if m.base == nil {
