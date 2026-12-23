@@ -25,6 +25,12 @@ type TokenSampler interface {
 	ForwardToken(ctx context.Context, token, pos int, sample Sampling) (int, error)
 }
 
+// PrefixExecutor can skip the final projection for intermediate prompt
+// slices. Tail counts later tokens before the next checkpoint or draw.
+type PrefixExecutor interface {
+	Prefill(ctx context.Context, ids []int, pos, tail int) error
+}
+
 // Executor shares a program, weights and workspace across sessions. Only
 // one session can be bound at a time, including during speculative decoding.
 type Executor interface {
