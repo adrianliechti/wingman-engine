@@ -129,7 +129,7 @@ tasks:
     cmds:
       - go test ./...
       - sh testdata/task-paths.sh
-      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch)$' . ./internal/gpu
+      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch|GPUDecodeBatch)$' . ./internal/gpu
       - cd server && go test ./...
 
   test-gpu:

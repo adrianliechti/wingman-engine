@@ -2,6 +2,10 @@ package graph
 
 import "context"
 
+// MaxDecodeRows bounds the small multi-vector projection kernels and
+// the scheduler's staging area for one submission.
+const MaxDecodeRows = 8
+
 // DecodeRow advances one independent history by a single token.
 // Logits is caller-owned storage for the complete vocabulary projection.
 type DecodeRow struct {

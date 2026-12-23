@@ -18,14 +18,17 @@ type scheduler struct {
 	mu               sync.Mutex
 	parallel, active int
 	quantum, solo    int
+	batchLimit       int
 	busy             map[string]bool
 	waiting          []*admission
+	ready            []*generation
 	closed           bool
 	drained          sync.WaitGroup
 
 	// Under Engine.slot. One history stays warm outside the idle budget
 	// when no request owns it, just as in serial mode.
-	hot cachedSession
+	hot  cachedSession
+	rows [graph.MaxDecodeRows]graph.DecodeRow
 }
 
 type admission struct {
@@ -46,8 +49,12 @@ func newScheduler(opts Options, run graph.Executor) *scheduler {
 			q = min(q, 512)
 		}
 	}
+	limit := min(opts.Parallel, graph.MaxDecodeRows)
+	if b, ok := run.(interface{ DecodeBatchSize() int }); ok {
+		limit = min(limit, b.DecodeBatchSize())
+	}
 	return &scheduler{
-		parallel: opts.Parallel, quantum: q, solo: solo, busy: make(map[string]bool),
+		parallel: opts.Parallel, quantum: q, solo: solo, batchLimit: limit, busy: make(map[string]bool),
 		hot: cachedSession{state: run.Session()},
 	}
 }
@@ -151,6 +158,7 @@ type generation struct {
 	started, paused       bool
 	promptLeft            int
 	atPause, otherReplays int
+	step                  decodeStep
 }
 
 func (e *Engine) bind(s cachedSession) {
