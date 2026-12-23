@@ -2,11 +2,14 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"slices"
 
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 )
+
+var errBatchInterrupted = errors.New("batched decode interrupted")
 
 type decodeStep struct {
 	ctx     context.Context
@@ -73,7 +76,25 @@ func (g *generation) forwardBatch(run graph.BatchExecutor, group []*generation) 
 		return
 	}
 	rows := e.scheduler.rows[:len(live)]
-	defer clear(rows)
+	// If a checkpoint or dispatch panics, a peer may already have
+	// advanced. Publish a failure before the leader releases the slot.
+	// Let the panic continue through the leader's normal iterator cleanup.
+	completed := false
+	defer func() {
+		clear(rows)
+		if completed {
+			return
+		}
+		for _, t := range live {
+			t.step.err = errBatchInterrupted
+		}
+		e.bind(g.parked)
+		if slices.Contains(live, g) {
+			// Peers invalidate their own prefix on resumption. A canceled
+			// leader may have been filtered out before any state changed.
+			e.resetPrefix()
+		}
+	}()
 	for i, t := range live {
 		if e.slots > 0 {
 			// Preserve a sliding checkpoint before a batch can overwrite it.
@@ -95,4 +116,5 @@ func (g *generation) forwardBatch(run graph.BatchExecutor, group []*generation) 
 	for _, t := range live {
 		t.step.handled, t.step.err = handled, err
 	}
+	completed = true
 }
