@@ -31,8 +31,8 @@ func (o Options) weightOptions() graph.WeightOptions {
 func newGPU(p *graph.Program, o Options) (graph.Executor, error) {
 	return gpu.New(p, gpu.Options{
 		WeightOptions: o.weightOptions(), Backend: o.Backend, Context: o.Context, KVBits: o.KVBits,
-		Parallel: o.Parallel,
-		MTP:      o.MTP, DraftTree: o.DraftTree, DraftTokens: o.DraftTokens,
+		Parallel: o.Parallel, PagedKV: o.PagedKV,
+		MTP: o.MTP, DraftTree: o.DraftTree, DraftTokens: o.DraftTokens,
 		GPUSampling: o.GPUSampling, CUDAGraphs: o.CUDAGraphs, ExpertCacheBytes: o.ExpertCacheBytes,
 	})
 }
@@ -56,7 +56,9 @@ func newCPU(p *graph.Program, o Options) (graph.Executor, error) {
 	weights := o.weightOptions()
 	for _, v := range p.Buffers {
 		if v.Name == "" {
-			b.values[v] = make([]float32, v.N)
+			if !o.PagedKV || v.KVRows == 0 {
+				b.values[v] = make([]float32, v.N)
+			}
 			continue
 		}
 		w, data, err := weights.Load(v)
@@ -71,6 +73,12 @@ func newCPU(p *graph.Program, o Options) (graph.Executor, error) {
 		}
 	}
 	b.Executor = cpu.New(p, b.values, b.weights, o.Context)
+	if o.PagedKV {
+		if err := b.EnablePaging(); err != nil {
+			b.Close()
+			return nil, err
+		}
+	}
 	return b, nil
 }
 

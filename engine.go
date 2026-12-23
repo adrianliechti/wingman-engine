@@ -36,6 +36,7 @@ type Options struct {
 	DFlash2            string // directory containing the paired Muse assistant
 	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal
 	DraftTokens        int    // maximum speculative tokens per verification, 0 for model default
+	PagedKV            bool   // commit linear KV memory in pages as the prefix grows
 	KVBits             int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
 	Backend            string // cpu (default), metal or cuda
 	Bits               int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
@@ -615,6 +616,11 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		}
 		e.beginSession(r.Cache.Key, key, mark)
 		defer e.endSession(r.Cache.TTL, mark)
+		// An edit or a recycled session can leave a large unused suffix.
+		// Trim once per request, never on an intermediate speculative row.
+		if pager, ok := e.run.(interface{ TrimKV(int) }); ok {
+			pager.TrimKV(len(ids))
+		}
 		shared, err := e.resume(ctx, ids[:mark])
 		var diskRead int64
 		if err == nil && e.disk != nil {

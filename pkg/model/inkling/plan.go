@@ -136,6 +136,9 @@ func (b *builder) attention(prefix string, local, shared bool) *graph.Buffer {
 	b.Op("ik_clip", b.rel, b.rel, b.weight(a+"rel_l2_clip.scale", true, heads, m.Rel), nil, heads, m.Rel, 0, logScale).QueryScale = m.RClip
 	stride := kheads * d
 	keys, values := b.Alloc(slots*stride), b.Alloc(slots*stride)
+	if !local {
+		keys.KVRows, values.KVRows = b.limit, b.limit
+	}
 	b.project(b.k, kin, a+"wk_dv.weight")
 	k := b.conv(b.k, inputK, a+"k_sconv")
 	kop := b.Op("ik_clip", keys, k, nil, nil, kheads, d, stride, 2)

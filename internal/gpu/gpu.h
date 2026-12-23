@@ -171,6 +171,12 @@ int wm_copy(void *device, void *dst, size_t dst_offset, void *src, size_t src_of
 int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore);
 void *wm_contents(void *buffer);
 void *wm_mapped(void *device, void *page, size_t bytes);
+// A view over mutable host pages. The caller owns the mapping.
+void *wm_view(void *device, void *page, size_t bytes);
+size_t wm_kv_granularity(void);
+void *wm_kv_reserve(size_t bytes);
+size_t wm_kv_resize(void *base, size_t old, size_t next, size_t page);
+void wm_kv_release(void *base, size_t bytes, size_t capacity, size_t page);
 void wm_release(void *buffer);
 int wm_write(void *device, void *buffer, const void *data, size_t bytes);
 // Image batches pass NULL for ids. Rows are pixels or patches and do not

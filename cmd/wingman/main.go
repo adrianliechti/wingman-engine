@@ -69,6 +69,7 @@ func run(command string, args []string) error {
 	var opt engine.Options
 	var req engine.Request
 	f.StringVar(&opt.Backend, "backend", "cpu", "cpu, metal or cuda")
+	f.BoolVar(&opt.PagedKV, "paged-kv", false, "allocate linear KV memory in pages as the prompt grows")
 	f.BoolVar(&opt.GPUSampling, "gpu-sampling", false, "sample decode tokens on CUDA or Metal")
 	f.BoolVar(&opt.CUDAGraphs, "cuda-graphs", false, "capture and replay single-token target decoding on CUDA")
 	f.BoolVar(&opt.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")

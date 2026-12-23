@@ -43,6 +43,7 @@
 #include "../kernels/residual/inkling.cuh"
 
 #include "graph.cuh"
+#include "pages.cuh"
 
 struct Device {
     DecodeGraph graph;

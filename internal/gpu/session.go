@@ -12,7 +12,7 @@ import (
 )
 
 type session struct {
-	history            []deviceBuffer
+	history            []historyBuffer
 	snapshots, rings   []stateCopy
 	kvRows, draftReady int
 	table              graph.TableSession
@@ -57,8 +57,8 @@ func (s *session) Close() {
 // The command slices are fixed after binding. Keep only the fields that
 // change on session switch or KV growth, including draft and verify commands.
 type historyBinding struct {
-	initial int
-	refs    []*buffer
+	initial, page int
+	refs          []*buffer
 }
 
 func (h historyBinding) bind(ptr buffer) {
@@ -68,7 +68,7 @@ func (h historyBinding) bind(ptr buffer) {
 }
 
 func (b *Executor) addHistory(ptr buffer, size int) int {
-	b.history = append(b.history, deviceBuffer{ptr: ptr, bytes: size})
+	b.history = append(b.history, historyBuffer{deviceBuffer: deviceBuffer{ptr: ptr, bytes: size}})
 	b.bindings = append(b.bindings, historyBinding{initial: size})
 	return len(b.history) - 1
 }
@@ -95,13 +95,26 @@ func (b *Executor) Session() graph.Session { return b.session }
 
 func (b *Executor) NewSession() (graph.Session, error) {
 	s := &session{kvRows: min(kvPageRows, b.kvLimit)}
+	if b.pageSize > 0 {
+		s.kvRows = b.kvLimit
+	}
 	for _, binding := range b.bindings {
+		if binding.page > 0 {
+			h, err := binding.allocatePages(b.device)
+			if err != nil {
+				s.Close()
+				return nil, err
+			}
+			s.kvRows = min(s.kvRows, h.bytes/(binding.initial/b.kvLimit))
+			s.history = append(s.history, h)
+			continue
+		}
 		ptr := C.wm_buffer(b.device, nil, C.size_t(binding.initial))
 		if ptr == nil {
 			s.Close()
 			return nil, fmt.Errorf("cannot allocate %d bytes of session history on GPU", binding.initial)
 		}
-		s.history = append(s.history, deviceBuffer{ptr: ptr, bytes: binding.initial})
+		s.history = append(s.history, historyBuffer{deviceBuffer: deviceBuffer{ptr: ptr, bytes: binding.initial}})
 	}
 	// Checkpoints are allocated lazily on first save, just as at open.
 	copyLayout := func(src []stateCopy) []stateCopy {
