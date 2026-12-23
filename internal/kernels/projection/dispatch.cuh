@@ -177,6 +177,10 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
         if (!p.verify && (p.format==WM_FRACTIONAL || p.format==4 || p.format==8 || p.format==1 || p.format==WM_NVFP4))
             return wm_launch_projection_prompt(d,ops,count,p);
     }
+    // The shared BF16 tile launches one block per four output channels.
+    // For narrow projections keep the token dimension in the grid so
+    // three to eight rows can fill the device. Preserve the paired path.
+    bool wideRows=op.decodeRows>2 && p.batch<=8 && !p.stride && p.groups>512;
     if (p.format==1 && p.batch>=256 && p.width==2048 && !p.first && !p.stride && !p.verify &&
         (p.groups==32 || p.groups==1)) {
         dim3 blocks(p.groups==32 ? 4 : 1,(p.batch+7)/8);
@@ -190,8 +194,7 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
     } else if (decode && p.format==1 && p.width==8192 && p.groups==4 && !p.stride) {
         wm_projection_bf16_gate<<<dim3(4,p.batch),256,0,stream>>>((float *)op.out,(const float *)op.x,
             (const uint *)op.weight,p);
-    } else if ((p.batch==2 || (op.decodeRows>2 && p.batch<=8)) &&
-               p.format==1 && p.width%32==0 && p.groups%4==0) {
+    } else if ((p.batch==2 || wideRows) && p.format==1 && p.width%32==0 && p.groups%4==0) {
         auto out=(float *)op.out;
         auto x=(const float *)op.x;
         auto w=(const uint *)op.weight;
