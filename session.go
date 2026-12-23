@@ -47,15 +47,17 @@ type cachedSession struct {
 // covers only idle sessions, ordered from least to most recently used.
 // All access, including eviction and shutdown, is under the engine slot.
 type sessionCache struct {
-	budget, used int64
-	idle         []cachedSession
+	budget, used           int64
+	evictions, expirations uint64
+	idle                   []cachedSession
 }
 
 func (c *sessionCache) close() {
 	for _, s := range c.idle {
 		s.state.Close()
 	}
-	*c = sessionCache{}
+	c.idle = nil
+	c.budget, c.used = 0, 0
 }
 
 func (c *sessionCache) remove(i int) cachedSession {
@@ -68,6 +70,9 @@ func (c *sessionCache) remove(i int) cachedSession {
 func (e *Engine) beginSession(key string, media [32]byte, mark int) {
 	now := time.Now()
 	c := &e.sessions
+	if len(e.prefix) > 0 && !now.Before(e.expires) {
+		c.expirations++
+	}
 	if c.budget > 0 {
 		c.idle = slices.DeleteFunc(c.idle, func(s cachedSession) bool {
 			if now.Before(s.expires) {
@@ -75,6 +80,7 @@ func (e *Engine) beginSession(key string, media [32]byte, mark int) {
 			}
 			s.state.Close()
 			c.used -= s.size
+			c.expirations++
 			return true
 		})
 		if key != e.cacheKey || len(e.prefix) == 0 {
@@ -114,6 +120,7 @@ func (c *sessionCache) take(key string) cachedSession {
 func (c *sessionCache) makeRoom(size int64, reuse *graph.Session) {
 	for size > c.budget-c.used {
 		old := c.remove(0)
+		c.evictions++
 		if reuse != nil && *reuse == nil {
 			// A cold forward at position zero initializes this history.
 			*reuse = old.state
@@ -136,6 +143,9 @@ func (e *Engine) switchSession(key string, now time.Time) {
 	current := e.run.Session()
 	size := e.bytes(current)
 	keep := len(e.prefix) > 0 && now.Before(e.expires) && size <= c.budget
+	if len(e.prefix) > 0 && now.Before(e.expires) && size > c.budget {
+		c.evictions++
+	}
 	if keep {
 		c.makeRoom(size, &next.state)
 		if next.state == nil {
@@ -143,6 +153,7 @@ func (e *Engine) switchSession(key string, now time.Time) {
 			next.state, err = e.run.NewSession()
 			if err != nil {
 				// Optional retention must never prevent a cold request.
+				c.evictions++
 				return
 			}
 		}

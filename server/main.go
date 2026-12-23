@@ -47,6 +47,7 @@ func main() {
 	model := flag.String("model", engine.DefaultModel, "snapshot name in the shared models directory or explicit path")
 	name := flag.String("name", "", "served model ID (defaults to directory name)")
 	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address, no authentication")
+	metrics := flag.Bool("metrics", false, "expose generation counters and latency histograms at GET /metrics")
 	flag.StringVar(&opts.Backend, "backend", "cpu", "cpu, metal or cuda")
 	flag.IntVar(&opts.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
 	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8); defaults to 0 for embedding, ranking and speech models")
@@ -114,6 +115,12 @@ func main() {
 	default:
 		defer e.Close()
 		api = handler(*name, &local.Completer{Model: *name, Engine: e, ModelSampling: *sampling})
+	}
+	if *metrics {
+		if e == nil || e.Task() != "generate" {
+			log.Fatal("-metrics requires a text generation model")
+		}
+		api = withMetrics(api, e)
 	}
 	srv := &http.Server{
 		Handler:           api,

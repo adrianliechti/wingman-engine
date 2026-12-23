@@ -153,6 +153,9 @@ func TestContinuousBatch(t *testing.T) {
 	if !slices.Equal(probe.sizes, []int{2, 2, 3}) {
 		t.Fatal(probe.sizes)
 	}
+	if m := e.Metrics(); m.DecodeBatches != 3 || m.BatchedTokens != 7 || m.Completed != 4 {
+		t.Fatal(m)
+	}
 }
 
 func TestGPUContinuousBatch(t *testing.T) {

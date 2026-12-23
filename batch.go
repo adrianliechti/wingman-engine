@@ -92,6 +92,9 @@ func (g *generation) forwardBatch(run graph.BatchExecutor, group []*generation) 
 	// One caller's cancellation must not invalidate another's step.
 	// The iterator checks cancellation again before exposing its token.
 	handled, err := run.ForwardBatch(context.Background(), rows)
+	if handled && err == nil {
+		e.stats.batch(len(rows))
+	}
 	for _, t := range live {
 		t.step.handled, t.step.err = handled, err
 	}
