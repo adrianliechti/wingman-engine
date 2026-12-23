@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"slices"
@@ -205,4 +206,59 @@ func checkBatch(t *testing.T, b *Executor, pos []int) {
 		}
 	}
 	b.BindSession(original)
+}
+
+// BenchmarkGPUDecodeBatch measures dispatch and readback on a small Qwen
+// fixture. One row uses ordinary Forward, larger groups use ForwardBatch.
+func BenchmarkGPUDecodeBatch(b *testing.B) {
+	if os.Getenv("WINGMAN_TEST_GPU") != Backend {
+		b.Skip("set WINGMAN_TEST_GPU to the native backend")
+	}
+	const limit = 128
+	c, q, snap := qwenFixture(b, testmodel.Wide)
+	p, err := q.Plan(c, snap, limit)
+	if err != nil {
+		b.Fatal(err)
+	}
+	r, err := New(p, Options{Backend: Backend, Context: limit, KVBits: 32, WeightOptions: graph.WeightOptions{Bits: 4}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer r.Close()
+	ctx := context.Background()
+	rows := make([]graph.DecodeRow, maxDecodeRows)
+	for i := range rows {
+		s, err := r.NewSession()
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer s.Close()
+		rows[i] = graph.DecodeRow{Session: s, Token: i + 1, Logits: make([]float32, c.Vocab)}
+	}
+	for _, n := range []int{1, 2, 4, 8} {
+		b.Run(fmt.Sprintf("rows=%d", n), func(b *testing.B) {
+			decode := func(step int) {
+				if n == 1 {
+					if _, err := r.Forward(ctx, []int{1}, step%limit); err != nil {
+						b.Fatal(err)
+					}
+					return
+				}
+				for i := range n {
+					rows[i].Pos = step % limit
+				}
+				if ok, err := r.(*Executor).ForwardBatch(ctx, rows[:n]); !ok || err != nil {
+					b.Fatalf("batched decode handled=%t: %v", ok, err)
+				}
+			}
+			decode(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for step := range b.N {
+				decode(step + 1)
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(n*b.N)/b.Elapsed().Seconds(), "tok/s")
+		})
+	}
 }
