@@ -186,6 +186,7 @@ func (g *generation) start(key string) error {
 					return err
 				}
 				next.state = e.sessions.remove(0).state
+				e.sessions.evictions++
 			}
 		}
 	}
@@ -253,12 +254,15 @@ func (g *generation) finish() {
 		s.hot = prev
 		return
 	}
-	if c.budget > 0 && len(prev.prefix) > 0 && prev.cacheKey != e.cacheKey && time.Now().Before(prev.expires) {
-		prev.size = prev.bytes(prev.state)
-		if prev.size <= c.budget {
+	if c.budget > 0 && len(prev.prefix) > 0 && prev.cacheKey != e.cacheKey {
+		if !time.Now().Before(prev.expires) {
+			c.expirations++
+		} else if prev.size = prev.bytes(prev.state); prev.size <= c.budget {
 			c.makeRoom(prev.size, nil)
 			c.add(prev)
 			return
+		} else {
+			c.evictions++
 		}
 	}
 	prev.state.Close()

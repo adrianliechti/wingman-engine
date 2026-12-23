@@ -57,6 +57,9 @@ func checkSessionDisk(t *testing.T, backend string) {
 	o.Checkpoints = 1
 	b := diskEngine(t, dir, o)
 	retry := diskRequest(t, b, r, first.InputTokens)
+	if a.Metrics().DiskWriteBytes != uint64(first.DiskWriteBytes) || b.Metrics().DiskReadBytes != uint64(retry.DiskReadBytes) {
+		t.Fatal("disk metrics do not match usage")
+	}
 	if retry.DiskReadBytes != first.DiskWriteBytes || retry.DiskWriteBytes != 0 || !slices.Equal(saved, b.promptLogits) {
 		t.Fatal(retry)
 	}

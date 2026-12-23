@@ -1417,6 +1417,28 @@ On the GB10, we ran Qwen4-35B-A3B with INT4 weights, expert groups of 32, a 32,7
 
 These are the retention costs reported by `Chunk.SessionBytes` with the session cache enabled. Model weights, workspaces and allocator overhead are separate.
 
+### Generation metrics
+
+Add `-metrics` to the text generation server to expose Prometheus text at `GET /metrics` on the same listener. This route is disabled by default. It has no authentication. Keep the listener on a trusted network.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -parallel 2 -session-cache-mib 1024 -metrics
+```
+
+In a second terminal, run `curl -fsS http://127.0.0.1:8080/metrics`. Embedded Go callers can read `e.Metrics()` during generation or after `Close`. The snapshot covers one engine and contains no prompts, cache keys or client identifiers.
+
+| Metric family under `wingman_engine_` | What it measures |
+| --- | --- |
+| `requests_queued`, `requests_running` | Iterators waiting for their first executor turn and active requests, including paused readers |
+| `requests_total`, `requests_completed_total`, `requests_canceled_total`, `requests_failed_total` | Started requests and their outcomes. Breaking the iterator before its terminal chunk counts as cancellation |
+| `queue_duration_seconds`, `time_to_first_token_seconds`, `request_duration_seconds` | Histograms from iterator start until first admission or queue exit, first sampled target token (including hidden reasoning), and iterator exit including reader waits |
+| `input_tokens_total`, `cached_tokens_total`, `cache_write_tokens_total`, `output_tokens_total` | Completed prompt counts and generated target tokens, including hidden and stop tokens |
+| `decode_batches_total`, `batched_tokens_total` | Successful multi-session submissions and the number of token rows in them |
+| `active_session_bytes`, `session_cache_idle_bytes` | Estimated history bytes at prompt completion and bytes charged to the idle cache. These exclude shared weights and workspace |
+| `session_cache_evictions_total`, `session_cache_expirations_total` | Histories discarded under memory pressure and histories discarded after expiration |
+
+The endpoint also reports disk snapshot reads and writes in bytes, CUDA graph replays, draft proposals, accepted draft tokens and verification calls.
+
 ### Prompt reuse
 
 Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.

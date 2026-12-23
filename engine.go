@@ -130,6 +130,7 @@ type Engine struct {
 	limit         int
 	slot          chan struct{}
 	scheduler     *scheduler
+	stats         statistics
 	run           graph.Executor
 	experts       *gpu.ExpertCounters
 	draftTokens   int
@@ -425,6 +426,7 @@ func (e *Engine) Close() {
 			e.scheduler.hot = cachedSession{}
 		}
 		e.sessions.close()
+		e.publishCache()
 		e.run.Close()
 		e.run = nil
 		e.language = nil
@@ -570,9 +572,12 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 // special-token removal and filtering of private reasoning.
 func (e *Engine) generate(ctx context.Context, request Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
+		measurement := e.stats.begin()
 		var turn *generation
 		if s := e.scheduler; s != nil {
 			if err := s.admit(ctx, request.Cache.Key); err != nil {
+				measurement.err = err
+				measurement.finish()
 				yield(Chunk{}, err)
 				return
 			}
@@ -580,17 +585,26 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			turn = &generation{e: e}
 		}
 		if err := e.acquire(ctx, "generate"); err != nil {
+			measurement.err = err
+			measurement.finish()
 			yield(Chunk{}, err)
 			return
 		}
 		defer e.release()
+		measurement.admit()
+		defer measurement.finish()
+		defer e.publishCache()
 		if turn != nil {
 			yield = turn.unlocked(yield)
+		}
+		fail := func(err error) {
+			measurement.err = err
+			yield(Chunk{}, err)
 		}
 		r := request
 		constraint, err := e.constrain(&r)
 		if err != nil {
-			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			fail(fmt.Errorf("%w: %v", ErrInvalidRequest, err))
 			return
 		}
 		var media mediaPrompt
@@ -599,7 +613,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			err = fmt.Errorf("prompt has %d tokens, context limit is %d", len(ids), e.limit)
 		}
 		if err != nil {
-			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			fail(fmt.Errorf("%w: %v", ErrInvalidRequest, err))
 			return
 		}
 		thinking := r.effort() != "off"
@@ -612,22 +626,23 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		}
 		mark, err := e.breakpoint(r, ids)
 		if err != nil {
-			yield(Chunk{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err))
+			fail(fmt.Errorf("%w: %v", ErrInvalidRequest, err))
 			return
 		}
 		key, err := media.key(ctx)
 		if err != nil {
-			yield(Chunk{}, err)
+			fail(err)
 			return
 		}
 		if turn != nil {
 			if err := turn.start(r.Cache.Key); err != nil {
-				yield(Chunk{}, err)
+				fail(err)
 				return
 			}
 			defer turn.finish()
 		}
 		e.beginSession(r.Cache.Key, key, mark)
+		e.publishCache()
 		defer e.endSession(r.Cache.TTL, mark)
 		// An edit or a recycled session can leave a large unused suffix.
 		// Trim once per request, never on an intermediate speculative row.
@@ -657,14 +672,14 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		}
 		if err != nil {
 			e.resetPrefix()
-			yield(Chunk{}, err)
+			fail(err)
 			return
 		}
 		if len(media.spans) > 0 {
 			clear, err := e.bindMedia(ctx, media, shared)
 			if err != nil {
 				e.resetPrefix()
-				yield(Chunk{}, err)
+				fail(err)
 				return
 			}
 			defer clear()
@@ -685,9 +700,10 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		scores, err := e.prefill(ctx, ids, mark, len(media.spans) == 0, r.Cache.TTL, &final, turn)
 		if err != nil {
 			e.resetPrefix()
-			yield(Chunk{}, err)
+			fail(err)
 			return
 		}
+		measurement.prompt(final, e.session.bytes(e.run.Session()))
 		budget := min(maxTokens, e.limit-len(ids))
 		if budget < maxTokens {
 			final.Finish = ContextLimit
@@ -700,6 +716,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		speculate := e.draftTokens > 0 && constraint == nil
 		if speculate {
 			defer func() {
+				e.stats.speculation(final.Speculation)
 				// A stop string, cancellation or early iterator exit can leave
 				// verified tokens unconsumed. Limit reuse to the same boundary
 				// ordinary decoding would have reached at this point.
@@ -724,14 +741,14 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				grouped, err = turn.resumeDecode(ctx, batch, input)
 				if err != nil {
 					e.resetPrefix()
-					yield(Chunk{}, err)
+					fail(err)
 					return
 				}
 			} else if turn != nil {
 				turn.resume()
 			}
 			if err := ctx.Err(); err != nil {
-				yield(Chunk{}, err)
+				fail(err)
 				return
 			}
 			var id int
@@ -759,17 +776,18 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			}
 			if err != nil {
 				e.resetPrefix()
-				yield(Chunk{}, err)
+				fail(err)
 				return
 			}
 			if err = ctx.Err(); err != nil {
-				yield(Chunk{}, err)
+				fail(err)
 				return
 			}
 			if id < 0 {
-				yield(Chunk{}, errors.New("non-finite logits"))
+				fail(errors.New("non-finite logits"))
 				return
 			}
+			measurement.token(final.OutputTokens == 0)
 			if turn != nil {
 				// Release the executor even for invisible reasoning tokens.
 				turn.pause()
@@ -782,7 +800,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			if constraint != nil {
 				out, done, err := constraint.push(id, final.OutputTokens == budget)
 				if err != nil {
-					yield(Chunk{}, err)
+					fail(err)
 					return
 				}
 				if done {
@@ -797,13 +815,13 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			piece := e.tok.Piece(id)
 			end := e.isEnd(id, piece)
 			if piece == "" && !end {
-				yield(Chunk{}, fmt.Errorf("model selected undefined token %d", id))
+				fail(fmt.Errorf("model selected undefined token %d", id))
 				return
 			}
 			if recipient != nil {
 				visible, call, err := recipient.Push(piece)
 				if err != nil {
-					yield(Chunk{}, err)
+					fail(err)
 					return
 				}
 				if call != nil {
@@ -850,6 +868,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				final.CUDAGraphReplays -= turn.otherReplays
 			}
 		}
+		measurement.completed = true
 		yield(final, nil)
 	}
 }
