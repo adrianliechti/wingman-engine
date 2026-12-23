@@ -45,7 +45,7 @@ func (b *Executor) planAttention(steps []graph.Step, workspace int) map[*graph.B
 // use the same pitch, even though fewer keys are visible to them.
 func (b *Executor) batchSize(pos, remaining int, prompt bool) int {
 	n := min(b.chunk, remaining)
-	if prompt && len(b.mediaRows) > 0 {
+	if prompt && b.session != nil && len(b.mediaRows) > 0 {
 		visual := b.mediaRows[pos] != nil
 		if b.visionAttention && visual {
 			// A Gemma image is one attention block. The direct kernel
