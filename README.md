@@ -605,6 +605,13 @@ On an NVIDIA GB10, a 4,096 MiB budget cut routed GPU storage by 80% with identic
 | 4,096 MiB | 3,840 MiB | 34.55 |
 | 512 MiB | 480 MiB | 21.29 |
 
+Run the benchmark with `EXPERT_CACHE_MIB=0`, `4096` and `512`. Compare the GPU allocation (`routed_expert_device_bytes`) with the total routed weights (`routed_expert_weight_bytes`).
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 CLIENTS=1 PARALLEL=1 \
+  SESSION_CACHE_MIB=8192 EXPERT_CACHE_MIB=4096 GENERATE=48 RUNS=3
+```
+
 **KV precision** is independent of the weights. `KV_BITS=8` and `KV_BITS=4` store signed integer codes with one floating-point scale per 32 channels. Recurrent state and the Qwen and Mistral indexers retain their original precision. Muse and Inkling reuse slots for sliding attention. Estimates below cover KV at 4,096 tokens, including scale overhead.
 
 | Model | FP32 (default) | INT8 | INT4 |
@@ -1411,8 +1418,8 @@ We ran Qwen4-35B-A3B with INT4 weights, automatic prefill sizing and paging off.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Apple M4 32 GB, Metal | 4 | 18.00 → 27.42 | 5,660.15 → 1,597.83 | 384 | 372 / 372 |
 | Apple M4 32 GB, Metal | 8 | 17.60 → 26.63 | 13,113.60 → 3,211.31 | 768 | 744 / 744 |
-| NVIDIA GB10, CUDA | 4 | 46.68 → 87.34 | 3,194.90 → 488.12 | 576 | 564 / 564 |
-| NVIDIA GB10, CUDA | 8 | 46.84 → 98.89 | 7,289.35 → 998.90 | 1,152 | 1,128 / 1,128 |
+| NVIDIA GB10, CUDA | 4 | 46.46 → 90.29 | 3,210.76 → 489.70 | 576 | 564 / 564 |
+| NVIDIA GB10, CUDA | 8 | 47.10 → 98.09 | 7,242.67 → 1,012.03 | 1,152 | 1,128 / 1,128 |
 
 Throughput was highest at four clients on the M4 and eight on the GB10 in these runs.
 
@@ -1431,7 +1438,12 @@ On the GB10, we ran Qwen4-35B-A3B with INT4 weights, expert groups of 32, a 32,7
 | FP32 | 1,544.15 MiB | 304.15 MiB |
 | INT8 | 624.15 MiB | 304.15 MiB |
 
-These are the retention costs reported by `Chunk.SessionBytes` with the session cache enabled. Model weights, workspaces and allocator overhead are separate.
+These are the retention costs reported by `Chunk.SessionBytes` with the session cache enabled. Model weights, workspaces and allocator overhead are separate. Compare `session_bytes` with `PAGED_KV=0` and `1`, then repeat with `KV_BITS=8`.
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=32768 CLIENTS=1 PARALLEL=1 \
+  SESSION_CACHE_MIB=8192 PAGED_KV=1 KV_BITS=32 GENERATE=12 RUNS=1
+```
 
 ### Generation metrics
 
@@ -1504,7 +1516,14 @@ Use a different `prompt_cache_key` for each agent. For repeated system instructi
 
 The Go terminal chunk includes `SharedTokens` in `CachedTokens`. CPU and Metal copy the matching history into private storage. With CUDA and `-paged-kv`, `SharedKVBytes` counts complete target KV pages mapped directly from the other conversation. Partial pages and mutable decoder state stay private. An edit detaches affected pages before the first write. The retention budget and `SessionBytes` conservatively charge the full mapped size to each conversation, even when physical pages are shared.
 
-A GB10 test with Qwen4-35B-A3B, INT4 weights, FP32 KV and a 4,096-token context reused 1,236 of 1,249 prompt tokens under a different key. The two conversations shared 40 MiB of CUDA pages. The median time to first token across three repeats fell from 677.6 ms on the original engine to 101.4 ms with sharing. The greedy outputs matched.
+On the GB10, Qwen4-35B-A3B with INT4 weights, paged FP32 KV and a 4,096-token context reused 1,236 of 1,249 prompt tokens under a different key. The two conversations shared 40 MiB of CUDA pages. Enabling prefix sharing reduced median time to first token from 697.43 to 105.89 ms across three runs. All four greedy output tokens matched in each pair.
+
+To compare sharing off and on in the same build, run the following serial test. Each round seeds an explicitly marked passage from [bench.txt](testdata/bench.txt) before timing a second question under a fresh key. The task checks the shared token count, raw output IDs and finish reason, and reports mapped CUDA bytes as `shared_kv_bytes`.
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 SESSION_CACHE_MIB=8192 \
+  SHARED_PREFIX=1 PAGED_KV=1 GENERATE=4 RUNS=3
+```
 
 #### Prompt reuse measurements
 
