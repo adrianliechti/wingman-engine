@@ -47,7 +47,7 @@ static cudaError_t wm_launch_projection_muse_fp4(Device *d,const wm_op &op,wm_pa
     wm_projection_pack_fp4<<<dim3((p.width+511)/512,p.batch),128,0,stream>>>(d->packed,(const float *)op.x,w,p);
     if (p.batch==1)
         wm_projection_nvfp4_dot<1><<<p.groups/4,dim3(32,4),0,stream>>>((float *)op.out,d->packed,w,p);
-    else if (p.verify)
+    else if (p.verify || op.decodeRows)
         wm_projection_nvfp4_dot<4><<<dim3(p.groups/4,(p.batch+3)/4),dim3(32,4),0,stream>>>((float *)op.out,d->packed,w,p);
     else if (p.batch<=8)
         wm_projection_dense_nvfp4<1><<<p.groups/64,dim3(32,4),0,stream>>>((float *)op.out,d->packed,w,p);
