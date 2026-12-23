@@ -10,9 +10,10 @@ import (
 // Validate large cached matrices while earlier ones are being uploaded.
 // Only the binding thread converts uncached weights or calls the GPU.
 type mappedWeights struct {
-	opt       graph.WeightOptions
-	remaining []*graph.Buffer
-	pending   map[*graph.Buffer]<-chan *checkpoint.Weight
+	opt         graph.WeightOptions
+	hostExperts bool
+	remaining   []*graph.Buffer
+	pending     map[*graph.Buffer]<-chan *checkpoint.Weight
 }
 
 func prefetchWeights(buffers []*graph.Buffer, opt graph.WeightOptions) *mappedWeights {
@@ -47,7 +48,12 @@ func (r *mappedWeights) load(v *graph.Buffer) (*checkpoint.Weight, []float32, er
 			return w, nil, nil
 		}
 	}
-	return r.opt.Load(v)
+	opt := r.opt
+	if r.hostExperts && v.Expert {
+		// Offloaded source weights may use unaligned file mappings.
+		opt.Mapped = false
+	}
+	return opt.Load(v)
 }
 
 // Failed opens must also join the readers and release unused mappings.

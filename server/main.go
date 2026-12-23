@@ -53,6 +53,7 @@ func main() {
 	imageBits := flag.Int("image-bits", 0, "GPU diffusion weight bits (0 for source, 4 or 8)")
 	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "routed expert bits (4 or 8, 0 inherits -bits)")
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
+	expertMiB := flag.Int64("expert-cache-mib", 0, "GPU MiB for Qwen4 or Gemma 4 routed experts (0 keeps all resident)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	flag.IntVar(&opts.Parallel, "parallel", 1, "maximum active text generations sharing the model")
 	sessionMiB := flag.Int64("session-cache-mib", 0, "extra MiB for idle conversations selected by prompt_cache_key")
@@ -69,6 +70,10 @@ func main() {
 	flag.IntVar(&opts.Context, "context", 0, "context length")
 	sampling := flag.Bool("model-sampling", false, "use model-recommended sampling settings")
 	flag.Parse()
+	if *expertMiB < 0 || *expertMiB > math.MaxInt64>>20 {
+		log.Fatal("invalid -expert-cache-mib")
+	}
+	opts.ExpertCacheBytes = *expertMiB << 20
 	if *sessionMiB < 0 || *sessionMiB > math.MaxInt64>>20 {
 		log.Fatal("invalid -session-cache-mib")
 	}
@@ -95,6 +100,9 @@ func main() {
 	}
 	switch {
 	case errors.Is(err, engine.ErrImageModel):
+		if opts.ExpertCacheBytes > 0 {
+			log.Fatal("-expert-cache-mib requires Qwen4 or Gemma 4 MoE")
+		}
 		if *imageBits != 0 && ((*imageBits != 4 && *imageBits != 8) || opts.Backend == "cpu") {
 			log.Fatal("-image-bits requires 0 for source or 4 or 8 on a GPU")
 		}

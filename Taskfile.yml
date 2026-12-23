@@ -36,6 +36,7 @@ env:
   WM_BITS: '{{.BITS}}'
   WM_EXPERT_BITS: '{{default "0" .EXPERT_BITS}}'
   WM_EXPERT_GROUP_SIZE: '{{default "0" .EXPERT_GROUP_SIZE}}'
+  WM_EXPERT_CACHE_MIB: '{{default "0" .EXPERT_CACHE_MIB}}'
   WM_CONTEXT: '{{default "0" .CONTEXT}}'
   WM_PROMPT: '{{.PROMPT}}'
   WM_LISTEN: '{{.LISTEN}}'
@@ -82,6 +83,9 @@ tasks:
         if [ "$1" = run ] || [ "$1" = decide ]; then
           set -- "$@" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS"
         fi
+        if [ "$1" = run ]; then
+          set -- "$@" -expert-cache-mib "$WM_EXPERT_CACHE_MIB"
+        fi
         env {{.MODEL_ENV}} bin/wingman "$@" -model "$WM_MODEL" -backend "$WM_BACKEND" -bits "$WM_BITS" -context "$WM_CONTEXT" {{.CLI_ARGS}}
 
   server:
@@ -89,7 +93,7 @@ tasks:
     cmds:
       - task: prepare
       - task: gpu-server
-      - env {{.MODEL_ENV}} bin/wingman-server -model "$WM_MODEL" -name "$WM_NAME" -listen "$WM_LISTEN" -backend "$WM_BACKEND" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -kv-bits "$WM_KV_BITS" -context "$WM_CONTEXT" {{.CLI_ARGS}}
+      - env {{.MODEL_ENV}} bin/wingman-server -model "$WM_MODEL" -name "$WM_NAME" -listen "$WM_LISTEN" -backend "$WM_BACKEND" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" -expert-cache-mib "$WM_EXPERT_CACHE_MIB" -kv-bits "$WM_KV_BITS" -context "$WM_CONTEXT" {{.CLI_ARGS}}
 
   demo:
     desc: Offline smoke test with a tiny deterministic checkpoint
@@ -129,7 +133,7 @@ tasks:
     cmds:
       - go test ./...
       - sh testdata/task-paths.sh
-      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch)$' . ./internal/gpu
+      - go test -tags kerneltest -run '^Test(Kernels|NgramReadAhead|AttentionBatch|GPUExpertCache)$' . ./internal/gpu
       - cd server && go test ./...
 
   test-gpu:

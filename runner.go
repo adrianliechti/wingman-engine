@@ -33,7 +33,7 @@ func newGPU(p *graph.Program, o Options) (graph.Executor, error) {
 		WeightOptions: o.weightOptions(), Backend: o.Backend, Context: o.Context, KVBits: o.KVBits,
 		Parallel: o.Parallel,
 		MTP:      o.MTP, DraftTree: o.DraftTree, DraftTokens: o.DraftTokens,
-		GPUSampling: o.GPUSampling, CUDAGraphs: o.CUDAGraphs,
+		GPUSampling: o.GPUSampling, CUDAGraphs: o.CUDAGraphs, ExpertCacheBytes: o.ExpertCacheBytes,
 	})
 }
 

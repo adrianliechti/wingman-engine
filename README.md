@@ -586,6 +586,25 @@ The Go API, CLI, server and benchmark tasks share the [packed weight cache](#sha
 
 We checked 216 [128 × 128 blocks](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json) across the gate, up and down projections of one expert each in layers 0, 19 and 39. Conversion from the original BF16 weights reproduced all 216 scales and all 3,538,944 sampled E4M3 values exactly. This supports direct conversion for those tensors. It cannot establish the full training history. [vLLM’s note on quantization-aware training](https://github.com/vllm-project/vllm/blob/main/recipes/models/Qwen/Qwen4-35B-A3B.yaml#L361-L366) concerns the NVFP4 KV cache.
 
+**Expert offloading on Metal and CUDA.** Set `EXPERT_CACHE_MIB` (`-expert-cache-mib` in the CLI or server, `Options.ExpertCacheBytes` in Go) to cap GPU storage for the routed experts of Qwen4 or Gemma 4 MoE. Zero keeps all weights resident. The budget rounds down to whole layers so every expert can participate in one prompt batch. For Qwen4-35B-A3B the minimum is 480 MiB at INT4, 432 MiB at INT4 with groups of 64, or 864 MiB at INT8. An undersized budget fails at open with the required size. Allow additional space for dense weights, shared experts, KV and workspace.
+
+```sh
+task server BACKEND=cuda EXPERT_CACHE_MIB=4096
+task bench BACKEND=metal EXPERT_CACHE_MIB=1024 PREFILL=128 DECODE=32
+```
+
+The [expert cache](internal/gpu/offload.go) keeps source or packed weights on the host. Large matrices can use file mappings so the OS can reclaim cold pages. Disabling the packed weight cache with `-cache -` requires enough host memory for all packed experts. On unified-memory devices, host pages and GPU allocations both use system RAM.
+
+Each router selects the rows to upload. The GPU keeps recently used experts across requests and reuses the same projections for prefill, decode and Qwen4 MTP. Reading the routing decisions back adds latency and disables CUDA Graph replay while offloading. `Engine.ExpertCacheStats()` reports total routed weight bytes, GPU allocation, cumulative uploaded weight bytes and cache hits and misses. Each distinct expert selected in one layer and batch counts once.
+
+On an NVIDIA GB10, a 4,096 MiB budget cut routed GPU storage by 80% with identical output tokens. These rates are the median of three sequential requests with different cache keys after warmup, including prompt processing and excluding model load. We used Qwen4-35B-A3B INT4, groups of 32, FP32 KV, 4,096 context, an 8 GiB idle session budget, greedy decoding, and disabled MTP and CUDA Graphs. Each request used the same 23-token raw prompt (`Notebook 0. List 100 different cities with the name of their country.\n1. Paris`), reused zero prompt tokens and produced 48 tokens.
+
+| Expert budget | Routed GPU weights | Output tokens/s |
+| --- | ---: | ---: |
+| All resident | 19,200 MiB | 46.47 |
+| 4,096 MiB | 3,840 MiB | 34.55 |
+| 512 MiB | 480 MiB | 21.29 |
+
 **KV precision** is independent of the weights. `KV_BITS=8` and `KV_BITS=4` store signed integer codes with one floating-point scale per 32 channels. Recurrent state and the Qwen and Mistral indexers retain their original precision. Muse and Inkling reuse slots for sliding attention. Estimates below cover KV at 4,096 tokens, including scale overhead.
 
 | Model | FP32 (default) | INT8 | INT4 |
