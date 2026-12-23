@@ -97,6 +97,7 @@ type Chunk struct {
 	Stop                                    string
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
+	BatchedTokens                           int   // decode steps executed together with other sessions
 	CUDAGraphReplays                        int   // launches that reused a captured target decode
 	SessionBytes                            int64 // history bytes when the session cache or parallel generation is enabled
 	DiskReadBytes, DiskWriteBytes           int64 // successfully restored or persisted prompt snapshots
@@ -686,13 +687,25 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				}
 			}()
 		}
+		var batch graph.BatchExecutor
 		if turn != nil {
+			if e.scheduler.batchLimit > 1 && e.draftTokens == 0 && deviceDraw == nil && len(media.spans) == 0 {
+				batch, _ = e.run.(graph.BatchExecutor)
+			}
 			// Rebind before deferred checkpoint, media and cache cleanup,
 			// including when the caller breaks the range or panics.
 			defer turn.resume()
 		}
 		for range budget {
-			if turn != nil {
+			var grouped []float32
+			if batch != nil && len(input) > 0 {
+				grouped, err = turn.resumeDecode(ctx, batch, input)
+				if err != nil {
+					e.resetPrefix()
+					yield(Chunk{}, err)
+					return
+				}
+			} else if turn != nil {
 				turn.resume()
 			}
 			if err := ctx.Err(); err != nil {
@@ -703,6 +716,9 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			switch {
 			case final.OutputTokens == 0:
 				id = draw(scores)
+			case grouped != nil:
+				final.BatchedTokens++
+				id = draw(grouped)
 			case deviceDraw != nil:
 				id, err = deviceDraw(ctx, input[0])
 			case len(verified) > 0:

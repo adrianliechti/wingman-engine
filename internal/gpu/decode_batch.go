@@ -16,7 +16,15 @@ import (
 
 // Reuse the small multi-vector projection kernels. A wider prompt can use
 // different accumulation precision and must not be treated as decode.
-const maxDecodeRows = 8
+const maxDecodeRows = graph.MaxDecodeRows
+
+func (b *Executor) DecodeBatchSize() int {
+	// Staged experts need a readback after each router in ordinary dispatch.
+	if b.group == nil || b.experts != nil {
+		return 1
+	}
+	return min(maxDecodeRows, b.chunk)
+}
 
 type decodeWorkspace struct {
 	limit  int
@@ -136,8 +144,7 @@ func (p *decodePlan) bind(rows []graph.DecodeRow) {
 func (b *Executor) ForwardBatch(ctx context.Context, rows []graph.DecodeRow) (bool, error) {
 	n, vocab := len(rows), len(b.logits)
 	g := b.group
-	// Staged experts need a readback after each router in ordinary dispatch.
-	if g == nil || b.experts != nil || n < 2 || n > min(maxDecodeRows, b.chunk) || b.positions != nil {
+	if n < 2 || n > b.DecodeBatchSize() || b.positions != nil {
 		return false, nil
 	}
 	for i, row := range rows {

@@ -1388,6 +1388,8 @@ The server queues excess requests. A nonempty `prompt_cache_key` serializes turn
 
 The scheduler releases the executor after each output token, including hidden reasoning. A slow reader keeps its active slot while other admitted requests make progress. Cancel unused requests or break out of the Go iterator to release the slot. Closing the engine rejects queued requests and waits for active iterators to return.
 
+On Metal and CUDA, ordinary text generations can decode together. Each submission groups up to eight ready sessions, limited by the backend batch size. Requests join or leave between tokens. The GPU shares projection and expert work while each row keeps its own position, attention and recurrent history. The terminal Go chunk reports `BatchedTokens` for decode steps that actually ran in a group. The first token comes from prefill. CPU generation, speculative decoding, device-side sampling, media requests and expert offloading use individual turns.
+
 Long text prompts yield after one native GPU batch or 128 tokens on CPU. With multiple active requests, CUDA caps its turn at 512 tokens. Set `-prefill-quantum 256` (`Options.PrefillQuantum`) to use a fixed upper bound with `-parallel` greater than one. Smaller values shorten pauses for other readers and can slow down prompt processing. Changing the batch size can affect rounding and token selection. Prompts containing media stay intact to preserve attention across image patches.
 
 ### Paged KV memory
