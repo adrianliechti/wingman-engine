@@ -1392,6 +1392,16 @@ On Metal and CUDA, ordinary text generations can decode together. Each submissio
 
 Long text prompts yield after one native GPU batch or 128 tokens on CPU. With multiple active requests, CUDA caps its turn at 512 tokens. Set `-prefill-quantum 256` (`Options.PrefillQuantum`) to use a fixed upper bound with `-parallel` greater than one. Smaller values shorten pauses for other readers and can slow down prompt processing. Changing the batch size can affect rounding and token selection. Prompts containing media stay intact to preserve attention across image patches.
 
+#### Measure concurrent generation
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 CLIENTS=4 PARALLEL=4 GENERATE=48 RUNS=3
+```
+
+[This benchmark](serving_bench_test.go) releases `CLIENTS` requests together. It first serves them one at a time, then admits up to `PARALLEL` at once. Set `CLIENTS` higher than `PARALLEL` to include queued work. Each client gets the same numbered city-list prompt on every run and a fresh cache key. Each engine warms up with a separate prompt. All runs must match the first serial run’s greedy token IDs and finish reason for each client.
+
+Output tokens/s includes queueing, prefill and decoding through the last completion. `all_first_ms` measures how long it takes for every client to sample its first token. The task reports medians across runs and sums generated tokens and batched decode steps. The first token comes from prefill and is excluded from the step count. Model loading, warmup and HTTP overhead are outside the timing. Use `KV_BITS=8 PAGED_KV=1` to test paged INT8 KV or `PREFILL_QUANTUM=16` to split the parallel prefill turns.
+
 ### Paged KV memory
 
 Use `-paged-kv` (`Options.PagedKV`) in the CLI or server to reserve the context address range and commit physical pages as linear keys, values and predictor history grow. An edit or a new conversation can give back unused suffix pages. Sliding windows, recurrent state, sparse indexes and small buffers keep their ordinary allocations. This option works with FP32, INT8 and INT4 KV and keeps prompt snapshots compatible with unpaged runs.

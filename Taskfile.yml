@@ -194,6 +194,18 @@ tasks:
       - task: gpu-server
       - env {{.MODEL_ENV}} go run ./scripts/bench-agent -backend "$WM_BACKEND" -size "$WM_AGENT_SIZE" -kv-bits "$WM_KV_BITS" {{.CLI_ARGS}}
 
+  bench-serving:
+    desc: Compare serial and concurrent greedy generation on the same requests
+    env:
+      WM_CLIENTS: '{{default "4" .CLIENTS}}'
+      WM_PARALLEL: '{{default "4" .PARALLEL}}'
+      WM_PREFILL_QUANTUM: '{{default "0" .PREFILL_QUANTUM}}'
+      WM_PAGED_KV: '{{default "0" .PAGED_KV}}'
+      WM_GENERATE: '{{default "48" .GENERATE}}'
+      WM_RUNS: '{{default "3" .RUNS}}'
+    cmds:
+      - env {{.MODEL_ENV}} ./scripts/build.sh bench-serving "$WM_BACKEND"
+
   bench-chat:
     desc: Compare growing chat and agent prompts with warm and empty KV caches
     env:

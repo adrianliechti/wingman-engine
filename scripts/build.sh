@@ -69,6 +69,7 @@ esac
 case "$target" in
   cli) exec go build -tags "$tags" -o bin/wingman ./cmd/wingman ;;
   server) cd server; exec go build -tags "$tags" -o ../bin/wingman-server . ;;
+  bench-serving) export WINGMAN_SERVING="$backend"; exec go test -tags "$tags" -count=1 -timeout 60m -run '^TestServingThroughput$' -v . ;;
   bench-spec) export WINGMAN_SPEC="$backend"; exec go test -tags "$tags" -count=1 -timeout 60m -run '^TestSpeculativeThroughput$' -v . ;;
   bench-sampled) export WINGMAN_SAMPLED="$backend"; exec go test -tags "$tags" -count=1 -timeout 3h -run '^TestSampledThroughput$' -v . ;;
   bench)
