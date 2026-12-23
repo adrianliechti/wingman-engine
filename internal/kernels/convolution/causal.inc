@@ -2,7 +2,7 @@
 // separate from the output rows and survives partial prompt chunks.
 WM_KERNEL(wm_convolution_causal) {
     WM_DEVICE float *history=out+p.state;
-    for (uint i=row*WM_LANES+lane;i<p.width;i+=32*WM_LANES) {
+    for (uint i=row*WM_LANES+lane;i<p.width;i+=p.groups*WM_LANES) {
         for (uint t=0;t<p.batch;t++) {
             uint pos=p.position+t;
             float input=x[t*p.xStep+i];

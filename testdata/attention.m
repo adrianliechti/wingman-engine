@@ -539,14 +539,14 @@ static void project_streams(WMMetal *m) {
 // every output and all nine ring entries through irregular chunk ends.
 static void convolution(WMMetal *m) {
     @autoreleasepool {
-        enum { width=131, rows=47, state=width*rows, count=state+9*width };
+        enum { width=1155, rows=47, state=width*rows, count=state+9*width };
         id<MTLBuffer> x=buffer(m,state,true), taps=buffer(m,4*width,true);
         id<MTLBuffer> out=buffer(m,count,true), ref=buffer(m,count,false);
         memcpy(ref.contents,out.contents,out.length);
         wm_op op={.kind=CONVOLUTION_CAUSAL,.groups=32,.x=x,.y=taps,.weight=taps,
                   .params={.width=width,.stride=3,.xStep=width,.outStep=width,.state=state}};
         unsigned flags=m->flags, pos=0;
-        int ids[rows]={0}, batches[]={24,25,25,26,rows};
+        int ids[rows]={0}, batches[]={1,7,23,24,25,25,26,rows,1};
         char error[WM_ERROR_SIZE]={0};
         for (unsigned j=0;j<sizeof(batches)/sizeof(*batches);j++) {
             for (unsigned pass=0;pass<2;pass++) {
@@ -569,9 +569,10 @@ static void convolution(WMMetal *m) {
 
 // Check both destinations. The next mixer consumes the normalized
 // output while later layers still read the updated residual.
-static void inject_norm(WMMetal *m) {
+static void inject_norm(WMMetal *m, unsigned batch) {
     @autoreleasepool {
-        enum { batch=17, width=2048, pitch=width*4, count=pitch*batch };
+        enum { width=2048, pitch=width*4 };
+        unsigned count=pitch*batch;
         id<MTLBuffer> input=buffer(m,batch*width,true), gates=buffer(m,batch*4,true);
         id<MTLBuffer> gain=buffer(m,pitch,true), residual=buffer(m,count,true), copy=buffer(m,count,false);
         id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
@@ -583,7 +584,8 @@ static void inject_norm(WMMetal *m) {
              .params={.width=width,.outStep=pitch,.xStep=pitch,.eps=1e-5f}}
         };
         char error[WM_ERROR_SIZE]={0};
-        int ids[batch]={0};
+        int ids[batch];
+        memset(ids,0,sizeof ids);
         for (int i=0;i<2;i++) {
             if (wm_run(m,ops+i,1,ids,batch,11,NULL,0,error)) {
                 fprintf(stderr,"separate injection and normalization failed %s\n",error);
@@ -704,7 +706,9 @@ int main(void) {
         normalization(m,6656,1);
         convolution(m);
         project_streams(m);
-        inject_norm(m);
+        inject_norm(m,1);
+        inject_norm(m,7);
+        inject_norm(m,17);
         delta_pair(m,false);
         delta_pair(m,true);
         // Aborted model opens release buffers before closing the device

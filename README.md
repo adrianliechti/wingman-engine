@@ -930,6 +930,15 @@ With ordinary decoding and FP32 KV, the M4 Max processed prompts at **5.27–6.6
 
 For context, [ds4 reports](https://github.com/antirez/ds4/blob/dd23541a2df726dae82fbba1cbb4fb233a6e5f02/docs/QWEN4_35B.md#measure-throughput) 2,300 prompt tokens/s and 35.7 decode tokens/s at 8,192 tokens on a Spark, or 40.5 decode tokens/s with MTP. Those are upstream measurements using Q4_K experts and BF16 dense weights. The Wingman runs use the locally packed safetensors checkpoint.
 
+**M4 Max decode update, 23 December 2026.** On the 40-core GPU with 128 GB of unified memory, unrolling BF16 loads, fusing the residual update with RMS normalization during decode and running more convolution channels in parallel improved Qwen4 generation by **34–41%**. We compared both builds twice, reversing their order for the second pair. Each cell shows the two median decode rates in tokens/s.
+
+| Metal, 4-bit weights, FP32 KV, no MTP | 128 | 512 | 2,048 |
+| --- | ---: | ---: | ---: |
+| `d4bde8b` | 59.05 / 61.38 | 57.94 / 60.81 | 55.66 / 54.98 |
+| Updated kernels | 82.08 / 86.56 | 80.11 / 81.26 | 75.15 / 77.60 |
+
+Run `WM_BENCH_HASHES=1 task bench-ds4 LENGTHS=128,512,2048` on Apple silicon. Both builds used a 4,096-token context. All 96 generated token IDs and the first and last logit vectors matched exactly at each length. Prefill varied by up to 6% in either direction between builds.
+
 #### Muse Glimmer
 
 All rows use the INT4 checkpoint, FP32 KV and 1,024-token prompt batches on the Spark. The tree uses the paired INT4 assistant. DFlash-2 throughput varies with the predictability of the continuation. At 16,384 tokens, the first and last greedy token IDs matched across all settings.

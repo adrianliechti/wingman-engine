@@ -860,7 +860,7 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
             [enc setBuffer:(id<MTLBuffer>)op[1].out offset:0 atIndex:6];
             [enc setBuffer:(id<MTLBuffer>)op[2].weight offset:0 atIndex:7];
             consumed = 3;
-        } else if (p.width == 2048 && p.batch >= 8 && !p.verify && !op->decodeRows &&
+        } else if (p.width == 2048 && !p.verify && !op->decodeRows &&
                    m->pipeline[RESIDUAL_STREAMS_INJECT_RMS].maxTotalThreadsPerThreadgroup >= 512) {
             g.kernel = RESIDUAL_STREAMS_INJECT_RMS;
             g.threads = 512;
@@ -892,6 +892,9 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
             g.gx = (p.width + 127) / 128;
             g.gy = tiles;
             g.threads = 128;
+        } else if ((m->flags & WM_ATTN) && p.width > p.groups * 32) {
+            // Short batches can process every channel in parallel.
+            g.gx = p.groups = (p.width + 31) / 32;
         }
         break;
     }

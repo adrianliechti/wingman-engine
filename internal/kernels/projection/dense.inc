@@ -7,6 +7,8 @@ WM_INLINE float wm_dot(WM_DEVICE const uint *w, WM_DEVICE const float *x,
         device const float4 *in4 = reinterpret_cast<device const float4 *>(x);
         device const uint2 *bf = reinterpret_cast<device const uint2 *>(w+base/2);
         float4 sum=0.0f;
+        // Overlap loads on long BF16 rows while keeping the same lane sums.
+        #pragma unroll 8
         for (uint i=tid;i<p.width/4;i+=WM_LANES)
             sum+=in4[i]*wm_bfloat4(bf[i]);
         return dot(sum,float4(1.0f));
