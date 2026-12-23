@@ -16,10 +16,13 @@ type session struct {
 	snapshots, rings   []stateCopy
 	kvRows, draftReady int
 	table              graph.TableSession
+	mediaRows          map[int][]float32
+	positions          buffer
+	presence           deviceBuffer
 }
 
 func (s *session) Bytes() int64 {
-	var n int64
+	n := int64(s.presence.bytes)
 	for _, v := range s.history {
 		n += int64(v.bytes)
 	}
@@ -34,6 +37,10 @@ func (s *session) Bytes() int64 {
 }
 
 func (s *session) Close() {
+	s.presence.release()
+	if s.positions != nil {
+		C.wm_release(s.positions)
+	}
 	for i := range s.history {
 		s.history[i].release()
 	}
@@ -113,8 +120,12 @@ func (b *Executor) NewSession() (graph.Session, error) {
 }
 
 func (b *Executor) BindSession(next graph.Session) {
+	prev := b.positions
 	b.session = next.(*session)
 	for i, v := range b.history {
 		b.bindings[i].bind(v.ptr)
+	}
+	if prev != b.positions {
+		b.bindPositions()
 	}
 }

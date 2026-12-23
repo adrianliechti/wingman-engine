@@ -6,6 +6,8 @@ type session struct {
 	history   map[*graph.Buffer][]float32
 	snapshots map[*graph.Buffer][]float32
 	table     graph.TableSession
+	mediaRows map[int][]float32
+	positions [][3]uint32
 }
 
 func newSession(p *graph.Program) *session {

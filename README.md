@@ -1357,6 +1357,18 @@ Embeddings accept a single input or a batch. Each input can be a string or an ob
 
 Reranking also accepts `instruction`, `return_documents` and `return_embeddings`. Decisions support the keyed JSON format used by the CLI and Wingman's text `input` with a `questions` array of `predicate`, `choice` or `score` questions.
 
+### Concurrent generation
+
+Use `-parallel 2` (`Options.Parallel` in Go) to let two independent text generations take turns on the same CPU, Metal or CUDA executor. The default is one active generation. Each active request needs its own decoder history. The model weights and temporary workspace stay shared.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -parallel 2 -session-cache-mib 1024
+```
+
+The server queues excess requests. A nonempty `prompt_cache_key` serializes turns for that conversation while unrelated keys can proceed. Requests without a key can run together with independent histories. Use distinct keys for agents and reviews that need reliable follow-up cache hits.
+
+The scheduler releases the executor after each output token, including hidden reasoning. A slow reader keeps its active slot while other admitted requests make progress. Cancel unused requests or break out of the Go iterator to release the slot. Closing the engine rejects queued requests and waits for active iterators to return.
+
 ### Prompt reuse
 
 Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.
@@ -1367,7 +1379,7 @@ To switch between coding sessions without replaying each prompt, give the server
 task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-cache-mib 1024
 ```
 
-The budget is **in addition to the active session**. Weights and temporary workspaces are shared. Each session keeps its own decoder history, checkpoints, token IDs and prompt logits. Switching rebinds the buffers on the same device. Requests still run one at a time. The engine discards expired sessions on the next request (default lifetime 30 minutes) and evicts the least recently used idle sessions first. If a session exceeds the budget, switching away discards it. Closing the engine releases all sessions.
+The budget is **in addition to active sessions**. Each session keeps its own decoder history, checkpoints, token IDs and prompt logits. Switching rebinds the buffers on the same device. The engine discards expired sessions on the next request (default lifetime 30 minutes) and evicts the least recently used idle sessions first. If a session exceeds the budget, switching away discards it. Closing the engine releases all sessions.
 
 When sizing the budget, allow for the configured context, KV precision, predictor and any saved sliding windows. With 4,096 tokens of context and FP32 KV on the Spark, a short conversation used about 661 MiB for Qwen4 INT4 with two MTP proposals and 459 MiB for Muse INT4 with DFlash-2 tree decoding. The budget counts allocated buffers and cache keys. Allocator overhead and runtime bookkeeping are separate.
 

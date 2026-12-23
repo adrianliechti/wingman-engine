@@ -14,6 +14,7 @@ type Options struct {
 	graph.WeightOptions
 	Backend         string
 	Context, KVBits int
+	Parallel        int
 	MTP, DraftTree  bool
 	GPUSampling     bool
 	CUDAGraphs      bool

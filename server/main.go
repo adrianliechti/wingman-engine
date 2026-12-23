@@ -54,6 +54,7 @@ func main() {
 	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "routed expert bits (4 or 8, 0 inherits -bits)")
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
+	flag.IntVar(&opts.Parallel, "parallel", 1, "maximum active text generations sharing the model")
 	sessionMiB := flag.Int64("session-cache-mib", 0, "extra MiB for idle conversations selected by prompt_cache_key")
 	diskMiB := flag.Int64("session-disk-mib", 0, "MiB for persistent prompt snapshots (off by default)")
 	flag.StringVar(&opts.SessionCacheDir, "session-cache-dir", "", "private prompt snapshot directory (default WINGMAN_HOME/cache/sessions)")

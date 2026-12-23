@@ -13,13 +13,11 @@ import (
 // Executor keeps the weights and scratch space for one program.
 type Executor struct {
 	*session
-	mediaRows map[int][]float32
-	positions [][3]uint32
-	p         *graph.Program
-	layout    graph.HistoryLayout
-	values    map[*graph.Buffer][]float32
-	weights   map[*graph.Buffer]*checkpoint.Weight
-	rows      [][]float32
+	p       *graph.Program
+	layout  graph.HistoryLayout
+	values  map[*graph.Buffer][]float32
+	weights map[*graph.Buffer]*checkpoint.Weight
+	rows    [][]float32
 }
 
 // New binds a program to the caller's activation buffers and weights.
@@ -44,10 +42,11 @@ func New(p *graph.Program, values map[*graph.Buffer][]float32, weights map[*grap
 }
 
 // BindMedia installs the embeddings and rotary positions for one request.
-// Call the returned function before starting the next request.
+// Call the returned function when this request ends.
 func (b *Executor) BindMedia(rows map[int][]float32, positions [][3]uint32) (func(), error) {
-	b.mediaRows, b.positions = rows, positions
-	return func() { b.mediaRows, b.positions = nil, nil }, nil
+	s := b.session
+	s.mediaRows, s.positions = rows, positions
+	return func() { s.mediaRows, s.positions = nil, nil }, nil
 }
 
 func resizeFloats(x []float32, size int) []float32 {

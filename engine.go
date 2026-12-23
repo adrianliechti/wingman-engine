@@ -1,6 +1,6 @@
 // Package engine runs a local Hugging Face checkpoint. Generate is synchronous,
-// lazy and cancelable. An engine runs one request at a time and can retain
-// independent conversation histories over the same weights and workspace.
+// lazy and cancelable. An engine can schedule independent conversations
+// over the same weights and workspace.
 package engine
 
 import (
@@ -42,6 +42,7 @@ type Options struct {
 	ExpertBits         int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
 	ExpertGroupSize    int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
 	CacheDir           string // packed weights, defaults to WeightsDir(), "-" disables disk caching
+	Parallel           int    // maximum active generations sharing the executor, 0/1 runs serially
 	SessionCacheBytes  int64  // extra memory for idle generation sessions, zero keeps only the active session
 	SessionDiskBytes   int64  // maximum on-disk prompt history, zero disables persistence
 	SessionCacheDir    string // defaults to WINGMAN_HOME/cache/sessions when persistence is enabled
@@ -94,7 +95,7 @@ type Chunk struct {
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
 	CUDAGraphReplays                        int   // launches that reused a captured target decode
-	SessionBytes                            int64 // cost to retain this conversation when the session cache is enabled
+	SessionBytes                            int64 // history bytes when the session cache or parallel generation is enabled
 	DiskReadBytes, DiskWriteBytes           int64 // successfully restored or persisted prompt snapshots
 }
 
@@ -120,6 +121,7 @@ type Engine struct {
 	language      []grammarToken
 	limit         int
 	slot          chan struct{}
+	scheduler     *scheduler
 	run           graph.Executor
 	draftTokens   int
 	draftTree     bool
@@ -129,6 +131,9 @@ type Engine struct {
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.Parallel < 0 {
+		return nil, errors.New("parallel generation count must be non-negative")
+	}
 	if opts.CUDAGraphs && opts.Backend != "cuda" {
 		return nil, errors.New("CUDA graphs require a CUDA backend")
 	}
@@ -160,6 +165,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 	c, err := readConfig(dir)
 	if err != nil {
 		return nil, err
+	}
+	if opts.Parallel > 1 && (c.Jina != "" || c.Type == chatterbox.Architecture || c.Type == whisper.Architecture) {
+		return nil, errors.New("parallel generation requires a text generation model")
 	}
 	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
 		return openJina(dir, c, opts)
@@ -302,6 +310,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 	default:
 		return nil, fmt.Errorf("unknown backend %q", opts.Backend)
 	}
+	if opts.Parallel > 1 {
+		e.scheduler = newScheduler(opts.Parallel, e.run.Session())
+	}
 	return e, nil
 }
 
@@ -343,7 +354,7 @@ func (e *Engine) acquire(ctx context.Context, task string) error {
 	}
 	if e.encoder == nil && e.run == nil && e.speech == nil && e.transcriber == nil {
 		<-e.slot
-		return errors.New("engine closed")
+		return errClosed
 	}
 	return nil
 }
@@ -356,8 +367,11 @@ func (e *Engine) release() {
 // Gemma, Muse, Inkling and Mistral filter private blocks before streaming text.
 func (e *Engine) StreamsThinking() bool { return e.cfg.Q4 != nil }
 
-// Close waits for the current request. Call after leaving a generation iterator.
+// Close waits for active requests. Call after leaving generation iterators.
 func (e *Engine) Close() {
+	if e.scheduler != nil {
+		e.scheduler.shutdown()
+	}
 	e.slot <- struct{}{}
 	defer func() { <-e.slot }()
 	if e.speech != nil {
@@ -375,6 +389,9 @@ func (e *Engine) Close() {
 		e.encoder = nil
 	}
 	if e.run != nil {
+		if e.scheduler != nil {
+			e.scheduler.hot = cachedSession{}
+		}
 		e.sessions.close()
 		e.run.Close()
 		e.run = nil
@@ -521,11 +538,23 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 // special-token removal and filtering of private reasoning.
 func (e *Engine) generate(ctx context.Context, request Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
+		var turn *generation
+		if s := e.scheduler; s != nil {
+			if err := s.admit(ctx, request.Cache.Key); err != nil {
+				yield(Chunk{}, err)
+				return
+			}
+			defer s.leave(request.Cache.Key)
+			turn = &generation{e: e}
+		}
 		if err := e.acquire(ctx, "generate"); err != nil {
 			yield(Chunk{}, err)
 			return
 		}
 		defer e.release()
+		if turn != nil {
+			yield = turn.unlocked(yield)
+		}
 		r := request
 		constraint, err := e.constrain(&r)
 		if err != nil {
@@ -558,6 +587,13 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		if err != nil {
 			yield(Chunk{}, err)
 			return
+		}
+		if turn != nil {
+			if err := turn.start(r.Cache.Key); err != nil {
+				yield(Chunk{}, err)
+				return
+			}
+			defer turn.finish()
 		}
 		e.beginSession(r.Cache.Key, key, mark)
 		defer e.endSession(r.Cache.TTL, mark)
@@ -622,7 +658,15 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				}
 			}()
 		}
+		if turn != nil {
+			// Rebind before deferred checkpoint, media and cache cleanup,
+			// including when the caller breaks the range or panics.
+			defer turn.resume()
+		}
 		for range budget {
+			if turn != nil {
+				turn.resume()
+			}
 			if err := ctx.Err(); err != nil {
 				yield(Chunk{}, err)
 				return
@@ -659,6 +703,10 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			if id < 0 {
 				yield(Chunk{}, errors.New("non-finite logits"))
 				return
+			}
+			if turn != nil {
+				// Release the executor even for invisible reasoning tokens.
+				turn.pause()
 			}
 			if onToken != nil {
 				onToken(id)
@@ -724,11 +772,17 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
 			return
 		}
-		if e.sessions.budget > 0 && mark > 0 {
+		if turn != nil {
+			turn.resume()
+		}
+		if (e.sessions.budget > 0 || turn != nil) && mark > 0 {
 			final.SessionBytes = e.session.bytes(e.run.Session())
 		}
 		if stats != nil {
 			final.CUDAGraphReplays = stats.GraphReplays() - before
+			if turn != nil {
+				final.CUDAGraphReplays -= turn.otherReplays
+			}
 		}
 		yield(final, nil)
 	}

@@ -11,34 +11,42 @@ import (
 	"unsafe"
 )
 
-// BindMedia installs temporary prompt embeddings and rotary positions.
-func (b *Executor) BindMedia(rows map[int][]float32, axes [][3]uint32) (func(), error) {
-	var positions buffer
+func (b *Executor) bindPositions() {
 	// RoPE has no weight. Bind the three-axis positions in that slot for
 	// the duration of this request, including target verification.
-	set := func(ptr buffer, enabled C.uint) {
-		for _, ops := range [][]C.wm_op{b.commands, b.verifyOps, b.draftOps} {
-			for i := range ops {
-				if ops[i].kind == C.ATTENTION_ROPE {
-					ops[i].weight = ptr
-					ops[i].params.mrope = enabled
-				}
+	ptr, enabled := b.ple, C.uint(0)
+	if b.positions != nil {
+		ptr, enabled = b.positions, 1
+	}
+	for _, ops := range [][]C.wm_op{b.commands, b.verifyOps, b.draftOps} {
+		for i := range ops {
+			if ops[i].kind == C.ATTENTION_ROPE {
+				ops[i].weight = ptr
+				ops[i].params.mrope = enabled
 			}
 		}
 	}
+}
+
+// BindMedia installs temporary prompt embeddings and rotary positions.
+func (b *Executor) BindMedia(rows map[int][]float32, axes [][3]uint32) (func(), error) {
+	s := b.session
 	if len(axes) > 0 {
-		positions = C.wm_buffer(b.device, unsafe.Pointer(&axes[0]), C.size_t(12*len(axes)))
-		if positions == nil {
+		s.positions = C.wm_buffer(b.device, unsafe.Pointer(&axes[0]), C.size_t(12*len(axes)))
+		if s.positions == nil {
 			return nil, errors.New("cannot upload Qwen vision positions")
 		}
-		set(positions, 1)
+		b.bindPositions()
 	}
-	b.mediaRows = rows
+	s.mediaRows = rows
 	return func() {
-		b.mediaRows = nil
-		if positions != nil {
-			set(b.ple, 0)
-			C.wm_release(positions)
+		s.mediaRows = nil
+		if s.positions != nil {
+			C.wm_release(s.positions)
+			s.positions = nil
+			if b.session == s {
+				b.bindPositions()
+			}
 		}
 	}, nil
 }

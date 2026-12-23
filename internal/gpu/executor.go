@@ -49,7 +49,6 @@ type Executor struct {
 	*session
 	bindings                 []historyBinding
 	layout                   graph.HistoryLayout
-	mediaRows                map[int][]float32
 	inkling, visionAttention bool
 	draft                    *graph.Draft
 	draftOps, verifyOps      []C.wm_op
@@ -62,6 +61,7 @@ type Executor struct {
 	historyOps, minTail      int
 	logits                   []float32
 	sampleWork               buffer
+	parallel                 bool
 	cudaGraphs               bool
 	graphReplays             int
 	tableSource              graph.Table
@@ -116,6 +116,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 	}
 	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
 	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
+	b.parallel = opt.Parallel > 1
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
 		return nil, err
@@ -243,7 +244,21 @@ func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, 
 			replay = 1
 		}
 		if pick != nil || replay != 0 {
-			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, b.sampleWork, replay, &msg[0])
+			work := b.sampleWork
+			// Only a presence penalty carries sampler state across turns.
+			// Leave the ordinary greedy and temperature scratch shared.
+			if b.parallel && pick != nil && pick.penalty != 0 {
+				if b.presence.ptr == nil {
+					n := C.wm_sampling_bytes(C.size_t(len(b.logits)))
+					ptr := C.wm_buffer(b.device, nil, n)
+					if ptr == nil {
+						return nil, errors.New("cannot allocate GPU sampling history")
+					}
+					b.presence = deviceBuffer{ptr: ptr, bytes: int(n)}
+				}
+				work = b.presence.ptr
+			}
+			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, work, replay, &msg[0])
 			if rc == 1 {
 				b.graphReplays++
 				rc = 0
