@@ -15,6 +15,7 @@ type session struct {
 	history            []historyBuffer
 	snapshots, rings   []stateCopy
 	kvRows, draftReady int
+	sharedRows         int // upper bound on rows overlapping shared physical pages
 	table              graph.TableSession
 }
 
@@ -51,6 +52,7 @@ func (s *session) Close() {
 // change on session switch or KV growth, including draft and verify commands.
 type historyBinding struct {
 	initial, page int
+	shareable     bool
 	refs          []*buffer
 }
 

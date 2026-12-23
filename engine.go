@@ -37,6 +37,7 @@ type Options struct {
 	DraftTree          bool   // verify alternative DFlash-2 branches on CUDA or Metal
 	DraftTokens        int    // maximum speculative tokens per verification, 0 for model default
 	PagedKV            bool   // commit linear KV memory in pages as the prefix grows
+	SharedPrefix       bool   // allow prompt reuse across keys in a trusted engine
 	KVBits             int    // 0/32 for FP32, 8 or 4 for grouped signed integer KV
 	Backend            string // cpu (default), metal or cuda
 	Bits               int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
@@ -94,6 +95,8 @@ type Chunk struct {
 	Stop                                    string
 	InputTokens, OutputTokens, CachedTokens int
 	CacheWriteTokens                        int
+	SharedTokens                            int   // prompt tokens reused from another key, included in CachedTokens
+	SharedKVBytes                           int64 // CUDA pages shared with the source when this request started
 	CUDAGraphReplays                        int   // launches that reused a captured target decode
 	SessionBytes                            int64 // cost to retain this conversation when the session cache is enabled
 	DiskReadBytes, DiskWriteBytes           int64 // successfully restored or persisted prompt snapshots
@@ -108,6 +111,7 @@ var ErrSourceWeights = errors.New("model requires source weights (bits=0)")
 type Engine struct {
 	session
 	sessions      sessionCache
+	sharedPrefix  bool
 	disk          *sessionDisk
 	checkpoints   int
 	interval      int
@@ -138,6 +142,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if opts.SessionCacheBytes < 0 || opts.SessionDiskBytes < 0 {
 		return nil, errors.New("session cache size must be non-negative")
+	}
+	if opts.SharedPrefix && opts.SessionCacheBytes == 0 {
+		return nil, errors.New("shared prefix reuse requires a positive session cache budget")
 	}
 	if opts.SessionCacheDir != "" && opts.SessionDiskBytes == 0 {
 		return nil, errors.New("session cache directory requires a positive session disk budget")
@@ -278,6 +285,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
 	e.sessions.budget = opts.SessionCacheBytes
+	e.sharedPrefix = opts.SharedPrefix
 	e.gpuSampling = opts.GPUSampling
 	e.checkpoints, e.interval = max(1, opts.Checkpoints), opts.CheckpointInterval
 	if opts.SessionDiskBytes > 0 && c.Jina == "" {
@@ -577,6 +585,17 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				shared = len(e.prefix)
 			}
 		}
+		var sharedTokens int
+		var sharedBytes int64
+		if err == nil && e.sharedPrefix && shared < mark {
+			sharedTokens, sharedBytes, err = e.sharePrefix(ctx, ids[:mark])
+			shared = len(e.prefix)
+		}
+		if err == nil {
+			if pages, ok := e.run.(interface{ PrepareKV(int) error }); ok {
+				err = pages.PrepareKV(shared)
+			}
+		}
 		if err != nil {
 			e.resetPrefix()
 			yield(Chunk{}, err)
@@ -595,7 +614,10 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		if r.Cache.Explicit {
 			e.reuseLimit = mark
 		}
-		final := Chunk{InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared, DiskReadBytes: diskRead, Finish: MaxTokens}
+		final := Chunk{
+			InputTokens: len(ids), CachedTokens: shared, CacheWriteTokens: mark - shared,
+			SharedTokens: sharedTokens, SharedKVBytes: sharedBytes, DiskReadBytes: diskRead, Finish: MaxTokens,
+		}
 		stats, _ := e.run.(interface{ GraphReplays() int })
 		var before int
 		if stats != nil {

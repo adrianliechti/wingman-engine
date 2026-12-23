@@ -166,6 +166,11 @@ func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, p
 
 func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool, pick *C.wm_sampling) ([]float32, error) {
 	var msg [C.WM_ERROR_SIZE]C.char
+	if target && pos < b.sharedRows {
+		if err := b.PrepareKV(pos); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.growKV(ctx, pos+len(ids)); err != nil {
 		return nil, err
 	}

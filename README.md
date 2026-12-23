@@ -1406,6 +1406,22 @@ Persistence is off by default. `-session-disk-mib` (`Options.SessionDiskBytes` i
 
 The engine writes the latest complete prompt boundary per key, including the default key, before decoding. A write adds latency and temporarily needs space for a second file during replacement. Matching extensions reuse the snapshot after restart. Changes to the model files, assistant, backend, context, precision, media or prefix prevent a hit. The engine checks file size and checksum and recomputes on damaged or missing snapshots. It prunes expired and least recently used files on open and after writes. Oversized snapshots are skipped. The terminal Go chunk reports `DiskReadBytes` and `DiskWriteBytes` for successful transfers.
 
+#### Sharing prompts across conversations
+
+Keys are isolated by default. On a trusted server use `-shared-prefix` (`Options.SharedPrefix`) with a positive `-session-cache-mib` to reuse a matching prompt from another idle conversation. Enable it only when all clients can share a cache. Hit counts and timing can reveal whether a prompt has appeared before.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B BACKEND=cuda CONTEXT=32768 -- -session-cache-mib 2048 -shared-prefix -paged-kv
+```
+
+Use a different `prompt_cache_key` for each agent. For repeated system instructions and tools, mark the common boundary on each request. Recurrent models such as Qwen4 need a saved boundary at or before the first change. Interval checkpoints also work. Pure attention can branch from matching live text rows. The search checks the exact token IDs, media identity and expiration, stops at the marked prompt, and ignores generated continuations and other keys' disk files. Explicit mode without a marker disables both reads and writes.
+
+The Go terminal chunk includes `SharedTokens` in `CachedTokens`. CPU and Metal copy the matching history into private storage. With CUDA and `-paged-kv`, `SharedKVBytes` counts complete target KV pages mapped directly from the other conversation. Partial pages and mutable decoder state stay private. An edit detaches affected pages before the first write. The retention budget and `SessionBytes` conservatively charge the full mapped size to each conversation, even when physical pages are shared.
+
+A GB10 test with Qwen4-35B-A3B, INT4 weights, FP32 KV and a 4,096-token context reused 1,236 of 1,249 prompt tokens under a different key. The two conversations shared 40 MiB of CUDA pages. The median time to first token across three repeats fell from 677.6 ms on the original engine to 101.4 ms with sharing. The greedy outputs matched.
+
+#### Prompt reuse measurements
+
 Run `task bench-chat` to compare the full token sequence and measure time to first visible text, including any private reasoning first. It tests a follow-up, a simulated tool exchange rendered as text and a retry. Each measurement is a single request on a warm engine. These results use Qwen4 4-bit with ordinary decoding.
 
 | Device | Request | Reused / input tokens | Cached | Empty cache |

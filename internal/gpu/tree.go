@@ -14,6 +14,9 @@ import (
 )
 
 func (b *Executor) VerifyTree(ctx context.Context, token, pos, n int) ([]int, []uint8, []float32, error) {
+	if err := b.PrepareKV(pos); err != nil {
+		return nil, nil, nil, err
+	}
 	mask, err := b.maskedBlock(token, n)
 	if err != nil {
 		return nil, nil, nil, err

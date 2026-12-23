@@ -60,6 +60,7 @@ func main() {
 	flag.IntVar(&opts.Checkpoints, "checkpoints", 1, "prompt boundaries retained per conversation")
 	flag.IntVar(&opts.CheckpointInterval, "checkpoint-interval", 0, "extra checkpoint every N text prompt tokens (requires -checkpoints >= 2)")
 	flag.BoolVar(&opts.MTP, "mtp", false, "enable the built-in Qwen4, Mistral 5 or Inkling predictor")
+	flag.BoolVar(&opts.SharedPrefix, "shared-prefix", false, "reuse prompt prefixes across trusted keys (requires -session-cache-mib)")
 	flag.BoolVar(&opts.PagedKV, "paged-kv", false, "allocate linear KV memory in pages as the prompt grows")
 	flag.BoolVar(&opts.GPUSampling, "gpu-sampling", false, "sample decode tokens on CUDA or Metal")
 	flag.BoolVar(&opts.CUDAGraphs, "cuda-graphs", false, "capture and replay single-token target decoding on CUDA")
