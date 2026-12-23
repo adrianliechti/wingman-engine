@@ -110,12 +110,16 @@ func (a *DraftConfig) attach(p *graph.Program, s *checkpoint.Snapshot, limit int
 			l.slots = min(limit, a.Window+MaxBatch+a.Block)
 		}
 		l.keys, l.values = alloc(l.slots*kv), alloc(l.slots*kv)
+		if l.window == 0 {
+			l.keys.KVRows, l.values.KVRows = limit, limit
+		}
 		layers[i] = l
 		mix(i, pre)
 		inject(l, mixed, pre+"self_attn.", "_ctx")
 	}
 	mix(a.Layers, "markov_head.")
 	history := alloc(limit * h)
+	history.KVRows = limit
 	op("tap", history, mixed, nil, nil, 1, h, h, 0)
 
 	target := p.Steps

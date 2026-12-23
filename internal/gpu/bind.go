@@ -210,10 +210,19 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 			return errors.New("batched activation exceeds GPU addressing limit")
 		}
 		size *= 4
-		if Backend == "metal" && v.KVRows > kvPageRows {
-			if v.KVRows != opt.Context || size%v.KVRows != 0 || !p.IsHistory(v, step[v]) {
-				return errors.New("invalid linear KV layout")
+		if v.KVRows > 0 && (v.KVRows != opt.Context || size%v.KVRows != 0 || !p.IsHistory(v, step[v])) {
+			return errors.New("invalid linear KV layout")
+		}
+		if b.pageSize > 0 {
+			if v.KVRows > 0 && size > b.pageSize {
+				ptr, err := b.bindPages(size, opt.Context)
+				if err != nil {
+					return err
+				}
+				bound[v] = deviceWeight{ptr: ptr, elements: C.uint(v.N)}
+				continue
 			}
+		} else if Backend == "metal" && v.KVRows > kvPageRows {
 			b.kvRows, b.kvLimit = kvPageRows, v.KVRows
 			rowBytes := size / v.KVRows
 			b.kv = append(b.kv, kvStorage{slot: len(b.history), rowBytes: rowBytes})

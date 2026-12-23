@@ -1357,6 +1357,21 @@ Embeddings accept a single input or a batch. Each input can be a string or an ob
 
 Reranking also accepts `instruction`, `return_documents` and `return_embeddings`. Decisions support the keyed JSON format used by the CLI and Wingman's text `input` with a `questions` array of `predicate`, `choice` or `score` questions.
 
+### Paged KV memory
+
+Use `-paged-kv` (`Options.PagedKV`) in the CLI or server to reserve the context address range and commit physical pages as linear keys, values and predictor history grow. An edit or a new conversation can give back unused suffix pages. Sliding windows, recurrent state, sparse indexes and small buffers keep their ordinary allocations. This option works with FP32, INT8 and INT4 KV and keeps prompt snapshots compatible with unpaged runs.
+
+CPU on Linux and macOS uses demand-paged anonymous memory. Metal binds no-copy views of the live pages. CUDA requires virtual memory management support and maps device allocations at the GPU's minimum granularity. On the GB10 that is 2 MiB per page. Each paged GPU buffer initially holds one page. Attention kernels still see contiguous rows.
+
+On the GB10, we ran Qwen4-35B-A3B with INT4 weights, expert groups of 32, a 32,768-token context, one checkpoint and no MTP. The raw prompt was `Notebook 0. List 100 different cities with the name of their country.\n1. Paris`, with a newline before `1.`. It encoded to 23 tokens. All 12 greedy output tokens matched the ordinary allocation at each precision.
+
+| KV precision | Ordinary session | Paged session |
+| --- | ---: | ---: |
+| FP32 | 1,544.15 MiB | 304.15 MiB |
+| INT8 | 624.15 MiB | 304.15 MiB |
+
+These are the retention costs reported by `Chunk.SessionBytes` with the session cache enabled. Model weights, workspaces and allocator overhead are separate.
+
 ### Prompt reuse
 
 Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.

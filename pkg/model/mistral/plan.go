@@ -199,6 +199,7 @@ func (m *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 	attention := func(a string, predictor bool) {
 		d := c.Dim
 		keys, values := alloc(d*limit), alloc(d*limit)
+		keys.KVRows, values.KVRows = limit, limit
 		p.KVBytesPerToken += int64(8 * d)
 		op("project", keys, x, nil, get(a+"wk.weight", false, d, h), d, h, d, 0)
 		op("project", values, x, nil, get(a+"wv.weight", false, d, h), d, h, d, 0)
@@ -206,6 +207,7 @@ func (m *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 		var indexKeys *graph.Buffer
 		if selected != nil {
 			indexKeys = alloc(limit * idx.Dim)
+			indexKeys.KVRows = limit
 			p.KVBytesPerToken += int64(4 * idx.Dim)
 			project(rawKey, x, pre+"wk", idx.Dim, h)
 			layerNorm(indexKeys, rawKey, pre+"k_norm", idx.Dim, idx.Dim)
@@ -308,6 +310,7 @@ func (m *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 		// Unlike the target residual, the predictor consumes a single
 		// normalized hidden vector per preceding token.
 		history = alloc(h * limit)
+		history.KVRows = limit
 		op("tap", history, x, nil, nil, 1, h, h, 0)
 		p.Output = len(p.Steps)
 	}

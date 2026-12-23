@@ -206,16 +206,21 @@ int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t by
 
 // The Go owner retains the mapping until after this buffer is released.
 // The OS rounds each mmap to whole pages as required by Metal.
-void *wm_mapped(void *device, void *page, size_t bytes) {
+void *wm_view(void *device, void *page, size_t bytes) {
     @autoreleasepool {
         WMMetal *m = device;
         size_t align = (size_t)getpagesize();
         size_t size = (bytes + align - 1) / align * align;
         id<MTLBuffer> buf = [m->device newBufferWithBytesNoCopy:page length:size
             options:MTLResourceStorageModeShared deallocator:nil];
-        wm_prefetch_weight(m, buf);
         return buf;
     }
+}
+
+void *wm_mapped(void *device, void *page, size_t bytes) {
+    id<MTLBuffer> buf = wm_view(device, page, bytes);
+    wm_prefetch_weight(device, buf);
+    return buf;
 }
 
 void wm_release(void *buffer) { [(id<MTLBuffer>)buffer release]; }

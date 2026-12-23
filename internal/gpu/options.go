@@ -15,6 +15,7 @@ type Options struct {
 	Backend         string
 	Context, KVBits int
 	MTP, DraftTree  bool
+	PagedKV         bool
 	GPUSampling     bool
 	CUDAGraphs      bool
 	DraftTokens     int

@@ -4,7 +4,7 @@ package gpu
 
 /*
 #cgo darwin,!kerneltest LDFLAGS: -framework Metal -framework MetalPerformanceShaders -framework Foundation
-#cgo linux,cuda,!kerneltest LDFLAGS: ${SRCDIR}/../../.cache/libwingman_cuda.a -lcudart_static -lstdc++ -ldl -lpthread -lrt
+#cgo linux,cuda,!kerneltest LDFLAGS: ${SRCDIR}/../../.cache/libwingman_cuda.a -lcudart_static -lcuda -lstdc++ -ldl -lpthread -lrt
 #include <stdlib.h>
 #include "gpu.h"
 */
@@ -57,7 +57,7 @@ type Executor struct {
 	device                   buffer
 	buffers                  []buffer
 	kv                       []kvStorage
-	kvLimit                  int
+	kvLimit, pageSize        int
 	commands                 []C.wm_op
 	historyOps, minTail      int
 	logits                   []float32
@@ -116,6 +116,13 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 	}
 	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
 	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
+	if opt.PagedKV {
+		b.pageSize = kvGranularity()
+		if b.pageSize <= 0 {
+			b.Close()
+			return nil, errors.New("paged KV requires virtual memory support on this device")
+		}
+	}
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
 		return nil, err

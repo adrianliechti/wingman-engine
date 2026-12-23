@@ -25,6 +25,9 @@ func (b *Executor) growKV(ctx context.Context, end int) error {
 	if end > b.kvLimit {
 		return fmt.Errorf("KV position %d exceeds context %d", end, b.kvLimit)
 	}
+	if b.pageSize > 0 {
+		return b.resizePages(end, false)
+	}
 	rows := min(b.kvLimit, (max(end, b.kvRows+b.kvRows/2)+kvPageRows-1)/kvPageRows*kvPageRows)
 	for _, v := range b.kv {
 		old := b.history[v.slot].ptr
@@ -36,7 +39,7 @@ func (b *Executor) growKV(ctx context.Context, end int) error {
 			C.wm_release(next)
 			return errors.New("cannot copy KV history on GPU")
 		}
-		b.history[v.slot] = deviceBuffer{ptr: next, bytes: rows * v.rowBytes}
+		b.history[v.slot].deviceBuffer = deviceBuffer{ptr: next, bytes: rows * v.rowBytes}
 		b.bindings[v.slot].bind(next)
 		C.wm_release(old)
 	}

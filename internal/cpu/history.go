@@ -32,6 +32,7 @@ func (b *Executor) SaveHistory(ctx context.Context, dst io.Writer, tokens int, f
 }
 
 func (b *Executor) LoadHistory(ctx context.Context, src io.Reader, ids []int, full bool) error {
+	b.growKV(len(ids))
 	if err := b.layout.Transfer(ctx, len(ids), full, src, nil, b.moveHistory); err != nil {
 		return err
 	}

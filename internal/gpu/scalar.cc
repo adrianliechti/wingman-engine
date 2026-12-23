@@ -32,6 +32,7 @@ int wm_transfer(void *, void *buffer, size_t offset, void *host, size_t bytes, i
 }
 
 void *wm_mapped(void *, void *, size_t) { return nullptr; }
+void *wm_view(void *, void *page, size_t) { return page; }
 
 unsigned int wm_prompt_pitch(void *, const wm_op *, int) { return 0; }
 unsigned int wm_fused_prompt_limit(void *, const wm_op *, int) { return 0; }
