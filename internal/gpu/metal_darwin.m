@@ -389,10 +389,10 @@ static bool wm_encode_selector(WMMetal *m, id<MTLComputeCommandEncoder> enc, con
         threads = 256;
     }
     [enc setComputePipelineState:m->pipeline[kernel]];
-    [enc setBuffer:(id<MTLBuffer>)op->out offset:0 atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)op->x offset:0 atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)op->y offset:0 atIndex:2];
-    [enc setBuffer:(id<MTLBuffer>)(tokens ? op->weight : op->x) offset:0 atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)op->out offset:op->offset[0]*sizeof(float) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)op->x offset:op->offset[1]*sizeof(float) atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)op->y offset:op->offset[2]*sizeof(float) atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)(tokens ? op->weight : op->x) offset:op->offset[tokens ? 3 : 1]*sizeof(float) atIndex:3];
     [enc setBytes:&p length:sizeof p atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(gx, p.batch, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     if (m->profile) m->stats.dispatches++;
@@ -448,7 +448,7 @@ static bool wm_image_mm(WMMetal *m, id<MTLCommandBuffer> cb, id<MTLComputeComman
 typedef struct {
     unsigned int kernel, gx, gy, gz, threads;
     void *out, *x, *y, *weight;
-    size_t xOffset, outOffset;
+    size_t xOffset, outOffset, yOffset, weightOffset;
 } WMGrid;
 
 static WMGrid wm_grid(const wm_op *op, wm_params p) {
@@ -460,7 +460,11 @@ static WMGrid wm_grid(const wm_op *op, wm_params p) {
                     .out = op->out,
                     .x = op->x,
                     .y = op->y,
-                    .weight = op->weight};
+                    .weight = op->weight,
+                    .outOffset = op->offset[0]*sizeof(float),
+                    .xOffset = op->offset[1]*sizeof(float),
+                    .yOffset = op->offset[2]*sizeof(float),
+                    .weightOffset = op->offset[3]*sizeof(float)};
 }
 
 static void wm_encode(WMMetal *m, id<MTLComputeCommandEncoder> enc, WMGrid g, wm_params p) {
@@ -468,8 +472,8 @@ static void wm_encode(WMMetal *m, id<MTLComputeCommandEncoder> enc, WMGrid g, wm
     [enc setComputePipelineState:m->pipeline[g.kernel]];
     [enc setBuffer:(id<MTLBuffer>)g.out offset:g.outOffset atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)g.x offset:g.xOffset atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)g.y offset:0 atIndex:2];
-    [enc setBuffer:(id<MTLBuffer>)g.weight offset:0 atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)g.y offset:g.yOffset atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)g.weight offset:g.weightOffset atIndex:3];
     [enc setBytes:&p length:sizeof p atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(g.gx, g.gy, g.gz) threadsPerThreadgroup:MTLSizeMake(g.threads, 1, 1)];
 }
@@ -485,12 +489,15 @@ static void wm_encode_blocks(WMMetal *m, id<MTLComputeCommandEncoder> enc, const
     rank.gy = 1;
     rank.out = select->x;
     rank.x = select->out;
+    rank.outOffset = select->offset[1]*sizeof(float);
+    rank.xOffset = select->offset[0]*sizeof(float);
     wm_encode(m, enc, rank, sel);
 
     unsigned int pitch = MIN(p.outStep, p.groups * WM_QWEN_COMPACT);
     bool decode = p.batch < 8;
     WMGrid score = wm_grid(op, p);
     score.weight = select->x;
+    score.weightOffset = rank.outOffset;
     p.wStep = sel.xStep;
     p.outStep = pitch;
     if (decode) {
@@ -511,6 +518,7 @@ static void wm_encode_blocks(WMMetal *m, id<MTLComputeCommandEncoder> enc, const
     q.wStep = op->params.wStep;
     norm.kernel = ATTENTION_SOFTMAX_BLOCKS;
     norm.weight = op->weight;
+    norm.weightOffset = op->offset[3]*sizeof(float);
     wm_encode(m, enc, norm, q);
 
     wm_params v = wm_batch(op + 2, p.position, p.batch);
@@ -520,6 +528,7 @@ static void wm_encode_blocks(WMMetal *m, id<MTLComputeCommandEncoder> enc, const
     v.wStep = decode ? sel.outStep : sel.xStep;
     mix.kernel = decode ? ATTENTION_MIX_DECODE_GQA : ATTENTION_MIX_BLOCKS;
     mix.weight = decode ? select->out : select->x;
+    mix.weightOffset = decode ? rank.xOffset : rank.outOffset;
     mix.gx /= decode ? 32 : 1024;
     wm_encode(m, enc, mix, v);
 }
@@ -624,6 +633,7 @@ static void wm_mix_grid(WMGrid *g, const wm_op *op, int j, wm_params *p) {
             p->indexed = WM_BLOCK_MASK;
             p->wStep = op[-2].params.wStep;
             g->weight = op[-2].weight;
+            g->weightOffset = op[-2].offset[3]*sizeof(float);
         }
     } else if (!p->verify && !p->bidirectional && p->width % 128 == 0 && p->batch >= 8) {
         g->kernel = ATTENTION_MIX_VALUES;
@@ -753,7 +763,7 @@ static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, co
         g.gx /= 16;
         g.gy = 1;
         if (m->profile) m->stats.tiled++;
-    } else if (m->pipeline[PROJECTION_DENSE_MM] && p.batch >= 8 && p.width % 32 == 0 && p.groups % 32 == 0 &&
+    } else if (!op->decodeRows && m->pipeline[PROJECTION_DENSE_MM] && p.batch >= 8 && p.width % 32 == 0 && p.groups % 32 == 0 &&
                p.xStep % 4 == 0) {
         bool half = p.batch >= 48 && !p.verify && (!p.kvBits || p.kvBits == 32) && p.groups % 64 == 0 &&
                     p.groups >= 512 && (p.format == WM_NVFP4 || p.format == WM_FRACTIONAL);
@@ -776,7 +786,7 @@ static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, co
                m->pipeline[PROJECTION_WIDE_BF16].maxTotalThreadsPerThreadgroup >= 128) {
         g.kernel = PROJECTION_WIDE_BF16;
         g.threads = 128;
-    } else if ((m->flags & WM_MULTIROW) && p.batch < 8 && p.groups % 4 == 0 &&
+    } else if ((m->flags & WM_MULTIROW) && (p.batch < 8 || op->decodeRows) && p.groups % 4 == 0 &&
                (p.format == 4 || p.format == WM_FRACTIONAL || (p.format == WM_NVFP4 && p.width % 16 == 0))) {
         g.kernel = PROJECTION_DENSE_4;
         g.gx /= 4;
@@ -821,12 +831,12 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
         if (tree) g.kernel = ATTENTION_TREE_ROPE;
         break;
     case EXPERTS_PROJECT_IN:
-        if (m->grouped && p.batch >= 8 && remaining >= 2 && op[1].kind == EXPERTS_PROJECT_OUT &&
+        if (!op->decodeRows && m->grouped && p.batch >= 8 && remaining >= 2 && op[1].kind == EXPERTS_PROJECT_OUT &&
             op[1].params.format == p.format &&
             (p.format == 1 || p.format == 4 || p.format == 8 || p.format == WM_MXFP4) &&
             wm_grouped_experts(m, enc, op, p.position, p.batch))
             return 2;
-        if ((m->flags & WM_MULTIROW) && p.batch < 8 && (p.format == 4 || p.format == WM_FRACTIONAL) &&
+        if ((m->flags & WM_MULTIROW) && (p.batch < 8 || op->decodeRows) && (p.format == 4 || p.format == WM_FRACTIONAL) &&
             p.stride % 2 == 0) {
             g.kernel = EXPERTS_PROJECT_IN4;
             g.gx /= 2;
@@ -958,7 +968,7 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
         for (int j = 0; j < count;) {
             const wm_op *op = ops+j;
             if (op->output && !logits) break;
-            if ((unsigned int)(pos+n) <= op->minPosition) {
+            if (wm_skip(op,pos,n)) {
                 j++;
                 continue;
             }

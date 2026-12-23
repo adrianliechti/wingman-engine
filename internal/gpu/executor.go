@@ -60,6 +60,7 @@ type Executor struct {
 	commands                 []C.wm_op
 	historyOps, minTail      int
 	logits                   []float32
+	group                    *decodeWorkspace
 	sampleWork               buffer
 	parallel                 bool
 	cudaGraphs               bool
@@ -121,6 +122,10 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		b.Close()
 		return nil, err
 	}
+	if (c.Type == "qwen4_moe" || c.Type == "gemma4") && len(b.logits) == c.Vocab {
+		b.group = &decodeWorkspace{limit: opt.Context}
+		b.session.owner = b.group
+	}
 	if opt.GPUSampling {
 		b.sampleWork = C.wm_buffer(device, nil, C.wm_sampling_bytes(C.size_t(len(b.logits))))
 		if b.sampleWork == nil {
@@ -133,6 +138,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 }
 
 func (b *Executor) Close() {
+	b.group = nil
 	if b.tableSource != nil {
 		b.tableSource.Close()
 	}
