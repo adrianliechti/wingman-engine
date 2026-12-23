@@ -66,6 +66,8 @@ type Executor struct {
 	graphReplays             int
 	tableSource              graph.Table
 	mapped                   []*checkpoint.Weight
+	experts                  *expertCache
+	expertStats              *ExpertCounters
 	ple                      buffer
 	lexical                  []float32
 	tokens                   []C.int
@@ -115,6 +117,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		return nil, err
 	}
 	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b.expertStats = &ExpertCounters{}
 	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
@@ -143,6 +146,7 @@ func (b *Executor) Close() {
 	for _, w := range b.mapped {
 		w.Close()
 	}
+	b.experts = nil
 }
 
 // GraphReplays counts reuses of an existing single-token CUDA graph.
@@ -242,13 +246,17 @@ func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, 
 		if b.cudaGraphs && prompt && len(ids) == 1 && out != nil && len(b.mediaRows) == 0 && len(ops) == len(b.commands) {
 			replay = 1
 		}
-		if pick != nil || replay != 0 {
+		var stageErr error
+		if b.experts != nil {
+			ops, stageErr = b.stageExperts(ctx, ops, pos+i, n, target, &msg[0])
+		}
+		if stageErr == nil && (pick != nil || replay != 0) {
 			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, b.sampleWork, replay, &msg[0])
 			if rc == 1 {
 				b.graphReplays++
 				rc = 0
 			}
-		} else {
+		} else if stageErr == nil {
 			rc = C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
 		}
 		// Join even on cancellation or a GPU error. The next request
@@ -265,6 +273,9 @@ func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, 
 			if err != nil {
 				return nil, err
 			}
+		}
+		if stageErr != nil {
+			return nil, stageErr
 		}
 		if rc != 0 {
 			return nil, errors.New(C.GoString(&msg[0]))

@@ -117,6 +117,10 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 		}
 	}
 	b.tokens = make([]C.int, batch)
+	offload, err := b.bindExperts(p, opt, batch)
+	if err != nil {
+		return err
+	}
 	step := p.Pitches()
 	b.historyOps, b.minTail = p.PrefillPrefix(step)
 	views := p.RecurrentViews(batch)
@@ -150,6 +154,7 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 	}
 	var upload []byte
 	weights := prefetchWeights(p.Buffers, opt.WeightOptions)
+	weights.hostExperts = b.experts != nil
 	defer weights.close()
 	bound := map[*graph.Buffer]deviceWeight{}
 	formats := map[string]int{"BF16": 1, "F16": 2, checkpoint.FractionalType: C.WM_FRACTIONAL, checkpoint.MXFP4Type: C.WM_MXFP4, checkpoint.NVFP4Type: C.WM_NVFP4, checkpoint.ExpertNVFP4Type: C.WM_EXPERT_NVFP4, checkpoint.MXFP8Type: C.WM_MXFP8}
@@ -255,6 +260,18 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 				}
 				if w.Q4Group64 {
 					q4Group64 = 1
+				}
+				if v.Expert {
+					b.expertStats.stats.WeightBytes += int64(size)
+					if matrix := offload[v]; matrix != nil {
+						matrix.host = w
+						if mapped != nil {
+							b.mapped = append(b.mapped, mapped)
+						}
+						bound[v] = deviceWeight{ptr: matrix.device, format: C.uint(format), elements: C.uint(v.N), q4Group64: q4Group64}
+						continue
+					}
+					b.expertStats.stats.DeviceBytes += int64(size)
 				}
 			}
 		}

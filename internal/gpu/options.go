@@ -12,12 +12,13 @@ import (
 // Options describes the device, precision and speculative decoding settings.
 type Options struct {
 	graph.WeightOptions
-	Backend         string
-	Context, KVBits int
-	MTP, DraftTree  bool
-	GPUSampling     bool
-	CUDAGraphs      bool
-	DraftTokens     int
+	Backend          string
+	Context, KVBits  int
+	MTP, DraftTree   bool
+	GPUSampling      bool
+	CUDAGraphs       bool
+	DraftTokens      int
+	ExpertCacheBytes int64
 }
 
 // ConfiguredBatch checks an optional prompt batch override against the device limit.
