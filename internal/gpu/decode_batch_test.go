@@ -3,8 +3,11 @@
 package gpu
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -22,7 +25,7 @@ func TestGPUDecodeBatch(t *testing.T) {
 		t.Skip("run task test-gpu")
 	}
 	const limit = 128
-	run := func(t *testing.T, p *graph.Program, err error, bits, kv, limit int) {
+	run := func(t *testing.T, p *graph.Program, err error, bits, kv, limit int, restore ...int) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
@@ -38,7 +41,7 @@ func TestGPUDecodeBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer r.Close()
-		checkBatch(t, r.(*Executor))
+		checkBatch(t, r.(*Executor), restore)
 	}
 	cfg, q, snap := qwenFixture(t, testmodel.MTP)
 	for _, tc := range []struct {
@@ -59,6 +62,13 @@ func TestGPUDecodeBatch(t *testing.T) {
 			run(t, p, err, tc.bits, tc.kv, limit)
 		})
 	}
+	t.Run("qwen-compact", func(t *testing.T) {
+		c, m, s := qwenFixture(t, testmodel.Compact)
+		c.PromptBatch = maxDecodeRows
+		p, err := m.Plan(c, s, c.MaxLen)
+		// Mix dense and compact attention, then grow KV in a cached plan.
+		run(t, p, err, 4, 32, c.MaxLen, 0, 2046, 2047, 2050, 2051, 2052, 4094, 4096)
+	})
 	t.Run("gemma", func(t *testing.T) {
 		raw, s := fixture(t, func(dir string) error { return testmodel.Gemma(dir, true, false) })
 		c, g, err := gemma.Parse(raw)
@@ -96,12 +106,21 @@ func TestGPUDecodeBatch(t *testing.T) {
 	})
 }
 
-func checkBatch(t *testing.T, b *Executor) {
+func checkBatch(t *testing.T, b *Executor, pos []int) {
 	t.Helper()
 	ctx := context.Background()
 	original := b.Session()
 	var grouped, serial [maxDecodeRows]graph.Session
-	pos := []int{0, 2, 3, 6, 8, 15, 16, 67}
+	var seed []byte
+	if len(pos) == 0 {
+		pos = []int{0, 2, 3, 6, 8, 15, 16, 67}
+	} else {
+		// Restore deterministic histories without prefilling 16 long prompts.
+		seed = make([]byte, b.HistoryBytes(slices.Max(pos), true))
+		for i := range len(seed) / 4 {
+			binary.LittleEndian.PutUint32(seed[4*i:], math.Float32bits(float32(i%199-99)/256))
+		}
+	}
 	for i, start := range pos {
 		ids := make([]int, start)
 		for j := range ids {
@@ -115,7 +134,11 @@ func checkBatch(t *testing.T, b *Executor) {
 			defer s.Close()
 			*state = s
 			b.BindSession(s)
-			if start > 0 {
+			if seed != nil {
+				if err := b.LoadHistory(ctx, bytes.NewReader(seed), ids, true); err != nil {
+					t.Fatal(err)
+				}
+			} else if start > 0 {
 				if _, err := b.Forward(ctx, ids, 0); err != nil {
 					t.Fatal(err)
 				}
