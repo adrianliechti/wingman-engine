@@ -133,6 +133,10 @@ void wm_close(void *device) {
 }
 void wm_release(void *buffer) { cudaFree(buffer); }
 
+int wm_kv_sync(void *device) {
+    return cudaStreamSynchronize(((Device *)device)->stream) == cudaSuccess ? 0 : -1;
+}
+
 size_t wm_image_budget(void *) {
     size_t available=0,total=0;
     return cudaMemGetInfo(&available,&total)==cudaSuccess ? available*3/4 : 0;

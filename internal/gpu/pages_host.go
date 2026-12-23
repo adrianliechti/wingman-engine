@@ -6,6 +6,7 @@ package gpu
 import "C"
 
 import (
+	"context"
 	"errors"
 	"unsafe"
 
@@ -42,3 +43,8 @@ func (m *pageMapping) close(v deviceBuffer) {
 	}
 	m.Close()
 }
+
+// Host and Metal prefixes use direct copies into independent mappings.
+func (b *Executor) mapPrefix(context.Context, *session, int) (int64, error) { return 0, nil }
+func (b *Executor) PrepareKV(int) error                                     { return nil }
+func (b *Executor) syncPrefix() error                                       { return nil }

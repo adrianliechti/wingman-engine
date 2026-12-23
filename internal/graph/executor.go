@@ -37,6 +37,9 @@ type Executor interface {
 	Session() Session
 	NewSession() (Session, error)
 	BindSession(Session)
+	// CopyPrefix installs the target history of an idle session. The return
+	// value counts immutable bytes physically shared with the source.
+	CopyPrefix(ctx context.Context, src PrefixSource) (int64, error)
 
 	// Forward overwrites the cache from pos and returns the last token's raw projection.
 	Forward(ctx context.Context, ids []int, pos int) ([]float32, error)

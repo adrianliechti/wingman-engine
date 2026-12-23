@@ -188,6 +188,8 @@ void *wm_mapped(void *device, void *page, size_t bytes);
 void *wm_view(void *device, void *page, size_t bytes);
 size_t wm_kv_granularity(void);
 void *wm_kv_reserve(size_t bytes);
+int wm_kv_alias(void *base, void *src, size_t bytes, size_t page);
+int wm_kv_sync(void *device);
 size_t wm_kv_resize(void *base, size_t old, size_t next, size_t page);
 void wm_kv_release(void *base, size_t bytes, size_t capacity, size_t page);
 void wm_release(void *buffer);

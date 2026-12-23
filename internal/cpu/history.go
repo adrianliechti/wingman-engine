@@ -41,3 +41,23 @@ func (b *Executor) LoadHistory(ctx context.Context, src io.Reader, ids []int, fu
 	}
 	return nil
 }
+
+func (b *Executor) CopyPrefix(ctx context.Context, p graph.PrefixSource) (int64, error) {
+	from := p.Session.(*session)
+	b.growKV(len(p.Tokens))
+	err := b.layout.CopyPrefix(ctx, p, func(r graph.HistoryRegion, offset, words int, saved bool) error {
+		src, first := from.history[r.Buffer], offset
+		if saved {
+			src, first = from.snapshots[r.Buffer], offset-r.Offset
+		}
+		if len(src) < first+words {
+			return io.ErrUnexpectedEOF
+		}
+		copy(b.history[r.Buffer][offset:], src[first:first+words])
+		return nil
+	})
+	if err == nil && b.table != nil {
+		b.table.Resume(p.Tokens)
+	}
+	return 0, err
+}

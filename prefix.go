@@ -43,10 +43,7 @@ func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	shared := 0
-	for shared < min(len(ids), len(e.prefix)) && ids[shared] == e.prefix[shared] {
-		shared++
-	}
+	shared := commonTokens(ids, e.prefix)
 	if e.reuseLimit > 0 {
 		shared = min(shared, e.reuseLimit)
 	}
@@ -68,7 +65,7 @@ func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	if shared == len(ids) && shared != e.savedAt {
 		shared--
 	}
-	recurrent := e.cfg.Ink != nil || e.cfg.Q4 != nil || e.cfg.M5 != nil
+	recurrent := e.recurrent()
 	if e.checkpoints > 1 && (shared < e.rewindFloor || recurrent && shared != len(e.prefix)) {
 		shared = 0
 		if len(e.points) > 0 {

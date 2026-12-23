@@ -10,7 +10,8 @@ import (
 
 type historyBuffer struct {
 	deviceBuffer
-	pages *pageMapping
+	pages  *pageMapping
+	shared int // complete CUDA pages in the immutable prefix, in bytes
 }
 
 func (h *historyBuffer) release() {
@@ -32,7 +33,7 @@ func (h historyBinding) allocatePages(device buffer) (historyBuffer, error) {
 		m.close(deviceBuffer{})
 		return historyBuffer{}, err
 	}
-	return historyBuffer{v, m}, nil
+	return historyBuffer{deviceBuffer: v, pages: m}, nil
 }
 
 // Reserve a stable virtual range for the entire linear history but commit
@@ -76,6 +77,7 @@ func (b *Executor) resizePages(rows int, trim bool) error {
 				return fmt.Errorf("resize paged KV to %d bytes: %w", size, err)
 			}
 			h.deviceBuffer = next
+			h.shared = min(h.shared, next.bytes)
 			binding.bind(next.ptr)
 		}
 		available = min(available, h.bytes/v.rowBytes)

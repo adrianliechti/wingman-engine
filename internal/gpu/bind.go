@@ -412,8 +412,16 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 			return errors.New("unbound decoder history")
 		}
 		b.layout[i].Slot = slot
+		b.bindings[slot].shareable = b.bindings[slot].page > 0
 		if view := views[r.Buffer]; view.Storage != nil {
 			b.layout[i].Offset = view.Offset
+		}
+	}
+	// Predictors can write provisional rows in their own caches and taps.
+	// Alias only target history that the draft never writes.
+	for _, op := range b.draftOps {
+		if slot, ok := index[op.out]; ok {
+			b.bindings[slot].shareable = false
 		}
 	}
 	if (p.Config.Type == "muse_glimmer" || p.Config.Type == "gemma4") && p.Slots < opt.Context {

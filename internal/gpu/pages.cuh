@@ -63,3 +63,24 @@ void wm_kv_release(void *base, size_t bytes, size_t capacity, size_t page) {
     wm_kv_trim((CUdeviceptr)base, bytes, 0, page);
     cuMemAddressFree((CUdeviceptr)base, capacity);
 }
+
+// A mapping retains the physical allocation independently of the source.
+// The decoder detaches a page before a branch writes to any of its rows.
+int wm_kv_alias(void *base, void *src, size_t bytes, size_t page) {
+    if (cudaSetDevice(0) != cudaSuccess) return -1;
+    CUdeviceptr address = (CUdeviceptr)base;
+    size_t end = 0;
+    for (; end < bytes; end += page) {
+        CUmemGenericAllocationHandle handle;
+        if (cuMemRetainAllocationHandle(&handle, (char *)src + end) != CUDA_SUCCESS) break;
+        CUresult rc = cuMemMap(address + end, page, 0, handle, 0);
+        cuMemRelease(handle);
+        if (rc != CUDA_SUCCESS) break;
+    }
+    CUmemAccessDesc access = {};
+    access.location = wm_kv_properties().location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (end == bytes && cuMemSetAccess(address, bytes, &access, 1) == CUDA_SUCCESS) return 0;
+    wm_kv_trim(address, end, 0, page);
+    return -1;
+}

@@ -177,6 +177,9 @@ func (b *Executor) ForwardBatch(ctx context.Context, rows []graph.DecodeRow) (bo
 	width := len(b.lexical) / len(b.tokens)
 	for i, row := range rows {
 		b.BindSession(row.Session)
+		if err := b.PrepareKV(row.Pos); err != nil {
+			return true, err
+		}
 		if err := b.growKV(ctx, row.Pos+1); err != nil {
 			return true, err
 		}
