@@ -15,7 +15,7 @@ import (
 	"github.com/adrianliechti/wingman-engine/pkg/model/qwen"
 )
 
-func fixture(t *testing.T, write func(string) error) ([]byte, *checkpoint.Snapshot) {
+func fixture(t testing.TB, write func(string) error) ([]byte, *checkpoint.Snapshot) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := write(dir); err != nil {
@@ -32,7 +32,7 @@ func fixture(t *testing.T, write func(string) error) ([]byte, *checkpoint.Snapsh
 	return data, snap
 }
 
-func qwenFixture(t *testing.T, write func(string) error) (graph.Config, *qwen.Config, *checkpoint.Snapshot) {
+func qwenFixture(t testing.TB, write func(string) error) (graph.Config, *qwen.Config, *checkpoint.Snapshot) {
 	t.Helper()
 	data, snap := fixture(t, write)
 	var header struct {

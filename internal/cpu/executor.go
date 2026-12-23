@@ -13,13 +13,11 @@ import (
 // Executor keeps the weights and scratch space for one program.
 type Executor struct {
 	*session
-	mediaRows map[int][]float32
-	positions [][3]uint32
-	p         *graph.Program
-	layout    graph.HistoryLayout
-	values    map[*graph.Buffer][]float32
-	weights   map[*graph.Buffer]*checkpoint.Weight
-	rows      [][]float32
+	p       *graph.Program
+	layout  graph.HistoryLayout
+	values  map[*graph.Buffer][]float32
+	weights map[*graph.Buffer]*checkpoint.Weight
+	rows    [][]float32
 }
 
 // New binds a program to the caller's activation buffers and weights.
@@ -44,10 +42,11 @@ func New(p *graph.Program, values map[*graph.Buffer][]float32, weights map[*grap
 }
 
 // BindMedia installs the embeddings and rotary positions for one request.
-// Call the returned function before starting the next request.
+// Call the returned function when this request ends.
 func (b *Executor) BindMedia(rows map[int][]float32, positions [][3]uint32) (func(), error) {
-	b.mediaRows, b.positions = rows, positions
-	return func() { b.mediaRows, b.positions = nil, nil }, nil
+	s := b.session
+	s.mediaRows, s.positions = rows, positions
+	return func() { s.mediaRows, s.positions = nil, nil }, nil
 }
 
 func resizeFloats(x []float32, size int) []float32 {
@@ -73,9 +72,19 @@ func (b *Executor) parallel(count, width int, work func(lo, hi int, row []float3
 
 // Forward updates the cache starting at pos and returns the final token's logits.
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
+	return b.forward(ctx, ids, pos, true)
+}
+
+func (b *Executor) Prefill(ctx context.Context, ids []int, pos, tail int) error {
+	_, err := b.forward(ctx, ids, pos, false)
+	return err
+}
+
+func (b *Executor) forward(ctx context.Context, ids []int, pos int, logits bool) ([]float32, error) {
 	p := b.p
+	b.growKV(pos + len(ids))
 	if (p.Config.Type == "gemma4" || p.Config.Type == "chatterbox_turbo") && len(ids) > 1 {
-		return b.batchedPrompt(ctx, ids, pos)
+		return b.batchedPrompt(ctx, ids, pos, logits)
 	}
 	for i, id := range ids {
 		if p.Lexical != nil {
@@ -84,7 +93,7 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 			}
 		}
 		end := len(p.Steps)
-		if i+1 < len(ids) {
+		if !logits || i+1 < len(ids) {
 			end = p.Output
 		}
 		start := 0

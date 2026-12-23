@@ -79,6 +79,7 @@ func TestQwenExpertBits(t *testing.T) {
 	}
 	for _, opt := range []Options{
 		{ExpertBits: -1}, {ExpertBits: 3},
+		{ExpertCacheBytes: -1, Backend: "cuda"}, {ExpertCacheBytes: 512 << 20, Backend: "cpu"},
 		{Bits: 4, ExpertGroupSize: 48}, {Bits: 4, ExpertBits: 8, ExpertGroupSize: 64},
 		{ExpertGroupSize: 64},
 	} {
@@ -86,11 +87,45 @@ func TestQwenExpertBits(t *testing.T) {
 			t.Fatalf("accepted %+v", opt)
 		}
 	}
+	if _, err := Open(museFixture(t), Options{ExpertCacheBytes: 512 << 20, Backend: "metal"}); err == nil || !strings.Contains(err.Error(), "offloading") {
+		t.Fatalf("expected unsupported expert cache on Muse: %v", err)
+	}
 	if _, err := Open(museFixture(t), Options{Bits: 4, ExpertGroupSize: 64}); err == nil {
 		t.Fatal("accepted expert group size on Muse")
 	}
 	if _, err := Open(museFixture(t), Options{ExpertBits: 4}); err == nil {
 		t.Fatal("accepted expert override on Muse")
+	}
+}
+
+func TestGPUExpertBudget(t *testing.T) {
+	backend := os.Getenv("WINGMAN_TEST_GPU")
+	if backend != "metal" && backend != "cuda" {
+		t.Skip("run task test-gpu")
+	}
+	// The fixture has two layers of four 64-by-64 gate/up/down triples.
+	const layer = 4 * 3 * 64 * 64 / 64 * 40
+	for _, budget := range []int64{0, layer + 7, 2 * layer} {
+		e := fixture(t, Options{Backend: backend, Bits: 8, ExpertBits: 4, ExpertCacheBytes: budget, CacheDir: "-"})
+		r := Request{Messages: []Message{{Role: "user", Text: "hello"}}, MaxTokens: 4}
+		text, end, err := collect(e, r)
+		if err != nil || text != "OK" || end.Finish != EndTurn {
+			t.Fatalf("budget %d got %q %+v %v", budget, text, end, err)
+		}
+		s := e.ExpertCacheStats()
+		offloaded := budget == layer+7
+		wantDevice := int64(2 * layer)
+		if offloaded {
+			wantDevice = layer
+		}
+		if s.WeightBytes != 2*layer || s.DeviceBytes != wantDevice ||
+			(s.UploadBytes > 0) != offloaded || (s.Misses > 0) != offloaded {
+			t.Fatalf("budget %d, stats %+v", budget, s)
+		}
+		e.Close()
+		if s != e.ExpertCacheStats() {
+			t.Fatal("lost expert stats on close")
+		}
 	}
 }
 

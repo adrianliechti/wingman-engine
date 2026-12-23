@@ -586,6 +586,32 @@ The Go API, CLI, server and benchmark tasks share the [packed weight cache](#sha
 
 We checked 216 [128 × 128 blocks](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json) across the gate, up and down projections of one expert each in layers 0, 19 and 39. Conversion from the original BF16 weights reproduced all 216 scales and all 3,538,944 sampled E4M3 values exactly. This supports direct conversion for those tensors. It cannot establish the full training history. [vLLM’s note on quantization-aware training](https://github.com/vllm-project/vllm/blob/main/recipes/models/Qwen/Qwen4-35B-A3B.yaml#L361-L366) concerns the NVFP4 KV cache.
 
+**Expert offloading on Metal and CUDA.** Set `EXPERT_CACHE_MIB` (`-expert-cache-mib` in the CLI or server, `Options.ExpertCacheBytes` in Go) to cap GPU storage for the routed experts of Qwen4 or Gemma 4 MoE. Zero keeps all weights resident. The budget rounds down to whole layers so every expert can participate in one prompt batch. For Qwen4-35B-A3B the minimum is 480 MiB at INT4, 432 MiB at INT4 with groups of 64, or 864 MiB at INT8. An undersized budget fails at open with the required size. Allow additional space for dense weights, shared experts, KV and workspace.
+
+```sh
+task server BACKEND=cuda EXPERT_CACHE_MIB=4096
+task bench BACKEND=metal EXPERT_CACHE_MIB=1024 PREFILL=128 DECODE=32
+```
+
+The [expert cache](internal/gpu/offload.go) keeps source or packed weights on the host. Large matrices can use file mappings so the OS can reclaim cold pages. Disabling the packed weight cache with `-cache -` requires enough host memory for all packed experts. On unified-memory devices, host pages and GPU allocations both use system RAM.
+
+Each router selects the rows to upload. The GPU keeps recently used experts across requests and reuses the same projections for prefill, decode and Qwen4 MTP. Reading the routing decisions back adds latency and disables CUDA Graph replay while offloading. `Engine.ExpertCacheStats()` reports total routed weight bytes, GPU allocation, cumulative uploaded weight bytes and cache hits and misses. Each distinct expert selected in one layer and batch counts once.
+
+On an NVIDIA GB10, a 4,096 MiB budget cut routed GPU storage by 80% with identical output tokens. These rates are the median of three sequential requests with different cache keys after warmup, including prompt processing and excluding model load. We used Qwen4-35B-A3B INT4, groups of 32, FP32 KV, 4,096 context, an 8 GiB idle session budget, greedy decoding, and disabled MTP and CUDA Graphs. Each request used the same 23-token raw prompt (`Notebook 0. List 100 different cities with the name of their country.\n1. Paris`), reused zero prompt tokens and produced 48 tokens.
+
+| Expert budget | Routed GPU weights | Output tokens/s |
+| --- | ---: | ---: |
+| All resident | 19,200 MiB | 46.47 |
+| 4,096 MiB | 3,840 MiB | 34.55 |
+| 512 MiB | 480 MiB | 21.29 |
+
+Run the benchmark with `EXPERT_CACHE_MIB=0`, `4096` and `512`. Compare the GPU allocation (`routed_expert_device_bytes`) with the total routed weights (`routed_expert_weight_bytes`).
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 CLIENTS=1 PARALLEL=1 \
+  SESSION_CACHE_MIB=8192 EXPERT_CACHE_MIB=4096 GENERATE=48 RUNS=3
+```
+
 **KV precision** is independent of the weights. `KV_BITS=8` and `KV_BITS=4` store signed integer codes with one floating-point scale per 32 channels. Recurrent state and the Qwen and Mistral indexers retain their original precision. Muse and Inkling reuse slots for sliding attention. Estimates below cover KV at 4,096 tokens, including scale overhead.
 
 | Model | FP32 (default) | INT8 | INT4 |
@@ -1357,6 +1383,93 @@ Embeddings accept a single input or a batch. Each input can be a string or an ob
 
 Reranking also accepts `instruction`, `return_documents` and `return_embeddings`. Decisions support the keyed JSON format used by the CLI and Wingman's text `input` with a `questions` array of `predicate`, `choice` or `score` questions.
 
+### Concurrent generation
+
+Use `-parallel 2` (`Options.Parallel` in Go) to let two independent text generations take turns on the same CPU, Metal or CUDA executor. The default is one active generation. Each active request needs its own decoder history. The model weights and temporary workspace stay shared.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -parallel 2 -session-cache-mib 1024
+```
+
+The server queues excess requests. A nonempty `prompt_cache_key` serializes turns for that conversation while unrelated keys can proceed. Requests without a key can run together with independent histories. Use distinct keys for agents and reviews that need reliable follow-up cache hits.
+
+The scheduler releases the executor after each output token, including hidden reasoning. A slow reader keeps its active slot while other admitted requests make progress. Cancel unused requests or break out of the Go iterator to release the slot. Closing the engine rejects queued requests and waits for active iterators to return.
+
+On Metal and CUDA, ordinary text generations can decode together. Each submission groups up to eight ready sessions, limited by the backend batch size. Requests join or leave between tokens. The GPU shares projection and expert work while each row keeps its own position, attention and recurrent history. The terminal Go chunk reports `BatchedTokens` for decode steps that actually ran in a group. The first token comes from prefill. CPU generation, speculative decoding, device-side sampling, media requests and expert offloading use individual turns.
+
+Long text prompts yield after one native GPU batch or 128 tokens on CPU. With multiple active requests, CUDA caps its turn at 512 tokens. Set `-prefill-quantum 256` (`Options.PrefillQuantum`) to use a fixed upper bound with `-parallel` greater than one. Smaller values shorten pauses for other readers and can slow down prompt processing. Changing the batch size can affect rounding and token selection. Prompts containing media stay intact to preserve attention across image patches.
+
+#### Measure concurrent generation
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=metal CONTEXT=4096 CLIENTS=4 PARALLEL=4 \
+  EXPERT_GROUP_SIZE=64 KV_BITS=8 GENERATE=32 RUNS=3
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 CLIENTS=4 PARALLEL=4 \
+  EXPERT_GROUP_SIZE=32 KV_BITS=32 GENERATE=48 RUNS=3
+```
+
+[This benchmark](serving_bench_test.go) releases `CLIENTS` requests together. It first serves them one at a time, then admits up to `PARALLEL` at once. Set `CLIENTS` higher than `PARALLEL` to include queued work. Each client gets the same numbered city-list prompt on every run and a fresh cache key. Each engine warms up with a separate prompt. All runs must match the first serial run’s greedy token IDs and finish reason for each client.
+
+Output tokens/s includes queueing, prefill and decoding through the last completion. `all_first_ms` measures how long it takes for every client to sample its first token. The task reports medians across runs and sums generated tokens and batched decode steps. The first token comes from prefill and is excluded from the step count. Model loading, warmup and HTTP overhead are outside the timing. Use `KV_BITS=8 PAGED_KV=1` to test paged INT8 KV or `PREFILL_QUANTUM=16` to split the parallel prefill turns.
+
+We ran Qwen4-35B-A3B with INT4 weights, automatic prefill sizing and paging off. Set both `CLIENTS` and `PARALLEL` to 8 to repeat the larger runs. Each pair shows **serial → parallel** medians. The last two columns total three parallel runs. All token IDs and finish reasons matched.
+
+| Device | Clients | Output tokens/s | All first tokens (ms) | Generated tokens | Batched / total decode steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apple M4 32 GB, Metal | 4 | 18.00 → 27.42 | 5,660.15 → 1,597.83 | 384 | 372 / 372 |
+| Apple M4 32 GB, Metal | 8 | 17.60 → 26.63 | 13,113.60 → 3,211.31 | 768 | 744 / 744 |
+| NVIDIA GB10, CUDA | 4 | 46.46 → 90.29 | 3,210.76 → 489.70 | 576 | 564 / 564 |
+| NVIDIA GB10, CUDA | 8 | 47.10 → 98.09 | 7,242.67 → 1,012.03 | 1,152 | 1,128 / 1,128 |
+
+Throughput was highest at four clients on the M4 and eight on the GB10 in these runs.
+
+In a separate GB10 test, a 1,212-token prompt requesting two output tokens arrived after token three of a 48-token response. Splitting the prompt at the default CUDA quantum reduced the median longest pause in that response from 617 to 330 ms compared with one unsliced scheduler turn. Median time for the pair grew from 1.64 to 1.83 seconds across three runs with matching outputs.
+
+### Paged KV memory
+
+Use `-paged-kv` (`Options.PagedKV`) in the CLI or server to reserve the context address range and commit physical pages as linear keys, values and predictor history grow. An edit or a new conversation can give back unused suffix pages. Sliding windows, recurrent state, sparse indexes and small buffers keep their ordinary allocations. This option works with FP32, INT8 and INT4 KV and keeps prompt snapshots compatible with unpaged runs.
+
+CPU on Linux and macOS uses demand-paged anonymous memory. Metal binds no-copy views of the live pages. CUDA requires virtual memory management support and maps device allocations at the GPU's minimum granularity. On the GB10 that is 2 MiB per page. Each paged GPU buffer initially holds one page. Attention kernels still see contiguous rows.
+
+On the GB10, we ran Qwen4-35B-A3B with INT4 weights, expert groups of 32, a 32,768-token context, one checkpoint and no MTP. The raw prompt was `Notebook 0. List 100 different cities with the name of their country.\n1. Paris`, with a newline before `1.`. It encoded to 23 tokens. All 12 greedy output tokens matched the ordinary allocation at each precision.
+
+| KV precision | Ordinary session | Paged session |
+| --- | ---: | ---: |
+| FP32 | 1,544.15 MiB | 304.15 MiB |
+| INT8 | 624.15 MiB | 304.15 MiB |
+
+These are the retention costs reported by `Chunk.SessionBytes` with the session cache enabled. Model weights, workspaces and allocator overhead are separate. Compare `session_bytes` with `PAGED_KV=0` and `1`, then repeat with `KV_BITS=8`.
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=32768 CLIENTS=1 PARALLEL=1 \
+  SESSION_CACHE_MIB=8192 PAGED_KV=1 KV_BITS=32 GENERATE=12 RUNS=1
+```
+
+### Generation metrics
+
+Add `-metrics` to the text generation server to expose Prometheus text at `GET /metrics` on the same listener. This route is disabled by default. It has no authentication. Keep the listener on a trusted network.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -parallel 2 -session-cache-mib 1024 -metrics
+```
+
+In a second terminal, run `curl -fsS http://127.0.0.1:8080/metrics`. Embedded Go callers can read `e.Metrics()` during generation or after `Close`. The snapshot covers one engine and contains no prompts, cache keys or client identifiers.
+
+| Metric family under `wingman_engine_` | What it measures |
+| --- | --- |
+| `requests_queued`, `requests_running` | Iterators waiting for their first executor turn and active requests, including paused readers |
+| `requests_total`, `requests_completed_total`, `requests_canceled_total`, `requests_failed_total` | Started requests and their outcomes. Breaking the iterator before its terminal chunk counts as cancellation |
+| `queue_duration_seconds`, `time_to_first_token_seconds`, `request_duration_seconds` | Histograms from iterator start until first admission or queue exit, first sampled target token (including hidden reasoning), and iterator exit including reader waits |
+| `input_tokens_total`, `cached_tokens_total`, `cache_write_tokens_total`, `output_tokens_total` | Completed prompt counts and generated target tokens, including hidden and stop tokens |
+| `shared_tokens_total`, `shared_kv_bytes_total` | Tokens reused across keys (included in `cached_tokens_total`) and cumulative CUDA KV page bytes mapped across keys at prefill. Each reuse counts again |
+| `decode_batches_total`, `batched_tokens_total` | Successful multi-session submissions and the number of token rows in them |
+| `active_session_bytes`, `session_cache_idle_bytes` | Estimated history bytes at prompt completion and bytes charged to the idle cache. Each session counts its full mapped pages. These exclude shared weights and workspace |
+| `session_cache_evictions_total`, `session_cache_expirations_total` | Histories discarded under memory pressure and histories discarded after expiration |
+| `expert_weight_bytes`, `expert_device_bytes` | Size of all routed expert weights at the chosen precision and GPU bytes allocated for them, including staging |
+| `expert_upload_bytes_total`, `expert_cache_hits_total`, `expert_cache_misses_total` | On-demand GPU transfers and cache lookups during offload. Each layer counts a selected expert once per batch |
+
+The endpoint also reports disk snapshot reads and writes in bytes, CUDA graph replays, draft proposals, accepted draft tokens and verification calls.
+
 ### Prompt reuse
 
 Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.
@@ -1367,7 +1480,7 @@ To switch between coding sessions without replaying each prompt, give the server
 task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-cache-mib 1024
 ```
 
-The budget is **in addition to the active session**. Weights and temporary workspaces are shared. Each session keeps its own decoder history, checkpoints, token IDs and prompt logits. Switching rebinds the buffers on the same device. Requests still run one at a time. The engine discards expired sessions on the next request (default lifetime 30 minutes) and evicts the least recently used idle sessions first. If a session exceeds the budget, switching away discards it. Closing the engine releases all sessions.
+The budget is **in addition to active sessions**. Each session keeps its own decoder history, checkpoints, token IDs and prompt logits. Switching rebinds the buffers on the same device. The engine discards expired sessions on the next request (default lifetime 30 minutes) and evicts the least recently used idle sessions first. If a session exceeds the budget, switching away discards it. Closing the engine releases all sessions.
 
 When sizing the budget, allow for the configured context, KV precision, predictor and any saved sliding windows. With 4,096 tokens of context and FP32 KV on the Spark, a short conversation used about 661 MiB for Qwen4 INT4 with two MTP proposals and 459 MiB for Muse INT4 with DFlash-2 tree decoding. The budget counts allocated buffers and cache keys. Allocator overhead and runtime bookkeeping are separate.
 
@@ -1390,6 +1503,29 @@ task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-disk-mib 2048 -chec
 Persistence is off by default. `-session-disk-mib` (`Options.SessionDiskBytes` in bytes) enables it under `$WINGMAN_HOME/cache/sessions`. Use `-session-cache-dir` (`Options.SessionCacheDir`) for a different private directory. **Snapshots contain sensitive model state derived from your prompts.** Files are unencrypted and created with mode 0600. Use a trusted local directory. Use explicit mode without a marker to bypass storage and discard a key.
 
 The engine writes the latest complete prompt boundary per key, including the default key, before decoding. A write adds latency and temporarily needs space for a second file during replacement. Matching extensions reuse the snapshot after restart. Changes to the model files, assistant, backend, context, precision, media or prefix prevent a hit. The engine checks file size and checksum and recomputes on damaged or missing snapshots. It prunes expired and least recently used files on open and after writes. Oversized snapshots are skipped. The terminal Go chunk reports `DiskReadBytes` and `DiskWriteBytes` for successful transfers.
+
+#### Sharing prompts across conversations
+
+Keys are isolated by default. On a trusted server use `-shared-prefix` (`Options.SharedPrefix`) with a positive `-session-cache-mib` to reuse a matching prompt from another idle conversation. Enable it only when all clients can share a cache. Hit counts and timing can reveal whether a prompt has appeared before.
+
+```sh
+task server REPO=Qwen/Qwen4-35B-A3B BACKEND=cuda CONTEXT=32768 -- -session-cache-mib 2048 -shared-prefix -paged-kv
+```
+
+Use a different `prompt_cache_key` for each agent. For repeated system instructions and tools, mark the common boundary on each request. Recurrent models such as Qwen4 need a saved boundary at or before the first change. Interval checkpoints also work. Pure attention can branch from matching live text rows. The search checks the exact token IDs, media identity and expiration, stops at the marked prompt, and ignores generated continuations and other keys' disk files. Explicit mode without a marker disables both reads and writes.
+
+The Go terminal chunk includes `SharedTokens` in `CachedTokens`. CPU and Metal copy the matching history into private storage. With CUDA and `-paged-kv`, `SharedKVBytes` counts complete target KV pages mapped directly from the other conversation. Partial pages and mutable decoder state stay private. An edit detaches affected pages before the first write. The retention budget and `SessionBytes` conservatively charge the full mapped size to each conversation, even when physical pages are shared.
+
+On the GB10, Qwen4-35B-A3B with INT4 weights, paged FP32 KV and a 4,096-token context reused 1,236 of 1,249 prompt tokens under a different key. The two conversations shared 40 MiB of CUDA pages. Enabling prefix sharing reduced median time to first token from 697.43 to 105.89 ms across three runs. All four greedy output tokens matched in each pair.
+
+To compare sharing off and on in the same build, run the following serial test. Each round seeds an explicitly marked passage from [bench.txt](testdata/bench.txt) before timing a second question under a fresh key. The task checks the shared token count, raw output IDs and finish reason, and reports mapped CUDA bytes as `shared_kv_bytes`.
+
+```sh
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 SESSION_CACHE_MIB=8192 \
+  SHARED_PREFIX=1 PAGED_KV=1 GENERATE=4 RUNS=3
+```
+
+#### Prompt reuse measurements
 
 Run `task bench-chat` to compare the full token sequence and measure time to first visible text, including any private reasoning first. It tests a follow-up, a simulated tool exchange rendered as text and a retry. Each measurement is a single request on a warm engine. These results use Qwen4 4-bit with ordinary decoding.
 

@@ -43,10 +43,7 @@ func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	shared := 0
-	for shared < min(len(ids), len(e.prefix)) && ids[shared] == e.prefix[shared] {
-		shared++
-	}
+	shared := commonTokens(ids, e.prefix)
 	if e.reuseLimit > 0 {
 		shared = min(shared, e.reuseLimit)
 	}
@@ -68,7 +65,7 @@ func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	if shared == len(ids) && shared != e.savedAt {
 		shared--
 	}
-	recurrent := e.cfg.Ink != nil || e.cfg.Q4 != nil || e.cfg.M5 != nil
+	recurrent := e.recurrent()
 	if e.checkpoints > 1 && (shared < e.rewindFloor || recurrent && shared != len(e.prefix)) {
 		shared = 0
 		if len(e.points) > 0 {
@@ -111,14 +108,21 @@ func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
 	return shared, nil
 }
 
-func (e *Engine) prefill(ctx context.Context, ids []int, mark int, textOnly bool, ttl time.Duration, usage *Chunk) ([]float32, error) {
+func (e *Engine) prefill(ctx context.Context, ids []int, mark int, textOnly bool, ttl time.Duration, usage *Chunk, turn *generation) ([]float32, error) {
+	advance := e.advance
+	// Keep media prompts intact. Bidirectional attention can span all the
+	// patches of one image, even when the text quantum is much smaller.
+	if turn != nil && textOnly {
+		turn.promptLeft = e.scheduler.nextQuantum()
+		advance = turn.prefill
+	}
 	shared := len(e.prefix)
 	if e.interval > 0 && mark > shared && textOnly {
 		// Only materialize boundaries that will survive the prompt.
 		last := (mark - 1) / e.interval
 		for i := max(shared/e.interval+1, last-e.checkpoints+2); i <= last; i++ {
 			end := i * e.interval
-			if _, err := e.advance(ctx, ids[shared:end], true); err != nil {
+			if _, err := advance(ctx, ids[shared:end], true); err != nil {
 				return nil, err
 			}
 			shared = end
@@ -127,7 +131,7 @@ func (e *Engine) prefill(ctx context.Context, ids []int, mark int, textOnly bool
 	var logits []float32
 	if mark > 0 {
 		var err error
-		logits, err = e.advance(ctx, ids[shared:mark], true)
+		logits, err = advance(ctx, ids[shared:mark], true)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +140,7 @@ func (e *Engine) prefill(ctx context.Context, ids []int, mark int, textOnly bool
 		}
 	}
 	if mark < len(ids) {
-		return e.advance(ctx, ids[mark:], false)
+		return advance(ctx, ids[mark:], false)
 	}
 	return logits, ctx.Err()
 }

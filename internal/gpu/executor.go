@@ -4,7 +4,7 @@ package gpu
 
 /*
 #cgo darwin,!kerneltest LDFLAGS: -framework Metal -framework MetalPerformanceShaders -framework Foundation
-#cgo linux,cuda,!kerneltest LDFLAGS: ${SRCDIR}/../../.cache/libwingman_cuda.a -lcudart_static -lstdc++ -ldl -lpthread -lrt
+#cgo linux,cuda,!kerneltest LDFLAGS: ${SRCDIR}/../../.cache/libwingman_cuda.a -lcudart_static -lcuda -lstdc++ -ldl -lpthread -lrt
 #include <stdlib.h>
 #include "gpu.h"
 */
@@ -49,7 +49,6 @@ type Executor struct {
 	*session
 	bindings                 []historyBinding
 	layout                   graph.HistoryLayout
-	mediaRows                map[int][]float32
 	inkling, visionAttention bool
 	draft                    *graph.Draft
 	draftOps, verifyOps      []C.wm_op
@@ -57,15 +56,19 @@ type Executor struct {
 	device                   buffer
 	buffers                  []buffer
 	kv                       []kvStorage
-	kvLimit                  int
+	kvLimit, pageSize        int
 	commands                 []C.wm_op
 	historyOps, minTail      int
 	logits                   []float32
+	group                    *decodeWorkspace
 	sampleWork               buffer
+	parallel                 bool
 	cudaGraphs               bool
 	graphReplays             int
 	tableSource              graph.Table
 	mapped                   []*checkpoint.Weight
+	experts                  *expertCache
+	expertStats              *ExpertCounters
 	ple                      buffer
 	lexical                  []float32
 	tokens                   []C.int
@@ -115,10 +118,26 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		return nil, err
 	}
 	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b.expertStats = &ExpertCounters{}
 	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
+	b.parallel = opt.Parallel > 1
+	if opt.PagedKV {
+		b.pageSize = kvGranularity()
+		if b.pageSize <= 0 {
+			b.Close()
+			return nil, errors.New("paged KV requires virtual memory support on this device")
+		}
+	}
 	if err := b.bindProgram(p, opt); err != nil {
 		b.Close()
 		return nil, err
+	}
+	switch c.Type {
+	case "qwen4_moe", "gemma4", "muse_glimmer", "mistral5_nano", "inkling2_loop":
+		if len(b.logits) == c.Vocab && (p.Draft == nil || c.Type == "qwen4_moe") {
+			b.group = &decodeWorkspace{limit: opt.Context}
+			b.session.owner = b.group
+		}
 	}
 	if opt.GPUSampling {
 		b.sampleWork = C.wm_buffer(device, nil, C.wm_sampling_bytes(C.size_t(len(b.logits))))
@@ -132,6 +151,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 }
 
 func (b *Executor) Close() {
+	b.group = nil
 	if b.tableSource != nil {
 		b.tableSource.Close()
 	}
@@ -143,6 +163,7 @@ func (b *Executor) Close() {
 	for _, w := range b.mapped {
 		w.Close()
 	}
+	b.experts = nil
 }
 
 // GraphReplays counts reuses of an existing single-token CUDA graph.
@@ -153,12 +174,30 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 	return b.execute(ctx, b.commands, ids, pos, b.logits, true)
 }
 
+func (b *Executor) PrefillBatchSize() int { return b.chunk }
+
+func (b *Executor) Prefill(ctx context.Context, ids []int, pos, tail int) error {
+	b.rewindDraft(max(0, pos-1))
+	commands := b.commands
+	// A short tail may still depend on assistant-only sliding history.
+	if b.historyOps > 0 && tail >= b.minTail {
+		commands = commands[:b.historyOps]
+	}
+	_, err := b.execute(ctx, commands, ids, pos, nil, true)
+	return err
+}
+
 func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool) ([]float32, error) {
 	return b.dispatch(ctx, commands, ids, pos, scores, target, nil)
 }
 
 func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool, pick *C.wm_sampling) ([]float32, error) {
 	var msg [C.WM_ERROR_SIZE]C.char
+	if target && pos < b.sharedRows {
+		if err := b.PrepareKV(pos); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.growKV(ctx, pos+len(ids)); err != nil {
 		return nil, err
 	}
@@ -242,13 +281,31 @@ func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, 
 		if b.cudaGraphs && prompt && len(ids) == 1 && out != nil && len(b.mediaRows) == 0 && len(ops) == len(b.commands) {
 			replay = 1
 		}
-		if pick != nil || replay != 0 {
-			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, b.sampleWork, replay, &msg[0])
+		var stageErr error
+		if b.experts != nil {
+			ops, stageErr = b.stageExperts(ctx, ops, pos+i, n, target, &msg[0])
+		}
+		if stageErr == nil && (pick != nil || replay != 0) {
+			work := b.sampleWork
+			// Only a presence penalty carries sampler state across turns.
+			// Leave the ordinary greedy and temperature scratch shared.
+			if b.parallel && pick != nil && pick.penalty != 0 {
+				if b.presence.ptr == nil {
+					n := C.wm_sampling_bytes(C.size_t(len(b.logits)))
+					ptr := C.wm_buffer(b.device, nil, n)
+					if ptr == nil {
+						return nil, errors.New("cannot allocate GPU sampling history")
+					}
+					b.presence = deviceBuffer{ptr: ptr, bytes: int(n)}
+				}
+				work = b.presence.ptr
+			}
+			rc = C.wm_decode(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(pos), out, C.size_t(len(scores)*4), pick, work, replay, &msg[0])
 			if rc == 1 {
 				b.graphReplays++
 				rc = 0
 			}
-		} else {
+		} else if stageErr == nil {
 			rc = C.wm_run(b.device, &ops[0], C.int(len(ops)), &b.tokens[0], C.int(n), C.int(pos+i), out, C.size_t(len(scores)*4), &msg[0])
 		}
 		// Join even on cancellation or a GPU error. The next request
@@ -265,6 +322,9 @@ func (b *Executor) dispatch(ctx context.Context, commands []C.wm_op, ids []int, 
 			if err != nil {
 				return nil, err
 			}
+		}
+		if stageErr != nil {
+			return nil, stageErr
 		}
 		if rc != 0 {
 			return nil, errors.New(C.GoString(&msg[0]))

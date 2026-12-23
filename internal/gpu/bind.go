@@ -117,6 +117,10 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 		}
 	}
 	b.tokens = make([]C.int, batch)
+	offload, err := b.bindExperts(p, opt, batch)
+	if err != nil {
+		return err
+	}
 	step := p.Pitches()
 	b.historyOps, b.minTail = p.PrefillPrefix(step)
 	views := p.RecurrentViews(batch)
@@ -150,6 +154,7 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 	}
 	var upload []byte
 	weights := prefetchWeights(p.Buffers, opt.WeightOptions)
+	weights.hostExperts = b.experts != nil
 	defer weights.close()
 	bound := map[*graph.Buffer]deviceWeight{}
 	formats := map[string]int{"BF16": 1, "F16": 2, checkpoint.FractionalType: C.WM_FRACTIONAL, checkpoint.MXFP4Type: C.WM_MXFP4, checkpoint.NVFP4Type: C.WM_NVFP4, checkpoint.ExpertNVFP4Type: C.WM_EXPERT_NVFP4, checkpoint.MXFP8Type: C.WM_MXFP8}
@@ -210,10 +215,19 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 			return errors.New("batched activation exceeds GPU addressing limit")
 		}
 		size *= 4
-		if Backend == "metal" && v.KVRows > kvPageRows {
-			if v.KVRows != opt.Context || size%v.KVRows != 0 || !p.IsHistory(v, step[v]) {
-				return errors.New("invalid linear KV layout")
+		if v.KVRows > 0 && (v.KVRows != opt.Context || size%v.KVRows != 0 || !p.IsHistory(v, step[v])) {
+			return errors.New("invalid linear KV layout")
+		}
+		if b.pageSize > 0 {
+			if v.KVRows > 0 && size > b.pageSize {
+				ptr, err := b.bindPages(size, opt.Context)
+				if err != nil {
+					return err
+				}
+				bound[v] = deviceWeight{ptr: ptr, elements: C.uint(v.N)}
+				continue
 			}
+		} else if Backend == "metal" && v.KVRows > kvPageRows {
 			b.kvRows, b.kvLimit = kvPageRows, v.KVRows
 			rowBytes := size / v.KVRows
 			b.kv = append(b.kv, kvStorage{slot: len(b.history), rowBytes: rowBytes})
@@ -255,6 +269,18 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 				}
 				if w.Q4Group64 {
 					q4Group64 = 1
+				}
+				if v.Expert {
+					b.expertStats.stats.WeightBytes += int64(size)
+					if matrix := offload[v]; matrix != nil {
+						matrix.host = w
+						if mapped != nil {
+							b.mapped = append(b.mapped, mapped)
+						}
+						bound[v] = deviceWeight{ptr: matrix.device, format: C.uint(format), elements: C.uint(v.N), q4Group64: q4Group64}
+						continue
+					}
+					b.expertStats.stats.DeviceBytes += int64(size)
 				}
 			}
 		}
@@ -386,8 +412,16 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 			return errors.New("unbound decoder history")
 		}
 		b.layout[i].Slot = slot
+		b.bindings[slot].shareable = b.bindings[slot].page > 0
 		if view := views[r.Buffer]; view.Storage != nil {
 			b.layout[i].Offset = view.Offset
+		}
+	}
+	// Predictors can write provisional rows in their own caches and taps.
+	// Alias only target history that the draft never writes.
+	for _, op := range b.draftOps {
+		if slot, ok := index[op.out]; ok {
+			b.bindings[slot].shareable = false
 		}
 	}
 	if (p.Config.Type == "muse_glimmer" || p.Config.Type == "gemma4") && p.Slots < opt.Context {

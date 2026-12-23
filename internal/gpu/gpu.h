@@ -27,6 +27,10 @@ typedef struct {
     unsigned int groups, output, minPosition;
     void *out, *x, *y, *weight;
     wm_params params;
+    // Independent decode uses one row for a private history operation
+    // and several rows for shared projections. Zero is ordinary dispatch.
+    unsigned int decodeRows;
+    unsigned int offset[4]; // Metal buffer offsets in 32-bit elements
 } wm_op;
 
 // The projected gates are consumed immediately by the four-stream
@@ -108,8 +112,17 @@ unsigned int wm_fused_prompt_limit(void *device, const wm_op *ops, int count);
 
 // Layer-major dispatch. The output mixer and vocabulary head only see the
 // last row. Stateful scans handle all rows inside a single invocation.
+static inline int wm_skip(const wm_op *op, int pos, int n) {
+    return op->decodeRows == 1 ? op->params.position < op->minPosition :
+           (unsigned int)(pos+n) <= op->minPosition;
+}
+
 static inline wm_params wm_batch(const wm_op *op, int pos, int n) {
     wm_params p = op->params;
+    if (op->decodeRows == 1) {
+        pos = p.position;
+        n = 1;
+    }
     p.position = p.origin = pos;
     p.first = op->output ? n-1 : 0;
     p.batch = p.iteration ? 1 : n-p.first;
@@ -171,6 +184,14 @@ int wm_copy(void *device, void *dst, size_t dst_offset, void *src, size_t src_of
 int wm_transfer(void *device, void *buffer, size_t offset, void *host, size_t bytes, int restore);
 void *wm_contents(void *buffer);
 void *wm_mapped(void *device, void *page, size_t bytes);
+// A view over mutable host pages. The caller owns the mapping.
+void *wm_view(void *device, void *page, size_t bytes);
+size_t wm_kv_granularity(void);
+void *wm_kv_reserve(size_t bytes);
+int wm_kv_alias(void *base, void *src, size_t bytes, size_t page);
+int wm_kv_sync(void *device);
+size_t wm_kv_resize(void *base, size_t old, size_t next, size_t page);
+void wm_kv_release(void *base, size_t bytes, size_t capacity, size_t page);
 void wm_release(void *buffer);
 int wm_write(void *device, void *buffer, const void *data, size_t bytes);
 // Image batches pass NULL for ids. Rows are pixels or patches and do not

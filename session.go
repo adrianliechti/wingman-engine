@@ -47,15 +47,17 @@ type cachedSession struct {
 // covers only idle sessions, ordered from least to most recently used.
 // All access, including eviction and shutdown, is under the engine slot.
 type sessionCache struct {
-	budget, used int64
-	idle         []cachedSession
+	budget, used           int64
+	evictions, expirations uint64
+	idle                   []cachedSession
 }
 
 func (c *sessionCache) close() {
 	for _, s := range c.idle {
 		s.state.Close()
 	}
-	*c = sessionCache{}
+	c.idle = nil
+	c.budget, c.used = 0, 0
 }
 
 func (c *sessionCache) remove(i int) cachedSession {
@@ -68,6 +70,9 @@ func (c *sessionCache) remove(i int) cachedSession {
 func (e *Engine) beginSession(key string, media [32]byte, mark int) {
 	now := time.Now()
 	c := &e.sessions
+	if len(e.prefix) > 0 && !now.Before(e.expires) {
+		c.expirations++
+	}
 	if c.budget > 0 {
 		c.idle = slices.DeleteFunc(c.idle, func(s cachedSession) bool {
 			if now.Before(s.expires) {
@@ -75,6 +80,7 @@ func (e *Engine) beginSession(key string, media [32]byte, mark int) {
 			}
 			s.state.Close()
 			c.used -= s.size
+			c.expirations++
 			return true
 		})
 		if key != e.cacheKey || len(e.prefix) == 0 {
@@ -102,41 +108,56 @@ func cacheLifetime(ttl time.Duration) time.Duration {
 	return ttl
 }
 
+func (c *sessionCache) take(key string) cachedSession {
+	for i := range c.idle {
+		if c.idle[i].cacheKey == key {
+			return c.remove(i)
+		}
+	}
+	return cachedSession{}
+}
+
+func (c *sessionCache) makeRoom(size int64, reuse *graph.Session) {
+	for size > c.budget-c.used {
+		old := c.remove(0)
+		c.evictions++
+		if reuse != nil && *reuse == nil {
+			// A cold forward at position zero initializes this history.
+			*reuse = old.state
+		} else {
+			old.state.Close()
+		}
+	}
+}
+
+func (c *sessionCache) add(s cachedSession) {
+	c.idle = append(c.idle, s)
+	c.used += s.size
+}
+
 func (e *Engine) switchSession(key string, now time.Time) {
 	c := &e.sessions
 	// Take the requested history out of the budget first. A single idle
 	// slot is enough to switch back and forth without any allocations.
-	var next cachedSession
-	for i := range c.idle {
-		if c.idle[i].cacheKey == key {
-			next = c.remove(i)
-			break
-		}
-	}
+	next := c.take(key)
 	current := e.run.Session()
 	size := e.bytes(current)
 	keep := len(e.prefix) > 0 && now.Before(e.expires) && size <= c.budget
+	if len(e.prefix) > 0 && now.Before(e.expires) && size > c.budget {
+		c.evictions++
+	}
 	if keep {
-		for size > c.budget-c.used {
-			old := c.remove(0)
-			if next.state == nil {
-				// Recycle an evicted allocation. A cold forward at position
-				// zero initializes the histories just like a key change.
-				next.state = old.state
-			} else {
-				old.state.Close()
-			}
-		}
+		c.makeRoom(size, &next.state)
 		if next.state == nil {
 			var err error
 			next.state, err = e.run.NewSession()
 			if err != nil {
 				// Optional retention must never prevent a cold request.
+				c.evictions++
 				return
 			}
 		}
-		c.idle = append(c.idle, cachedSession{e.session, current, size})
-		c.used += size
+		c.add(cachedSession{e.session, current, size})
 	} else if next.state == nil {
 		return
 	}

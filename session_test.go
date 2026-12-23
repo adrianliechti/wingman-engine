@@ -24,7 +24,7 @@ func sessionRequest(t *testing.T, e *Engine, key string, hit bool) {
 		t.Fatalf("session %q, hit=%v: %q %+v %v", key, hit, text, end, err)
 	}
 	var charge int64
-	if e.sessions.budget > 0 {
+	if e.sessions.budget > 0 || e.scheduler != nil {
 		charge = e.session.bytes(e.run.Session())
 	}
 	if end.SessionBytes != charge {

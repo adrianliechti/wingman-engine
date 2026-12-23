@@ -174,24 +174,28 @@ __global__ void wm_projection_bf16_narrow(float *__restrict__ out,const float *_
     }
 }
 
-// The Mistral dense stack and output head are BF16. Read each weight
-// once for the two verification rows, retaining the decoder's order.
-__global__ void wm_projection_bf16_pair(float *out,const float *x,const uint *w,wm_params p) {
+// The Mistral dense stack and output head are BF16. Share each weight
+// between verification rows or independent sessions without changing
+// the reduction order. The two-row verification tile is always full.
+template<uint Tokens>
+__global__ void wm_projection_bf16_rows(float *out,const float *x,const uint *w,wm_params p) {
     uint r=blockIdx.x*4+threadIdx.y, l=threadIdx.x;
     w+=r*(p.width/2)+l/2;
-    float a=0,b=0;
+    float acc[Tokens]={};
     #pragma unroll 4
     for (uint i=0;i<p.width;i+=32) {
         uint pair=w[i/2];
         float v=wm_float(l%2 ? pair&0xffff0000u : pair<<16);
-        a+=x[l+i]*v;
-        b+=x[l+i+p.xStep]*v;
+        #pragma unroll
+        for (uint t=0;t<Tokens;t++)
+            if (Tokens==2 || t<p.batch) acc[t]+=x[l+i+t*p.xStep]*v;
     }
-    a=wm_sum(a);
-    b=wm_sum(b);
-    if (!l) {
-        out[wm_slot(p.position,p)*p.stride+r]=a;
-        out[p.outStep+wm_slot(p.position+1,p)*p.stride+r]=b;
+    #pragma unroll
+    for (uint t=0;t<Tokens;t++) {
+        if (Tokens==2 || t<p.batch) {
+            float sum=wm_sum(acc[t]);
+            if (!l) out[t*p.outStep+wm_slot(p.position+t,p)*p.stride+r]=sum;
+        }
     }
 }
 

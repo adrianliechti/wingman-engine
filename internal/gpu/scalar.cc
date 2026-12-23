@@ -32,6 +32,7 @@ int wm_transfer(void *, void *buffer, size_t offset, void *host, size_t bytes, i
 }
 
 void *wm_mapped(void *, void *, size_t) { return nullptr; }
+void *wm_view(void *, void *page, size_t) { return page; }
 
 unsigned int wm_prompt_pitch(void *, const wm_op *, int) { return 0; }
 unsigned int wm_fused_prompt_limit(void *, const wm_op *, int) { return 0; }
@@ -56,12 +57,12 @@ int wm_run(void *, const wm_op *ops, int count, const int *ids, int n, int pos,
     for (int j = 0; j < count; j++) {
         const wm_op &op = ops[j];
         if (op.output && !logits) break;
-        if ((uint)(pos+n)<=op.minPosition) continue;
+        if (wm_skip(&op,pos,n)) continue;
         wm_params batch = wm_batch(&op, pos, n);
         for (uint t = 0; t < wm_rows(&op,batch); t++) {
             uint i = batch.first+t;
             wm_params p = batch;
-            p.position = pos+(p.bidirectional ? n-1 : i);
+            p.position += p.bidirectional ? n-1 : i;
             p.token = ids ? ids[p.streams>1 ? i/p.streams : i] : 0;
             for (uint r = 0; r < wm_groups(&op,batch); r++) {
                 kernels[op.kind]((float *)op.out+i*p.outStep, (const float *)op.x+i*p.xStep,

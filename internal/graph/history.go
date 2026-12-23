@@ -16,7 +16,7 @@ type HistoryRegion struct {
 	Slot, Offset       int // device binding and offset in 32-bit words
 	width, rows, group int
 	window             int
-	mutable            bool
+	mutable, recurrent bool
 }
 
 func (p *Program) HistoryLayout(limit int) HistoryLayout {
@@ -49,7 +49,7 @@ func (p *Program) HistoryLayout(limit int) HistoryLayout {
 		}
 		r := HistoryRegion{Buffer: v, group: 1}
 		if start, size := op.State(); size != 0 {
-			r.Offset, r.width, r.rows, r.mutable = start, size, 1, true
+			r.Offset, r.width, r.rows, r.mutable, r.recurrent = start, size, 1, true, true
 			if op.Kind == "conv" || op.Kind == "ik_conv" {
 				r.width, r.rows = op.Width, size/op.Width
 			}
@@ -130,4 +130,37 @@ func (h HistoryLayout) Transfer(ctx context.Context, tokens int, full bool, src 
 		}
 	}
 	return nil
+}
+
+// PrefixSource selects a reusable prompt in an idle session. External
+// means the caller will restore mutable state from a host checkpoint.
+type PrefixSource struct {
+	Session               Session
+	Tokens                []int
+	External, SavedWindow bool
+}
+
+// CopyPrefix visits only valid rows. Recurrent data always comes from the
+// prompt checkpoint. A sliding window can still be live after decoding, or
+// it may need the copy taken just before the first overwrite.
+func (h HistoryLayout) CopyPrefix(ctx context.Context, p PrefixSource, move func(r HistoryRegion, offset, words int, saved bool) error) error {
+	for _, r := range h {
+		if r.mutable && p.External {
+			continue
+		}
+		saved := r.recurrent || r.mutable && p.SavedWindow
+		start, words := r.span(len(p.Tokens), true)
+		for words > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n := min(words, r.rows*r.width-start)
+			if err := move(r, r.Offset+start, n, saved); err != nil {
+				return err
+			}
+			words -= n
+			start = 0
+		}
+	}
+	return ctx.Err()
 }
