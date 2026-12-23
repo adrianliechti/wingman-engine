@@ -45,6 +45,7 @@ type Options struct {
 	ExpertCacheBytes   int64  // GPU budget for Qwen4 or Gemma 4 routed experts, zero keeps all resident
 	CacheDir           string // packed weights, defaults to WeightsDir(), "-" disables disk caching
 	Parallel           int    // maximum active generations sharing the executor, 0/1 runs serially
+	PrefillQuantum     int    // maximum text tokens per scheduler turn, zero adapts to load
 	SessionCacheBytes  int64  // extra memory for idle generation sessions, zero keeps only the active session
 	SessionDiskBytes   int64  // maximum on-disk prompt history, zero disables persistence
 	SessionCacheDir    string // defaults to WINGMAN_HOME/cache/sessions when persistence is enabled
@@ -139,6 +140,9 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if opts.ExpertCacheBytes < 0 || opts.ExpertCacheBytes > 0 && opts.Backend != "cuda" && opts.Backend != "metal" {
 		return nil, errors.New("expert cache size must be non-negative and offloading requires CUDA or Metal")
+	}
+	if opts.PrefillQuantum < 0 || opts.PrefillQuantum > 0 && opts.Parallel <= 1 {
+		return nil, errors.New("a prefill quantum must be positive and requires parallel generation")
 	}
 	if opts.CUDAGraphs && opts.Backend != "cuda" {
 		return nil, errors.New("CUDA graphs require a CUDA backend")
@@ -323,7 +327,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("unknown backend %q", opts.Backend)
 	}
 	if opts.Parallel > 1 {
-		e.scheduler = newScheduler(opts.Parallel, e.run.Session())
+		e.scheduler = newScheduler(opts, e.run)
 	}
 	return e, nil
 }
@@ -655,7 +659,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		if stats != nil {
 			before = stats.GraphReplays()
 		}
-		scores, err := e.prefill(ctx, ids, mark, len(media.spans) == 0, r.Cache.TTL, &final)
+		scores, err := e.prefill(ctx, ids, mark, len(media.spans) == 0, r.Cache.TTL, &final, turn)
 		if err != nil {
 			e.resetPrefix()
 			yield(Chunk{}, err)

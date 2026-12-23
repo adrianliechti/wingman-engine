@@ -72,10 +72,19 @@ func (b *Executor) parallel(count, width int, work func(lo, hi int, row []float3
 
 // Forward updates the cache starting at pos and returns the final token's logits.
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
+	return b.forward(ctx, ids, pos, true)
+}
+
+func (b *Executor) Prefill(ctx context.Context, ids []int, pos, tail int) error {
+	_, err := b.forward(ctx, ids, pos, false)
+	return err
+}
+
+func (b *Executor) forward(ctx context.Context, ids []int, pos int, logits bool) ([]float32, error) {
 	p := b.p
 	b.growKV(pos + len(ids))
 	if (p.Config.Type == "gemma4" || p.Config.Type == "chatterbox_turbo") && len(ids) > 1 {
-		return b.batchedPrompt(ctx, ids, pos)
+		return b.batchedPrompt(ctx, ids, pos, logits)
 	}
 	for i, id := range ids {
 		if p.Lexical != nil {
@@ -84,7 +93,7 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 			}
 		}
 		end := len(p.Steps)
-		if i+1 < len(ids) {
+		if !logits || i+1 < len(ids) {
 			end = p.Output
 		}
 		start := 0

@@ -56,6 +56,7 @@ func main() {
 	expertMiB := flag.Int64("expert-cache-mib", 0, "GPU MiB for Qwen4 or Gemma 4 routed experts (0 keeps all resident)")
 	flag.StringVar(&opts.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	flag.IntVar(&opts.Parallel, "parallel", 1, "maximum active text generations sharing the model")
+	flag.IntVar(&opts.PrefillQuantum, "prefill-quantum", 0, "text prompt tokens per turn with -parallel > 1 (0 adapts to load)")
 	sessionMiB := flag.Int64("session-cache-mib", 0, "extra MiB for idle conversations selected by prompt_cache_key")
 	diskMiB := flag.Int64("session-disk-mib", 0, "MiB for persistent prompt snapshots (off by default)")
 	flag.StringVar(&opts.SessionCacheDir, "session-cache-dir", "", "private prompt snapshot directory (default WINGMAN_HOME/cache/sessions)")

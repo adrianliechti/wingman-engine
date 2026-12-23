@@ -61,6 +61,9 @@ func openSessionDisk(model string, o Options) (*sessionDisk, error) {
 	}
 	fmt.Fprintf(h, "%x %s %s %q %d %d %d %d %d %t %t %d\n", sessionMagic, runtime.GOOS, runtime.GOARCH, o.Backend,
 		o.Context, o.Bits, o.ExpertBits, o.ExpertGroupSize, o.KVBits, o.MTP, o.DraftTree, o.DraftTokens)
+	if o.Parallel > 1 {
+		fmt.Fprintf(h, "prefill-quantum=%d\n", o.PrefillQuantum)
+	}
 	for _, key := range []string{"WINGMAN_CUDA_BATCH", "WINGMAN_CUDA_GROUPED", "WINGMAN_CUDA_TENSOR", "WINGMAN_CUDA_ATTENTION", "WINGMAN_CUDA_FP4", "WINGMAN_CUDA_FP16", "WINGMAN_CUDA_MUSE_INT24", "WINGMAN_METAL_BATCH", "WINGMAN_METAL_GROUPED"} {
 		fmt.Fprintf(h, "%s=%q\n", key, os.Getenv(key))
 	}

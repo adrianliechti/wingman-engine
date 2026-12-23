@@ -25,7 +25,7 @@ type gemmaBatch struct {
 	matrix, product []float32
 }
 
-func (b *Executor) batchedPrompt(ctx context.Context, ids []int, pos int) ([]float32, error) {
+func (b *Executor) batchedPrompt(ctx context.Context, ids []int, pos int, logits bool) ([]float32, error) {
 	runner := *b
 	runner.values = maps.Clone(b.values)
 	g := gemmaBatch{Executor: &runner, ctx: ctx, pitch: b.p.Pitches(), data: map[*graph.Buffer][]float32{}}
@@ -40,7 +40,7 @@ func (b *Executor) batchedPrompt(ctx context.Context, ids []int, pos int) ([]flo
 			}
 		}
 		steps := b.p.Steps
-		if n < len(ids) {
+		if !logits || n < len(ids) {
 			steps = steps[:history]
 		}
 		if err := g.batch(ids[:n], pos, visual, steps); err != nil {

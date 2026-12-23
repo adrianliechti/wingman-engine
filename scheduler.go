@@ -17,6 +17,7 @@ var errClosed = errors.New("engine closed")
 type scheduler struct {
 	mu               sync.Mutex
 	parallel, active int
+	quantum, solo    int
 	busy             map[string]bool
 	waiting          []*admission
 	closed           bool
@@ -33,11 +34,36 @@ type admission struct {
 	err   error
 }
 
-func newScheduler(parallel int, first graph.Session) *scheduler {
-	return &scheduler{
-		parallel: parallel, busy: make(map[string]bool),
-		hot: cachedSession{state: first},
+func newScheduler(opts Options, run graph.Executor) *scheduler {
+	q, solo := opts.PrefillQuantum, opts.PrefillQuantum
+	if q == 0 {
+		solo = 128
+		if p, ok := run.(interface{ PrefillBatchSize() int }); ok {
+			solo = max(1, p.PrefillBatchSize())
+		}
+		q = solo
+		if opts.Backend == "cuda" {
+			q = min(q, 512)
+		}
 	}
+	return &scheduler{
+		parallel: opts.Parallel, quantum: q, solo: solo, busy: make(map[string]bool),
+		hot: cachedSession{state: run.Session()},
+	}
+}
+
+// An uncontended GPU prefill can use one full native batch. Check again
+// between batches so a newly admitted request gets a turn too.
+func (s *scheduler) nextQuantum() int {
+	if s.solo > s.quantum {
+		s.mu.Lock()
+		alone := s.active == 1
+		s.mu.Unlock()
+		if alone {
+			return s.solo
+		}
+	}
+	return s.quantum
 }
 
 func (s *scheduler) reserve(key string) {
@@ -123,6 +149,7 @@ type generation struct {
 	e                     *Engine
 	parked                cachedSession
 	started, paused       bool
+	promptLeft            int
 	atPause, otherReplays int
 }
 
@@ -157,6 +184,43 @@ func (g *generation) start(key string) error {
 	e.bind(next)
 	g.started = true
 	return nil
+}
+
+// Pause between text slices without manufacturing a cache checkpoint or
+// overwriting the final projection needed by the first draw. Boundaries
+// set by the caller and checkpoint interval count against the same quantum.
+func (g *generation) prefill(ctx context.Context, input []int, prompt bool) ([]float32, error) {
+	e := g.e
+	for len(input) > 0 {
+		if g.promptLeft == 0 {
+			g.pause()
+			g.resume()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			g.promptLeft = e.scheduler.nextQuantum()
+		}
+		n := min(len(input), g.promptLeft)
+		g.promptLeft -= n
+		if n == len(input) {
+			break
+		}
+		if !prompt {
+			e.protectWindow(n)
+		}
+		var err error
+		if p, ok := e.run.(graph.PrefixExecutor); ok {
+			err = p.Prefill(ctx, input[:n], len(e.prefix), len(input)-n)
+		} else {
+			_, err = e.run.Forward(ctx, input[:n], len(e.prefix))
+		}
+		if err != nil {
+			return nil, err
+		}
+		e.record(input[:n], n)
+		input = input[n:]
+	}
+	return e.advance(ctx, input, prompt)
 }
 
 func (g *generation) finish() {

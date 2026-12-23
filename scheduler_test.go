@@ -215,6 +215,7 @@ func checkParallelTokens(t *testing.T, opt Options) {
 	}
 	ref := open(opt)
 	opt.Parallel = 3
+	opt.PrefillQuantum = 7
 	e := open(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

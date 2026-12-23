@@ -1388,6 +1388,8 @@ The server queues excess requests. A nonempty `prompt_cache_key` serializes turn
 
 The scheduler releases the executor after each output token, including hidden reasoning. A slow reader keeps its active slot while other admitted requests make progress. Cancel unused requests or break out of the Go iterator to release the slot. Closing the engine rejects queued requests and waits for active iterators to return.
 
+Long text prompts yield after one native GPU batch or 128 tokens on CPU. With multiple active requests, CUDA caps its turn at 512 tokens. Set `-prefill-quantum 256` (`Options.PrefillQuantum`) to use a fixed upper bound with `-parallel` greater than one. Smaller values shorten pauses for other readers and can slow down prompt processing. Changing the batch size can affect rounding and token selection. Prompts containing media stay intact to preserve attention across image patches.
+
 ### Paged KV memory
 
 Use `-paged-kv` (`Options.PagedKV`) in the CLI or server to reserve the context address range and commit physical pages as linear keys, values and predictor history grow. An edit or a new conversation can give back unused suffix pages. Sliding windows, recurrent state, sparse indexes and small buffers keep their ordinary allocations. This option works with FP32, INT8 and INT4 KV and keeps prompt snapshots compatible with unpaged runs.

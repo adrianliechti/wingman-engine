@@ -165,6 +165,19 @@ func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, 
 	return b.execute(ctx, b.commands, ids, pos, b.logits, true)
 }
 
+func (b *Executor) PrefillBatchSize() int { return b.chunk }
+
+func (b *Executor) Prefill(ctx context.Context, ids []int, pos, tail int) error {
+	b.rewindDraft(max(0, pos-1))
+	commands := b.commands
+	// A short tail may still depend on assistant-only sliding history.
+	if b.historyOps > 0 && tail >= b.minTail {
+		commands = commands[:b.historyOps]
+	}
+	_, err := b.execute(ctx, commands, ids, pos, nil, true)
+	return err
+}
+
 func (b *Executor) execute(ctx context.Context, commands []C.wm_op, ids []int, pos int, scores []float32, target bool) ([]float32, error) {
 	return b.dispatch(ctx, commands, ids, pos, scores, target, nil)
 }
