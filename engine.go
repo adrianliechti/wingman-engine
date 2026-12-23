@@ -601,6 +601,13 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			measurement.err = err
 			yield(Chunk{}, err)
 		}
+		emit := func(c Chunk) bool {
+			more := yield(c, nil)
+			if !more {
+				measurement.err = context.Canceled
+			}
+			return more
+		}
 		r := request
 		constraint, err := e.constrain(&r)
 		if err != nil {
@@ -804,7 +811,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 					return
 				}
 				if done {
-					if !yield(out, nil) {
+					if !emit(out) {
 						return
 					}
 					final.Finish = EndTurn
@@ -825,11 +832,11 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 					return
 				}
 				if call != nil {
-					if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
+					if pending != "" && !emit(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}) {
 						return
 					}
 					pending = ""
-					if !yield(Chunk{ToolCall: call}, nil) {
+					if !emit(Chunk{ToolCall: call}) {
 						return
 					}
 				}
@@ -844,7 +851,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			pending += piece
 			text, rest, stop := splitOutput(pending, r.Stop)
 			pending = rest
-			if text != "" && !yield(Chunk{Text: text}, nil) {
+			if text != "" && !emit(Chunk{Text: text}) {
 				return
 			}
 			if stop != "" {
@@ -853,7 +860,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				break
 			}
 		}
-		if pending != "" && !yield(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}, nil) {
+		if pending != "" && !emit(Chunk{Text: strings.ToValidUTF8(pending, "\ufffd")}) {
 			return
 		}
 		if turn != nil {
@@ -868,8 +875,8 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				final.CUDAGraphReplays -= turn.otherReplays
 			}
 		}
-		measurement.completed = true
 		yield(final, nil)
+		measurement.completed = true
 	}
 }
 

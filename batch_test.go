@@ -280,6 +280,9 @@ func TestBatchPanic(t *testing.T) {
 	if !slices.Contains(got, failure) || !slices.Contains(got, errBatchInterrupted) {
 		t.Fatalf("want original panic and peer failure, got %v", got)
 	}
+	if m := e.Metrics(); m.Failed != 2 || m.Canceled != 0 || m.Active != 0 {
+		t.Fatalf("after batch panic: failed=%d canceled=%d active=%d", m.Failed, m.Canceled, m.Active)
+	}
 	for _, key := range []string{"a", "b"} {
 		r := schedulerRequest(key)
 		r.Messages[0].Text = key
