@@ -1395,12 +1395,28 @@ Long text prompts yield after one native GPU batch or 128 tokens on CPU. With mu
 #### Measure concurrent generation
 
 ```sh
-task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 CLIENTS=4 PARALLEL=4 GENERATE=48 RUNS=3
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=metal CONTEXT=4096 CLIENTS=4 PARALLEL=4 \
+  EXPERT_GROUP_SIZE=64 KV_BITS=8 GENERATE=32 RUNS=3
+task bench-serving MODEL=Qwen4-35B-A3B BACKEND=cuda CONTEXT=4096 CLIENTS=4 PARALLEL=4 \
+  EXPERT_GROUP_SIZE=32 KV_BITS=32 GENERATE=48 RUNS=3
 ```
 
 [This benchmark](serving_bench_test.go) releases `CLIENTS` requests together. It first serves them one at a time, then admits up to `PARALLEL` at once. Set `CLIENTS` higher than `PARALLEL` to include queued work. Each client gets the same numbered city-list prompt on every run and a fresh cache key. Each engine warms up with a separate prompt. All runs must match the first serial run’s greedy token IDs and finish reason for each client.
 
 Output tokens/s includes queueing, prefill and decoding through the last completion. `all_first_ms` measures how long it takes for every client to sample its first token. The task reports medians across runs and sums generated tokens and batched decode steps. The first token comes from prefill and is excluded from the step count. Model loading, warmup and HTTP overhead are outside the timing. Use `KV_BITS=8 PAGED_KV=1` to test paged INT8 KV or `PREFILL_QUANTUM=16` to split the parallel prefill turns.
+
+We ran Qwen4-35B-A3B with INT4 weights, automatic prefill sizing and paging off. Set both `CLIENTS` and `PARALLEL` to 8 to repeat the larger runs. Each pair shows **serial → parallel** medians. The last two columns total three parallel runs. All token IDs and finish reasons matched.
+
+| Device | Clients | Output tokens/s | All first tokens (ms) | Generated tokens | Batched / total decode steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Apple M4 32 GB, Metal | 4 | 18.00 → 27.42 | 5,660.15 → 1,597.83 | 384 | 372 / 372 |
+| Apple M4 32 GB, Metal | 8 | 17.60 → 26.63 | 13,113.60 → 3,211.31 | 768 | 744 / 744 |
+| NVIDIA GB10, CUDA | 4 | 46.68 → 87.34 | 3,194.90 → 488.12 | 576 | 564 / 564 |
+| NVIDIA GB10, CUDA | 8 | 46.84 → 98.89 | 7,289.35 → 998.90 | 1,152 | 1,128 / 1,128 |
+
+Throughput was highest at four clients on the M4 and eight on the GB10 in these runs.
+
+In a separate GB10 test, a 1,212-token prompt requesting two output tokens arrived after token three of a 48-token response. Splitting the prompt at the default CUDA quantum reduced the median longest pause in that response from 617 to 330 ms compared with one unsliced scheduler turn. Median time for the pair grew from 1.64 to 1.83 seconds across three runs with matching outputs.
 
 ### Paged KV memory
 
