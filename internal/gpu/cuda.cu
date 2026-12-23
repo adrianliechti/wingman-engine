@@ -360,7 +360,7 @@ static int wm_dispatch(void *device, const wm_tree *tree, const wm_op *ops, int 
         for (int j=0; j<count && rc==cudaSuccess; j++) {
             const wm_op &op=ops[j];
             if (op.output && !logits) break;
-            if (uint(pos+n)<=op.minPosition) continue;
+            if (wm_skip(&op,pos,n)) continue;
             wm_params p=wm_batch(&op,pos,n);
             p.token=ids ? ids[0] : 0;
             p.decode=d->graph.capturing ? tokens : nullptr;

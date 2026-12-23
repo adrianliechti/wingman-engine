@@ -27,6 +27,10 @@ typedef struct {
     unsigned int groups, output, minPosition;
     void *out, *x, *y, *weight;
     wm_params params;
+    // Independent decode uses one row for a private history operation
+    // and several rows for shared projections. Zero is ordinary dispatch.
+    unsigned int decodeRows;
+    unsigned int offset[4]; // Metal buffer offsets in 32-bit elements
 } wm_op;
 
 // The projected gates are consumed immediately by the four-stream
@@ -108,8 +112,17 @@ unsigned int wm_fused_prompt_limit(void *device, const wm_op *ops, int count);
 
 // Layer-major dispatch. The output mixer and vocabulary head only see the
 // last row. Stateful scans handle all rows inside a single invocation.
+static inline int wm_skip(const wm_op *op, int pos, int n) {
+    return op->decodeRows == 1 ? op->params.position < op->minPosition :
+           (unsigned int)(pos+n) <= op->minPosition;
+}
+
 static inline wm_params wm_batch(const wm_op *op, int pos, int n) {
     wm_params p = op->params;
+    if (op->decodeRows == 1) {
+        pos = p.position;
+        n = 1;
+    }
     p.position = p.origin = pos;
     p.first = op->output ? n-1 : 0;
     p.batch = p.iteration ? 1 : n-p.first;
