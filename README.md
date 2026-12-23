@@ -1433,9 +1433,12 @@ In a second terminal, run `curl -fsS http://127.0.0.1:8080/metrics`. Embedded Go
 | `requests_total`, `requests_completed_total`, `requests_canceled_total`, `requests_failed_total` | Started requests and their outcomes. Breaking the iterator before its terminal chunk counts as cancellation |
 | `queue_duration_seconds`, `time_to_first_token_seconds`, `request_duration_seconds` | Histograms from iterator start until first admission or queue exit, first sampled target token (including hidden reasoning), and iterator exit including reader waits |
 | `input_tokens_total`, `cached_tokens_total`, `cache_write_tokens_total`, `output_tokens_total` | Completed prompt counts and generated target tokens, including hidden and stop tokens |
+| `shared_tokens_total`, `shared_kv_bytes_total` | Tokens reused across keys (included in `cached_tokens_total`) and cumulative CUDA KV page bytes mapped across keys at prefill. Each reuse counts again |
 | `decode_batches_total`, `batched_tokens_total` | Successful multi-session submissions and the number of token rows in them |
-| `active_session_bytes`, `session_cache_idle_bytes` | Estimated history bytes at prompt completion and bytes charged to the idle cache. These exclude shared weights and workspace |
+| `active_session_bytes`, `session_cache_idle_bytes` | Estimated history bytes at prompt completion and bytes charged to the idle cache. Each session counts its full mapped pages. These exclude shared weights and workspace |
 | `session_cache_evictions_total`, `session_cache_expirations_total` | Histories discarded under memory pressure and histories discarded after expiration |
+| `expert_weight_bytes`, `expert_device_bytes` | Size of all routed expert weights at the chosen precision and GPU bytes allocated for them, including staging |
+| `expert_upload_bytes_total`, `expert_cache_hits_total`, `expert_cache_misses_total` | On-demand GPU transfers and cache lookups during offload. Each layer counts a selected expert once per batch |
 
 The endpoint also reports disk snapshot reads and writes in bytes, CUDA graph replays, draft proposals, accepted draft tokens and verification calls.
 

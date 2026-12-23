@@ -10,12 +10,16 @@ import (
 // Metrics is a point-in-time snapshot of generation activity for one
 // engine. Counters are cumulative across requests and remain available
 // after Close. Active and queued include iterators that started running.
+// SharedTokens is included in CachedTokens. SharedKVBytes counts CUDA
+// pages at each cross-key reuse, even when multiple requests map a page.
 type Metrics struct {
 	Requests, Completed, Canceled, Failed                           uint64
 	Active, Queued                                                  int
 	InputTokens, CachedTokens, CacheWriteTokens, OutputTokens       uint64
+	SharedTokens, SharedKVBytes                                     uint64
 	DecodeBatches, BatchedTokens                                    uint64
 	CUDAGraphReplays, ProposedTokens, AcceptedTokens, Verifications uint64
+	ExpertCache                                                     ExpertCacheStats
 	DiskReadBytes, DiskWriteBytes                                   uint64
 	CacheEvictions, CacheExpirations                                uint64
 	IdleSessions                                                    int
@@ -60,6 +64,7 @@ func (e *Engine) Metrics() Metrics {
 	e.stats.mu.Lock()
 	m := e.stats.data
 	e.stats.mu.Unlock()
+	m.ExpertCache = e.ExpertCacheStats()
 	for _, h := range []*DurationHistogram{&m.QueueTime, &m.TimeToFirstToken, &m.RequestTime} {
 		var total uint64
 		for i, d := range durationLimits {
@@ -112,6 +117,8 @@ func (r *requestMetrics) prompt(c Chunk, bytes int64) {
 	s.data.InputTokens += uint64(c.InputTokens)
 	s.data.CachedTokens += uint64(c.CachedTokens)
 	s.data.CacheWriteTokens += uint64(c.CacheWriteTokens)
+	s.data.SharedTokens += uint64(c.SharedTokens)
+	s.data.SharedKVBytes += uint64(c.SharedKVBytes)
 	s.data.DiskReadBytes += uint64(c.DiskReadBytes)
 	s.data.DiskWriteBytes += uint64(c.DiskWriteBytes)
 	s.mu.Unlock()

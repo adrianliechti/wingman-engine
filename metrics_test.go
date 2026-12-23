@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -93,6 +94,65 @@ func TestMetricsSpeculation(t *testing.T) {
 	m := e.Metrics()
 	if err != nil || m.ProposedTokens == 0 || m.ProposedTokens != uint64(c.Speculation.Proposed) || m.AcceptedTokens != uint64(c.Speculation.Accepted) || m.Verifications != uint64(c.Speculation.Verifications) {
 		t.Fatal(c, m, err)
+	}
+}
+
+func TestMetricsSharedPrefix(t *testing.T) { checkCacheMetrics(t, Options{}) }
+
+func TestMetricsSharedPages(t *testing.T) {
+	// CPU and Metal copy prefixes. Exercise CUDA page accounting on every host.
+	var e Engine
+	for range 2 {
+		r := e.stats.begin()
+		r.admit()
+		r.prompt(Chunk{InputTokens: 128, CachedTokens: 128, SharedTokens: 128, SharedKVBytes: 64 << 10}, 128<<10)
+		r.finish()
+	}
+	if m := e.Metrics(); m.ActiveSessionBytes != 0 || m.SharedKVBytes != 128<<10 || m.SharedTokens != 256 {
+		t.Fatal(m)
+	}
+}
+
+func TestGPUCacheMetrics(t *testing.T) {
+	backend := os.Getenv("WINGMAN_TEST_GPU")
+	if backend != "metal" && backend != "cuda" {
+		t.Skip("run task test-gpu")
+	}
+	// Only one of the two 30 KiB routed layers fits, forcing uploads on demand.
+	checkCacheMetrics(t, Options{Backend: backend, Bits: 8, ExpertBits: 4, ExpertCacheBytes: 32 << 10, CacheDir: "-"})
+}
+
+func checkCacheMetrics(t *testing.T, o Options) {
+	o.Parallel, o.SessionCacheBytes = 2, 32<<20
+	o.PagedKV, o.SharedPrefix = true, true
+	e := fixture(t, o)
+	n := prefixRequest(t, e, schedulerRequest("source"), 0).InputTokens
+	next, stop := iter.Pull2(e.Generate(context.Background(), schedulerRequest("slow")))
+	defer stop()
+	if c, err, ok := next(); !ok || err != nil || c.Text != "O" {
+		t.Fatal(c, err)
+	}
+	paused := e.Metrics()
+	if paused.Active != 1 || paused.ActiveSessionBytes <= 0 || paused.SharedTokens != uint64(n) || paused.ExpertCache != e.ExpertCacheStats() {
+		t.Fatal(paused)
+	}
+	// A second fork reuses the same donor. Its retry is a local cache hit.
+	fork := prefixRequest(t, e, schedulerRequest("other"), n)
+	prefixRequest(t, e, schedulerRequest("other"), 0)
+	stop()
+	m := e.Metrics()
+	if m.CachedTokens != uint64(3*n) || m.SharedTokens != uint64(2*n) ||
+		m.SharedKVBytes != paused.SharedKVBytes+uint64(fork.SharedKVBytes) || m.ActiveSessionBytes != 0 {
+		t.Fatal(m)
+	}
+	if s := m.ExpertCache; o.ExpertCacheBytes > 0 {
+		if s.DeviceBytes > o.ExpertCacheBytes || s.WeightBytes != 2*s.DeviceBytes || s.Misses == 0 || s.UploadBytes <= paused.ExpertCache.UploadBytes {
+			t.Fatalf("expert cache before %+v after %+v", paused.ExpertCache, s)
+		}
+	}
+	e.Close()
+	if closed := e.Metrics(); closed.ExpertCache != m.ExpertCache || closed.SharedTokens != m.SharedTokens || closed.SharedKVBytes != m.SharedKVBytes {
+		t.Fatal("lost cache counters on close")
 	}
 }
 

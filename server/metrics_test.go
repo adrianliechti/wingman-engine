@@ -83,3 +83,24 @@ func TestMetrics(t *testing.T) {
 	}
 	stop()
 }
+
+func TestMetricsCaches(t *testing.T) {
+	var out strings.Builder
+	writeMetrics(&out, engine.Metrics{
+		SharedTokens: 23, SharedKVBytes: 65536,
+		ExpertCache: engine.ExpertCacheStats{WeightBytes: 8192, DeviceBytes: 4096, UploadBytes: 12288, Hits: 7, Misses: 12},
+	})
+	for _, line := range []string{
+		"shared_tokens_total 23",
+		"shared_kv_bytes_total 65536",
+		"expert_weight_bytes 8192",
+		"expert_device_bytes 4096",
+		"expert_upload_bytes_total 12288",
+		"expert_cache_hits_total 7",
+		"expert_cache_misses_total 12",
+	} {
+		if !strings.Contains(out.String(), "\nwingman_engine_"+line+"\n") {
+			t.Errorf("missing %q", line)
+		}
+	}
+}
