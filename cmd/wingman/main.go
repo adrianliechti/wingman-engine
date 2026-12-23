@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"time"
@@ -79,6 +80,7 @@ func run(command string, args []string) error {
 	f.IntVar(&opt.Bits, "bits", 4, "0 for source, 4/8 for Qwen4 and Gemma 4, 4 for packed Muse, Inkling or Mistral, 8 for Mistral INT8 dense")
 	f.IntVar(&opt.ExpertBits, "expert-bits", 0, "Qwen4 or Gemma 4 routed expert bits (4 or 8, 0 inherits -bits)")
 	f.IntVar(&opt.ExpertGroupSize, "expert-group-size", 0, "Qwen4 or Gemma 4 INT4 routed expert group size (32 or 64, default 32)")
+	expertMiB := f.Int64("expert-cache-mib", 0, "GPU MiB for Qwen4 or Gemma 4 routed experts (0 keeps all resident)")
 	f.StringVar(&opt.CacheDir, "cache", "", "packed weights (default WINGMAN_HOME/cache/weights, - disables)")
 	prompt := f.String("prompt", "", "user prompt")
 	var files []attachment
@@ -97,6 +99,10 @@ func run(command string, args []string) error {
 	f.StringVar(&req.ReasoningEffort, "reasoning-effort", "", "off, minimal, low, medium, high, xhigh or max (overrides -thinking)")
 	f.Func("stop", "stop sequence (repeatable)", func(s string) error { req.Stop = append(req.Stop, s); return nil })
 	f.Parse(args)
+	if *expertMiB < 0 || *expertMiB > math.MaxInt64>>20 {
+		return fmt.Errorf("invalid -expert-cache-mib")
+	}
+	opt.ExpertCacheBytes = *expertMiB << 20
 	if *prompt == "" || f.NArg() != 0 {
 		return fmt.Errorf("expected [-model NAME_OR_DIR] -prompt TEXT")
 	}
@@ -136,6 +142,10 @@ func run(command string, args []string) error {
 		}
 		if chunk.Finish != "" {
 			fmt.Println()
+			if opt.ExpertCacheBytes > 0 {
+				s := model.ExpertCacheStats()
+				fmt.Fprintf(os.Stderr, "routed experts · %d/%d bytes on GPU · %d uploaded bytes · %d hits · %d misses\n", s.DeviceBytes, s.WeightBytes, s.UploadBytes, s.Hits, s.Misses)
+			}
 			if opt.CUDAGraphs {
 				fmt.Fprintf(os.Stderr, "%d CUDA graph replays\n", chunk.CUDAGraphReplays)
 			}

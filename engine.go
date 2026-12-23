@@ -41,6 +41,7 @@ type Options struct {
 	Bits               int    // 0 keeps source precision, 4/8 pack Qwen4 or Gemma 4, 8 packs Mistral dense weights
 	ExpertBits         int    // Qwen4 or Gemma 4 routed experts only, 0 inherits Bits
 	ExpertGroupSize    int    // Qwen4 or Gemma 4 INT4 routed experts only, 0/32 for standard or 64 to save memory
+	ExpertCacheBytes   int64  // GPU budget for Qwen4 or Gemma 4 routed experts, zero keeps all resident
 	CacheDir           string // packed weights, defaults to WeightsDir(), "-" disables disk caching
 	SessionCacheBytes  int64  // extra memory for idle generation sessions, zero keeps only the active session
 	SessionDiskBytes   int64  // maximum on-disk prompt history, zero disables persistence
@@ -121,6 +122,7 @@ type Engine struct {
 	limit         int
 	slot          chan struct{}
 	run           graph.Executor
+	experts       *gpu.ExpertCounters
 	draftTokens   int
 	draftTree     bool
 	gpuSampling   bool
@@ -129,6 +131,9 @@ type Engine struct {
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.ExpertCacheBytes < 0 || opts.ExpertCacheBytes > 0 && opts.Backend != "cuda" && opts.Backend != "metal" {
+		return nil, errors.New("expert cache size must be non-negative and offloading requires CUDA or Metal")
+	}
 	if opts.CUDAGraphs && opts.Backend != "cuda" {
 		return nil, errors.New("CUDA graphs require a CUDA backend")
 	}
@@ -161,6 +166,10 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	hasExperts := c.Q4 != nil || c.Gemma != nil && c.Gemma.MoE
+	if opts.ExpertCacheBytes > 0 && !hasExperts {
+		return nil, errors.New("expert offloading requires Qwen4 or Gemma 4 MoE")
+	}
 	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
 		return openJina(dir, c, opts)
 	}
@@ -170,7 +179,6 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err = c.validate(); err != nil {
 		return nil, err
 	}
-	hasExperts := c.Q4 != nil || c.Gemma != nil && c.Gemma.MoE
 	if opts.ExpertBits != 0 && (!hasExperts || opts.ExpertBits != 4 && opts.ExpertBits != 8) {
 		return nil, errors.New("expert bits must be 4 or 8 and require Qwen4 or Gemma 4 MoE")
 	}
@@ -299,11 +307,21 @@ func Open(dir string, opts Options) (*Engine, error) {
 		if err != nil {
 			return nil, err
 		}
+		if counter, ok := e.run.(interface{ ExpertCache() *gpu.ExpertCounters }); ok {
+			e.experts = counter.ExpertCache()
+		}
 	default:
 		return nil, fmt.Errorf("unknown backend %q", opts.Backend)
 	}
 	return e, nil
 }
+
+// ExpertCacheStats counts Qwen4 and Gemma 4 routed weights on a single GPU.
+type ExpertCacheStats = gpu.ExpertCacheStats
+
+// ExpertCacheStats returns allocation sizes and cumulative transfers across
+// all sessions. It is safe to call during generation and after Close.
+func (e *Engine) ExpertCacheStats() ExpertCacheStats { return e.experts.Snapshot() }
 
 // Task returns the inference method supported by this checkpoint.
 func (e *Engine) Task() string {

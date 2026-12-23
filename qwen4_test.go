@@ -79,12 +79,16 @@ func TestQwenExpertBits(t *testing.T) {
 	}
 	for _, opt := range []Options{
 		{ExpertBits: -1}, {ExpertBits: 3},
+		{ExpertCacheBytes: -1, Backend: "cuda"}, {ExpertCacheBytes: 512 << 20, Backend: "cpu"},
 		{Bits: 4, ExpertGroupSize: 48}, {Bits: 4, ExpertBits: 8, ExpertGroupSize: 64},
 		{ExpertGroupSize: 64},
 	} {
 		if _, err := Open(dir, opt); err == nil {
 			t.Fatalf("accepted %+v", opt)
 		}
+	}
+	if _, err := Open(museFixture(t), Options{ExpertCacheBytes: 512 << 20, Backend: "metal"}); err == nil || !strings.Contains(err.Error(), "offloading") {
+		t.Fatalf("expected unsupported expert cache on Muse: %v", err)
 	}
 	if _, err := Open(museFixture(t), Options{Bits: 4, ExpertGroupSize: 64}); err == nil {
 		t.Fatal("accepted expert group size on Muse")

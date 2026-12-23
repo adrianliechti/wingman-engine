@@ -29,16 +29,21 @@ func modelOptions(t *testing.T, backend string) Options {
 		return n
 	}
 	group := number("WM_EXPERT_GROUP_SIZE", 0)
+	expertMiB := int64(number("WM_EXPERT_CACHE_MIB", 0))
+	if expertMiB < 0 || expertMiB > math.MaxInt64>>20 {
+		t.Fatal("invalid EXPERT_CACHE_MIB")
+	}
 	if group != 0 {
 		fmt.Printf("INT4 routed expert group size %d\n", group)
 	}
 	return Options{
-		Backend:         backend,
-		Context:         number("WM_CONTEXT", 0),
-		Bits:            number("WM_BITS", 4),
-		ExpertBits:      number("WM_EXPERT_BITS", 0),
-		ExpertGroupSize: group,
-		KVBits:          number("WM_KV_BITS", 32),
+		Backend:          backend,
+		Context:          number("WM_CONTEXT", 0),
+		Bits:             number("WM_BITS", 4),
+		ExpertBits:       number("WM_EXPERT_BITS", 0),
+		ExpertGroupSize:  group,
+		ExpertCacheBytes: expertMiB << 20,
+		KVBits:           number("WM_KV_BITS", 32),
 	}
 }
 
@@ -116,6 +121,9 @@ func TestThroughput(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Printf("open %v  context %d\n", time.Since(started).Round(time.Millisecond), e.limit)
+	if s := e.ExpertCacheStats(); s.WeightBytes > 0 {
+		fmt.Printf("routed experts %d/%d bytes on GPU\n", s.DeviceBytes, s.WeightBytes)
+	}
 	defer func() {
 		start := time.Now()
 		e.Close()
@@ -224,7 +232,14 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 		}
 		return best
 	}
+	previous := e.ExpertCacheStats()
 	report := func(tokens int) {
+		if verbose && previous.DeviceBytes < previous.WeightBytes {
+			s := e.ExpertCacheStats()
+			fmt.Printf("  routed experts %d bytes uploaded, %d hits, %d misses\n",
+				s.UploadBytes-previous.UploadBytes, s.Hits-previous.Hits, s.Misses-previous.Misses)
+			previous = s
+		}
 		if profiler, ok := e.run.(interface{ BenchmarkStats(int) string }); ok {
 			stats := profiler.BenchmarkStats(tokens)
 			if verbose {
