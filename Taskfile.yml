@@ -196,12 +196,17 @@ tasks:
 
   bench-serving:
     desc: Compare serial and concurrent greedy generation on the same requests
+    vars:
+      SHARING: '{{default "0" .SHARED_PREFIX}}'
+      WIDTH: '{{ternary "1" "4" (eq .SHARING "1")}}'
     env:
-      WM_CLIENTS: '{{default "4" .CLIENTS}}'
-      WM_PARALLEL: '{{default "4" .PARALLEL}}'
+      WM_CLIENTS: '{{default .WIDTH .CLIENTS}}'
+      WM_PARALLEL: '{{default .WIDTH .PARALLEL}}'
       WM_PREFILL_QUANTUM: '{{default "0" .PREFILL_QUANTUM}}'
       WM_PAGED_KV: '{{default "0" .PAGED_KV}}'
-      WM_GENERATE: '{{default "48" .GENERATE}}'
+      WM_SESSION_CACHE_MIB: '{{default "0" .SESSION_CACHE_MIB}}'
+      WM_SHARED_PREFIX: '{{.SHARING}}'
+      WM_GENERATE: '{{default (ternary "4" "48" (eq .SHARING "1")) .GENERATE}}'
       WM_RUNS: '{{default "3" .RUNS}}'
     cmds:
       - env {{.MODEL_ENV}} ./scripts/build.sh bench-serving "$WM_BACKEND"

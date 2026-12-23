@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ type servingResult struct {
 
 // All clients arrive together. The common clock includes queueing, prefill,
 // sampling and decoding but excludes model loading and goroutine creation.
-func servingWave(t *testing.T, e *Engine, clients, run, limit int) ([]servingResult, time.Duration) {
+func servingWave(t *testing.T, e *Engine, clients, run, limit int, passage string) ([]servingResult, time.Duration) {
 	t.Helper()
 	cities := []string{"Paris", "Zürich", "Berlin", "Madrid", "Rome", "Oslo", "Tokyo", "Singapore"}
 	results := make([]servingResult, clients)
@@ -28,11 +29,32 @@ func servingWave(t *testing.T, e *Engine, clients, run, limit int) ([]servingRes
 	done.Add(clients)
 	gate := make(chan struct{})
 	var start time.Time
+	var expected int
 	for i := range results {
 		r := Request{
 			Cache:     CacheControl{Key: fmt.Sprintf("run-%d-client-%d", run, i)},
-			Prompt:    fmt.Sprintf("Notebook %d. List 100 different cities with the name of their country.\n1. %s", i, cities[i%len(cities)]),
 			MaxTokens: limit,
+		}
+		if passage == "" {
+			r.Prompt = fmt.Sprintf("Notebook %d. List 100 different cities with the name of their country.\n1. %s", i, cities[i%len(cities)])
+		} else {
+			// Seed a different key before timing either side of the comparison.
+			prefix := fmt.Sprintf("Experiment number %d. Summarize this text.\n%s\n", run-1, passage)
+			r.Cache.Explicit, r.Cache.ThroughMessage, r.Cache.ThroughByte = true, 1, len(prefix)
+			r.Messages = []Message{{Role: "user", Text: prefix + "How many stations are there?"}}
+			_, seed, err := collect(e, r)
+			mark := seed.CachedTokens + seed.CacheWriteTokens
+			if err != nil || mark <= 0 || mark >= seed.InputTokens || seed.Finish == ContextLimit {
+				t.Fatalf("invalid prefix seed %+v, err=%v", seed, err)
+			}
+			if e.sharedPrefix {
+				if seed.SessionBytes > e.sessions.budget {
+					t.Fatalf("seed needs %d bytes, increase SESSION_CACHE_MIB", seed.SessionBytes)
+				}
+				expected = mark
+			}
+			r.Cache.Key += "-probe"
+			r.Messages[0].Text = prefix + "Which day do they meet?"
 		}
 		go func() {
 			defer done.Done()
@@ -66,7 +88,10 @@ func servingWave(t *testing.T, e *Engine, clients, run, limit int) ([]servingRes
 			t.Fatalf("run %d client %d failed with %v", run, i, v.err)
 		}
 		c := v.end
-		if c.Finish == "" || c.Finish == ContextLimit || c.CachedTokens != 0 || c.OutputTokens != len(v.ids) ||
+		if c.CachedTokens != expected || c.SharedTokens != expected || expected > 0 && c.CacheWriteTokens != 0 {
+			t.Fatalf("run %d client %d expected %d shared tokens, got %+v", run, i, expected, c)
+		}
+		if c.Finish == "" || c.Finish == ContextLimit || c.OutputTokens != len(v.ids) ||
 			c.BatchedTokens < 0 || c.BatchedTokens >= c.OutputTokens {
 			t.Fatalf("run %d client %d produced unexpected usage %+v", run, i, c)
 		}
@@ -80,7 +105,7 @@ func servingMedian(values []float64) float64 {
 }
 
 // TestServingThroughput compares each client's raw token sequence and finish
-// against its first serial run. A different completion is a failed comparison
+// against its serial reference. A different completion is a failed comparison
 // even when the two runs generate the same number of tokens.
 func TestServingThroughput(t *testing.T) {
 	backend := os.Getenv("WINGMAN_SERVING")
@@ -98,9 +123,23 @@ func TestServingThroughput(t *testing.T) {
 	runs := benchmarkNumber(t, "WM_RUNS", 1, 100)
 	opts := modelOptions(t, backend)
 	opts.PagedKV = benchmarkFlag(t, "WM_PAGED_KV")
+	if os.Getenv("WM_SESSION_CACHE_MIB") != "" {
+		opts.SessionCacheBytes = int64(benchmarkNumber(t, "WM_SESSION_CACHE_MIB", 0, 1<<30)) << 20
+	}
+	var passage string
+	if benchmarkFlag(t, "WM_SHARED_PREFIX") {
+		if opts.SessionCacheBytes == 0 || clients != 1 || parallel != 1 {
+			t.Fatal("SHARED_PREFIX requires SESSION_CACHE_MIB > 0, CLIENTS=1 and PARALLEL=1")
+		}
+		data, err := os.ReadFile("testdata/bench.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		passage = strings.Repeat(string(data)+"\n", 4)
+	}
 	fmt.Printf("model=%s backend=%s bits=%d kv=%d paged=%t clients=%d generate=%d runs=%d\n", model, backend, opts.Bits, opts.KVBits, opts.PagedKV, clients, limit, runs)
 
-	var reference []servingResult
+	reference := make([][]servingResult, runs)
 	measure := func(o Options) {
 		t.Helper()
 		e, err := Open(model, o)
@@ -113,17 +152,31 @@ func TestServingThroughput(t *testing.T) {
 			t.Fatal(err)
 		}
 		fmt.Printf("parallel=%d context=%d prefill_quantum=%d\n", o.Parallel, e.limit, o.PrefillQuantum)
+		if o.SessionCacheBytes > 0 {
+			s := e.ExpertCacheStats()
+			fmt.Printf("shared_prefix=%t session_cache_mib=%d routed_expert_device_bytes=%d routed_expert_weight_bytes=%d\n",
+				o.SharedPrefix, o.SessionCacheBytes>>20, s.DeviceBytes, s.WeightBytes)
+		}
 		fmt.Println("run output batched/steps all_first_ms wall_s output_tok/s")
 		rates, firsts := make([]float64, runs), make([]float64, runs)
 		total, grouped := 0, 0
 		for run := range runs {
-			rows, elapsed := servingWave(t, e, clients, run+1, limit)
-			if reference == nil {
-				reference = rows
+			rows, elapsed := servingWave(t, e, clients, run+1, limit, passage)
+			index := 0
+			if passage != "" {
+				index = run // Each round has a different experiment number.
+			}
+			if reference[index] == nil {
+				reference[index] = rows
 			}
 			output, batched := 0, 0
 			for i, v := range rows {
-				ref := reference[i]
+				if o.SessionCacheBytes > 0 {
+					c := v.end
+					fmt.Printf("run=%d client=%d session_bytes=%d shared_tokens=%d/%d shared_kv_bytes=%d\n",
+						run+1, i, c.SessionBytes, c.SharedTokens, c.InputTokens, c.SharedKVBytes)
+				}
+				ref := reference[index][i]
 				if !slices.Equal(v.ids, ref.ids) || v.end.Finish != ref.end.Finish {
 					n := commonTokens(v.ids, ref.ids)
 					t.Errorf("parallel=%d run=%d client=%d matched %d tokens, next ID %v vs %v, length %d vs %d, finish %q vs %q",
@@ -143,7 +196,10 @@ func TestServingThroughput(t *testing.T) {
 	}
 	opts.Parallel = 1
 	measure(opts)
-	if parallel > 1 {
+	if passage != "" {
+		opts.SharedPrefix = true
+		measure(opts)
+	} else if parallel > 1 {
 		opts.Parallel, opts.PrefillQuantum = parallel, quantum
 		measure(opts)
 	}
