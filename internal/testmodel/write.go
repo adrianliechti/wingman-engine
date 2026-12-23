@@ -24,6 +24,10 @@ func Vision(dir string) error { return build(dir, false, 32, 16, false, true) }
 // 4-bit mixer projections while keeping the checkpoint small.
 func Wide(dir string) error { return build(dir, false, 128, 64, false, false) }
 
+// Compact exercises the production Qwen4 block budget and attention
+// dimensions while keeping the embedding and feed-forward layers tiny.
+func Compact(dir string) error { return build(dir, false, 256, 64, false, false) }
+
 // MTP adds one independent predictor layer with the shared token embedding and head.
 func MTP(dir string) error { return build(dir, false, 128, 64, true, false) }
 
@@ -51,9 +55,11 @@ func build(dir string, demo bool, dim, rank int, mtp, vision bool) error {
 	}
 	// The wide fixture exercises four query heads sharing one KV
 	// head, including the sparse grouped-value path on Metal.
-	heads := 2
+	heads, limit, budget := 2, 512, 4
 	if dim == 128 && !mtp {
 		heads = 4
+	} else if dim == 256 {
+		heads, limit, budget = 8, 4112, 2048
 	}
 	predictor := ""
 	if mtp {
@@ -61,12 +67,12 @@ func build(dir string, demo bool, dim, rank int, mtp, vision bool) error {
 	}
 	cfg := fmt.Sprintf(`{"model_type":"qwen4_moe",%[6]s"text_config":{
  "model_type":"qwen4_moe_text","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":%[5]d,"num_key_value_heads":1,"head_dim":%[1]d,
- "eos_token_id":257,"vocab_size":%[7]d,"rms_norm_eps":0.000001,"max_position_embeddings":512,"indexer_budget":4,"indexer_head_dim":%[2]d,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_compress_ratio":4,
+ "eos_token_id":257,"vocab_size":%[7]d,"rms_norm_eps":0.000001,"max_position_embeddings":%[8]d,"indexer_budget":%[9]d,"indexer_head_dim":%[2]d,"indexer_n_heads":2,"indexer_kv_heads":1,"indexer_compress_ratio":4,
  "layer_types":["linear_attention","full_attention"],"moe_intermediate_size":64,"shared_expert_intermediate_size":64,
  "num_experts":4,"num_experts_per_tok":2,"output_gate_type":"sigmoid","hc_count":4,"hc_lowrank":%[3]d,
  "linear_conv_kernel_dim":4,"linear_key_head_dim":%[1]d,"linear_value_head_dim":%[1]d,"linear_num_key_heads":1,"linear_num_value_heads":2,
  "ple_layer_ids":[1],"ple_conv_kernel_size":4,"ple_embed_dim":64,"ngram_size":3,"heads_per_ngram":1,"split_ngram_parts":2,
- %[4]s"rope_parameters":{"partial_rotary_factor":0.25,"rope_type":"default","rope_theta":10000000}}}`, dim, dim/2, rank, predictor, heads, visual, vocab)
+ %[4]s"rope_parameters":{"partial_rotary_factor":0.25,"rope_type":"default","rope_theta":10000000}}}`, dim, dim/2, rank, predictor, heads, visual, vocab, limit, budget)
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(cfg), 0600); err != nil {
 		return err
 	}
