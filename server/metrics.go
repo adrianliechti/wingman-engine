@@ -62,6 +62,8 @@ func writeMetrics(w io.Writer, m engine.Metrics) {
 
 	counter("input_tokens", "Input tokens in completed prefills, including reused tokens.", m.InputTokens)
 	counter("cached_tokens", "Input tokens restored from memory or disk.", m.CachedTokens)
+	counter("shared_tokens", "Cached input tokens reused from another key.", m.SharedTokens)
+	counter("shared_kv_bytes", "CUDA KV bytes mapped from other keys across completed prefills.", m.SharedKVBytes)
 	counter("cache_write_tokens", "New input tokens through cache boundaries.", m.CacheWriteTokens)
 	counter("output_tokens", "Generated target tokens including hidden and stop tokens.", m.OutputTokens)
 	counter("decode_batches", "Successful multi-session decode submissions.", m.DecodeBatches)
@@ -78,6 +80,12 @@ func writeMetrics(w io.Writer, m engine.Metrics) {
 	gauge("active_session_bytes", "Estimated active history bytes measured at prefill completion.", m.ActiveSessionBytes)
 	counter("session_disk_read_bytes", "Bytes restored from disk snapshots.", m.DiskReadBytes)
 	counter("session_disk_write_bytes", "Bytes persisted to disk snapshots.", m.DiskWriteBytes)
+
+	gauge("expert_weight_bytes", "Routed expert weight bytes at the selected precision.", m.ExpertCache.WeightBytes)
+	gauge("expert_device_bytes", "GPU bytes allocated for routed expert weights, including staging.", m.ExpertCache.DeviceBytes)
+	counter("expert_upload_bytes", "Routed expert weight bytes uploaded on demand.", uint64(m.ExpertCache.UploadBytes))
+	counter("expert_cache_hits", "Distinct routed experts already staged per layer and batch.", uint64(m.ExpertCache.Hits))
+	counter("expert_cache_misses", "Distinct routed experts requiring uploads per layer and batch.", uint64(m.ExpertCache.Misses))
 
 	histogram("queue_duration", "Seconds to first executor turn or exit while queued.", m.QueueTime)
 	histogram("time_to_first_token", "Seconds to first sampled target token, including queue time.", m.TimeToFirstToken)
