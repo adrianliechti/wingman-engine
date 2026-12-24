@@ -3,7 +3,6 @@ package qwen
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"slices"
@@ -14,16 +13,19 @@ import (
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 )
 
-// Each Qwen4 token needs only 16 BF16 rows from the 41 GB lexical table.
+// Each Qwen4 token needs only 16 rows from the BF16, FP8 or INT4 lexical table.
 // Keep open file handles to the original shards and fetch just those rows.
 type ngramTable struct {
 	shards                      []checkpoint.Tensor
 	starts                      []int64
 	metadata                    [3]checkpoint.Tensor
+	scale                       checkpoint.Tensor
+	fp8                         [256]float32
 	files                       map[string]*os.File
 	multipliers, offsets, sizes []int64
 	eos                         int
-	rowBytes                    int
+	width, rowBytes             int
+	int4                        bool
 	scratch                     []byte
 	requests                    []ngramRead
 	readErrors                  [128]error
@@ -42,10 +44,23 @@ func (n *ngramTable) NewSession() graph.TableSession {
 }
 
 func (q *Config) ngramLayout(s *checkpoint.Snapshot, prefix string, c graph.Config) (*ngramTable, error) {
-
 	h := q.NHeads * 2
 	width := c.Hidden / h
-	n := &ngramTable{eos: c.EOS, rowBytes: width * 2}
+	n := &ngramTable{eos: c.EOS, width: width, rowBytes: width * 2}
+	dtype := "BF16"
+	if q.NVFP4 || s.Package != nil && s.Package.Table == "fp8" {
+		n.rowBytes, dtype = width, "F8_E4M3"
+		n.scale = s.Tensors[prefix+"ngram_embedding.weight_scale"]
+		if n.scale.DType != "F32" || !slices.Equal(n.scale.Shape, []int{1}) {
+			return nil, fmt.Errorf("expected Qwen4 FP8 n-gram scale")
+		}
+	} else if s.Package != nil && s.Package.Table == "int4" {
+		n.int4, dtype = true, "U8"
+		n.rowBytes = checkpoint.TableRowBytes4(width)
+		if n.rowBytes == 0 {
+			return nil, fmt.Errorf("invalid Qwen4 INT4 n-gram width %d", width)
+		}
+	}
 	for i, name := range []string{"layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"} {
 		t := s.Tensors[prefix+name]
 		want := h
@@ -61,7 +76,7 @@ func (q *Config) ngramLayout(s *checkpoint.Snapshot, prefix string, c graph.Conf
 	for i := range q.Parts {
 		name := fmt.Sprintf("%sngram_embedding.shard_%d.weight", prefix, i)
 		t := s.Tensors[name]
-		if t.DType != "BF16" || len(t.Shape) != 2 || t.Shape[1] != width || t.Shape[0] < 1 {
+		if t.DType != dtype || t.StoredBits() != 0 || len(t.Shape) != 2 || t.Shape[0] < 1 || t.Size/int64(t.Shape[0]) != int64(n.rowBytes) || int64(t.Shape[0]) > math.MaxInt64-offset {
 			return n, fmt.Errorf("invalid Qwen4 table %s", name)
 		}
 		n.shards = append(n.shards, t)
@@ -73,17 +88,38 @@ func (q *Config) ngramLayout(s *checkpoint.Snapshot, prefix string, c graph.Conf
 }
 func (n *ngramTable) Open() error {
 	n.files = map[string]*os.File{}
+	if n.scale.Size != 0 {
+		w, err := n.scale.Load(0, "")
+		if err != nil {
+			return err
+		}
+		scale := math.Float32frombits(binary.LittleEndian.Uint32(w.Data))
+		w.Close()
+		if !(scale > 0 && scale <= math.MaxFloat32/448) {
+			return fmt.Errorf("invalid Qwen4 FP8 n-gram scale %g", scale)
+		}
+		for i := range n.fp8 {
+			n.fp8[i] = checkpoint.E4M3(byte(i)) * scale
+		}
+	}
 	for i, dst := range []*[]int64{&n.multipliers, &n.offsets, &n.sizes} {
 		t := n.metadata[i]
 		f, err := os.Open(t.File)
 		if err != nil {
 			return err
 		}
-		*dst = make([]int64, t.Shape[0])
-		err = binary.Read(io.NewSectionReader(f, t.Offset, t.Size), binary.LittleEndian, *dst)
+		raw := make([]byte, t.Size)
+		_, err = f.ReadAt(raw, t.Offset)
 		f.Close()
 		if err != nil {
 			return err
+		}
+		if err := t.VerifyBytes(raw); err != nil {
+			return err
+		}
+		*dst = make([]int64, t.Shape[0])
+		for j := range *dst {
+			(*dst)[j] = int64(binary.LittleEndian.Uint64(raw[8*j:]))
 		}
 	}
 	total := n.starts[len(n.shards)]
@@ -160,13 +196,27 @@ func (n *ngramSession) Fetch(dst []float32, ids []int, pos int) error {
 	if n.scratch == nil {
 		n.scratch = make([]byte, len(n.readErrors)*n.rowBytes)
 	}
-	width := n.rowBytes / 2
+	width := n.width
 	read := func(k int) error {
 		row := n.scratch[k*n.rowBytes:][:n.rowBytes]
 		for i := k; i < len(n.requests); i += workers {
 			r := n.requests[i]
 			if _, err := r.f.ReadAt(row, r.offset); err != nil {
 				return err
+			}
+			if n.int4 {
+				w := checkpoint.Weight{Rows: 1, Cols: width, Bits: 4, Data: row}
+				w.Row(dst[i*width:][:width], 0)
+				continue
+			}
+			if n.scale.Size != 0 {
+				for j, v := range row {
+					if v&127 == 127 {
+						return fmt.Errorf("non-finite Qwen4 FP8 embedding")
+					}
+					dst[i*width+j] = n.fp8[v]
+				}
+				continue
 			}
 			for j := range width {
 				dst[i*width+j] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(row[2*j:])) << 16)

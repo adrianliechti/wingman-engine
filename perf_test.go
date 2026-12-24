@@ -516,11 +516,3 @@ func benchmarkPrecision(t *testing.T, dir string, opts Options, text string, pre
 		fmt.Printf("%19s       %3d/%d          %10.6f          %10.6f\n", tc.label, match, decode, kl/float64(decode), loss/float64(decode))
 	}
 }
-func logSumExp(scores []float32, best int) float64 {
-	var sum float64
-	peak := float64(scores[best])
-	for _, v := range scores {
-		sum += math.Exp(float64(v) - peak)
-	}
-	return math.Log(sum) + peak
-}

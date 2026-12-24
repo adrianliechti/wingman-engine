@@ -79,6 +79,7 @@ type Buffer struct {
 	Tensor               checkpoint.Tensor
 	Packed               Packed
 	Vector, Keep, Expert bool
+	CalibrationBits      int // offline precision trial, never populates the disk cache
 }
 type Step struct {
 	Kind                       string
@@ -99,6 +100,9 @@ type Step struct {
 func (b *Buffer) Bits(bits, expertBits int) int {
 	if b.Keep || b.Vector {
 		return 0
+	}
+	if b.CalibrationBits != 0 {
+		return b.CalibrationBits
 	}
 	if b.Expert && expertBits != 0 {
 		return expertBits

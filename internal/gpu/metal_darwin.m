@@ -838,7 +838,7 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
     case EXPERTS_PROJECT_IN:
         if (!op->decodeRows && m->grouped && p.batch >= 8 && remaining >= 2 && op[1].kind == EXPERTS_PROJECT_OUT &&
             op[1].params.format == p.format &&
-            (p.format == 1 || p.format == 4 || p.format == 8 || p.format == WM_MXFP4) &&
+            (p.format == 1 || p.format == 4 || p.format == 8 || p.format == WM_MXFP4 || p.format == WM_ROUTED_NVFP4) &&
             wm_grouped_experts(m, enc, op, p.position, p.batch))
             return 2;
         if ((m->flags & WM_MULTIROW) && (p.batch < 8 || op->decodeRows) && (p.format == 4 || p.format == WM_FRACTIONAL) &&

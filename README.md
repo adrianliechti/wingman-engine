@@ -1,6 +1,6 @@
 # Wingman Engine
 
-Go inference from raw Hugging Face safetensors. Generate text, images and speech, transcribe recordings, embed multimodal inputs, rerank passages and score decisions. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
+Go inference from Hugging Face safetensors or [standalone Wingman packages](#standalone-packages). Generate text, images and speech, transcribe recordings, embed multimodal inputs, rerank passages and score decisions. The core module has no third-party Go dependencies. It includes a Go CPU reference and shared kernels for native Metal and CUDA. The macOS executable embeds its Metal shaders. It needs no Python, MLX or external inference service.
 
 [Supported models](#supported-models) · [Setup](#setup) · [Gemma 4](#gemma-4) · [Jina](#jina) · [Speech](#speech) · [Text to image](#text-to-image) · [Coding agents](#coding-agents) · [Model files](#model-files-and-quantization) · [Sampling](#sampling-and-reasoning-effort) · [Prefill and decode](#current-prefill-and-decode-throughput) · [MTP and DFlash-2 results](#speculative-decoding-measurements) · [Prompt reuse](#prompt-reuse) · [OpenAI server](#wingman-server)
 
@@ -11,6 +11,9 @@ Go inference from raw Hugging Face safetensors. Generate text, images and speech
 | Gemma 4 26B A4B ([instruction](https://huggingface.co/google/gemma-4-26B-A4B-it), [base](https://huggingface.co/google/gemma-4-26B-A4B)) | 4-bit, 8-bit or source precision, routed experts | 51.64 GB each | MacBook Air M4 and DGX Spark |
 | Gemma 4 31B ([instruction](https://huggingface.co/google/gemma-4-31B-it), [base](https://huggingface.co/google/gemma-4-31B)) | 4-bit, 8-bit or source precision, dense | 62.58 GB each | MacBook Air M4 and DGX Spark |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) | Pack locally to 4 or 8 bits, or keep source precision | 113.66 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
+| [NVIDIA Gemma 4 26B A4B](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4/tree/a19cfe00be84568a6867111c9a68c9c44fdcffe6) | NVFP4 routed experts, BF16 dense | 18.83 GB | MacBook Air M4, CPU and Metal |
+| [NVIDIA Gemma 4 31B IT](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4/tree/4135a98a9b728a548947683219633b25682223ac) | NVFP4 feed-forward projections, remaining weights in source precision | 32.67 GB | MacBook Air M4, CPU |
+| [NVIDIA Qwen4-35B-A3B](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4/tree/00b1f612ea8c24739c2fc38d010d92ce54349e22) | NVFP4 routed experts, FP8 lexical table, original predictor | 46.91 GB | MacBook Air M4, CPU and Metal |
 | [Muse Glimmer 1.5 30B INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) | Original fractional INT4, higher-precision activations | 16.05 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Original E2M1 weights with E4M3 block scales | 17.43 GB | MacBook Air M4, MacBook Pro M4 Max and DGX Spark |
 | [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Original MXFP4 experts with BF16 or locally packed INT8 dense weights | 63.33 GB | MacBook Pro M4 Max and DGX Spark |
@@ -44,7 +47,7 @@ task run REPO=google/gemma-4-26B-A4B BACKEND=cpu PROMPT='The capital of Italy is
 task server REPO=google/gemma-4-31B-it NAME=gemma BACKEND=metal
 ```
 
-Both sizes support `BITS=0` (source), `BITS=8` and the default `BITS=4`. Allow about 15.8 GB for the 26B 4-bit decoder or 19.2 GB for the 31B decoder, plus the KV cache, workspace and any vision weights. Use `task inspect REPO=...` for estimates and reduce `CONTEXT` or set `KV_BITS=8` or `4` on memory-constrained devices.
+Both Google checkpoints support `BITS=0` (source), `BITS=8` and the default `BITS=4`. Allow about 15.8 GB for the 26B 4-bit decoder or 19.2 GB for the 31B decoder, plus the KV cache, workspace and any vision weights. Use `task inspect REPO=...` for estimates and reduce `CONTEXT` or set `KV_BITS=8` or `4` on memory-constrained devices. The [NVIDIA exports](#nvidia-model-optimizer-exports) have fixed weight layouts.
 
 The 26B mixture of experts supports independent `EXPERT_BITS` and `EXPERT_GROUP_SIZE` settings. For example, `BITS=8 EXPERT_BITS=4` keeps the dense matrices at 8 bits and packs the routed experts at 4 bits. The 31B model is dense. Quantization can change the next token even with greedy decoding. Use `BITS=0` when comparing outputs with the original checkpoint.
 
@@ -561,7 +564,69 @@ Set `REPO` to download another model. Use `MODEL=alias` to name the snapshot in 
 task download REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4 MODEL=/data/wingman/models/Muse-Glimmer-1.5-30B-NVFP4
 ```
 
-**Qwen4 weight precision** uses the same source files for each setting in the table. For Muse, Mistral and Inkling, `BITS=4` and `BITS=0` keep the shipped weights. Mistral, Qwen4, Gemma 4 and Jina Decision accept `BITS=8`.
+### Standalone packages
+
+Use `pack` when you want to move or deploy a model without the original shards or the machine’s weight cache. Start from a local floating-point Qwen4 or Gemma 4 snapshot. Ordinary inference still works directly from that snapshot. The following commands plan a conversion, write it once, check it and run it.
+
+```sh
+task pack MODEL=Qwen4-35B-A3B EXPERT_GROUP_SIZE=64 -- -profile balanced -table fp8 -dry-run
+task pack MODEL=Qwen4-35B-A3B EXPERT_GROUP_SIZE=64 OUTPUT=./models/qwen-small -- -profile balanced -table fp8
+task verify MODEL=./models/qwen-small
+task run MODEL=./models/qwen-small BACKEND=metal
+```
+
+`OUTPUT` is a filesystem path to a new directory. Allow `OutputBytes` free on that volume while keeping the source. The [writer](internal/checkpoint/export.go) streams to a sibling staging directory, checks the result, then renames it into place. It reuses valid local packs on a cache hit. Misses go directly to the output. Use `-cache -` to skip cache reads. No input files are removed. Move the entire directory, including `wingman.json`, `weights-*.wm`, tokenizer, config and other assets. The package keeps vision and optional MTP tensors. Check the model’s terms before distributing it.
+
+`task inspect MODEL=./models/qwen-small` reports the stored layout and decoder size. `task verify` or `wingman inspect -verify` also reads every tensor, including lazy embeddings and optional components. Version 1 checks asset SHA-256 hashes and per-tensor CRC32 for accidental corruption. Use a trusted source for the package itself. The CLI, server and `engine.Open` pick up its precision automatically. Leave weight options unset or at zero. Conflicting overrides fail at open. KV precision remains configurable.
+
+The CLI defaults to `-bits 4`. `engine.Pack(ctx, source, output, engine.PackOptions{Bits: 4})` uses the same setting. Zero in Go preserves source precision. `-expert-bits` and `-expert-group-size` work like the generation options. Add `-revision` to record a source revision. Use `-dry-run` to get the exact planned file size from metadata without writing files. The `auto` profile also runs its calibration during a dry run.
+
+| Packing option | Effect |
+| --- | --- |
+| `-profile uniform` (default) | Use the requested precision for eligible matrices, preserving small control weights and routers. |
+| `-profile balanced` | Qwen4 only. Starting from INT4, promote shared experts, stream mixers and lexical projections to INT8. This adds 158 MB to the target decoder. |
+| `-profile auto` | Measure dense INT8 upgrades from an INT4 baseline using representative text and a decoder weight budget. Routed expert precision stays fixed. |
+| `-table bf16` (Qwen4 default) | Preserve the original 40.96 GB on-disk lexical table. |
+| `-table fp8` | Convert the Qwen4 table to 20.48 GB of E4M3. One streaming pass measures the global scale before writing the package. |
+| `-table int4` | Compress the Qwen4 table to 12.80 GB. Each row contains its own INT4 codes and a BF16 scale and offset for every 32 values. |
+
+Only the requested table rows are read during inference. With the balanced example above the package is 62.69 GB with BF16, 42.21 GB with FP8 or 34.53 GB with INT4. The target decoder stays at 20.32 GB. These are lossy conversions. In a test changing only the table on an INT8 decoder with group-64 INT4 experts, FP8 and INT4 each agreed with BF16 on 718 of 768 top choices. Mean KL divergence was 0.020 for FP8 and 0.032 for INT4. This small sample covered code, documentation, JSON and Italian prose. Validate the result on your own prompts before replacing a deployment.
+
+For a compact Qwen4 package with higher precision in dense layers, try the following plan. Replace `-dry-run` with `-output ./models/qwen-mixed` to write it.
+
+```sh
+task pack MODEL=Qwen4-35B-A3B BITS=8 EXPERT_BITS=4 EXPERT_GROUP_SIZE=64 -- -table int4 -dry-run
+```
+
+This plans 35.70 GB on disk and 21.48 GB of decoder weights. With the same INT4 table, the mixed layout matched the original model’s top choice at 340 of 384 positions across English, Go and Italian. Balanced with groups of 64 matched 317. Switching the mixed layout to groups of 32 matched 351 and raised the estimates to 37.77 GB on disk and 23.49 GB for the decoder. These comparisons used identical input tokens on Metal.
+
+For a fixed decoder budget, calibrate on text that represents the intended workload.
+
+```sh
+task gpu BACKEND=metal
+bin/wingman pack -model Qwen4-35B-A3B -profile auto -expert-group-size 64 \
+  -calibration testdata/bench.txt -budget-mib 19600 -backend metal -dry-run
+```
+
+Inspired by [Model Optimizer’s budgeted precision search](https://nvidia.github.io/Model-Optimizer/announcements/20260824-autoquantize.html), the [Go search](calibrate.go) compares the last 32 positions of up to 256 raw tokens from the first 64 KiB of UTF-8 text. It measures mean KL divergence from a dense INT8 reference using the same experts and original table. It scores individual groups and checks the proposed combination against the measured alternatives. A smaller KL means closer next-token distributions. Check accuracy on separate prompts. Calibration text is never saved in the package.
+
+`-budget-mib` covers target decoder weights at up to 4,096 tokens. The disk table, vision, predictor, KV and workspace are extra. Calibration needs room for the larger INT8 reference even when the final budget is smaller. `-backend` selects calibration execution only and defaults to CPU. Omit `-dry-run` and specify `-output` to write the selected layout.
+
+### NVIDIA Model Optimizer exports
+
+```sh
+task run REPO=nvidia/Gemma-4-26B-A4B-NVFP4 BACKEND=metal
+task run REPO=nvidia/Gemma-4-31B-IT-NVFP4 BACKEND=cpu CONTEXT=256
+task run REPO=nvidia/Qwen4-35B-A3B-NVFP4 BACKEND=metal EXPERT_CACHE_MIB=4096
+```
+
+The three pinned [Model Optimizer](https://github.com/NVIDIA/Model-Optimizer) layouts load directly with `BITS=4` or `BITS=0`. Wingman keeps the E2M1 codes, E4M3 scale per 16 values and the global scale of each projection. It uses its own activation and KV math. Gemma’s FP8 KV recipe does not change `KV_BITS`. Expert precision overrides and offline repacking are unavailable for these releases. `StoredWeightBytes` reports the decoder payload. Allow about 17.64 GB for Gemma 26B, 31.48 GB for Gemma 31B or 23.77 GB for Qwen4, plus runtime buffers. Smaller downloads can still need more memory than local affine INT4.
+
+The CPU reads NVIDIA’s routed experts through shared read-only file mappings on supported platforms. The GPU can also stage them on demand. On Metal, the loader reads selected projections directly into shared GPU buffers. On a 32 GB Mac, try `EXPERT_CACHE_MIB=4096` for NVIDIA Qwen4. One routed layer requires just over 432 MiB, so the minimum whole-MiB setting is 433. With `-mtp`, the predictor’s BF16 expert layer stays resident and counts toward the budget, bringing the minimum to 1,969 MiB. This leaves less space for the target experts and can slow generation even at high draft acceptance rates. Offloading is sensitive to SSD speed and page cache state.
+
+### Local weight precision
+
+The following settings use the original Qwen4 source files. For Muse, Mistral and Inkling, `BITS=4` and `BITS=0` keep the shipped weights. Mistral, original Qwen4, Google Gemma 4 and Jina Decision accept `BITS=8`.
 
 | Task setting | Model weights | Suggested use |
 | --- | ---: | --- |
@@ -574,7 +639,7 @@ task download REPO=meta-models/Muse-Glimmer-1.5-30B-NVFP4 MODEL=/data/wingman/mo
 
 `EXPERT_BITS` overrides the precision of Qwen4's routed gate, up and down projections, including the MTP layer if enabled. Shared experts follow `BITS`. A zero override inherits `BITS`. In the CLI or server use `-expert-bits`. In Go set `Options.ExpertBits`.
 
-`EXPERT_GROUP_SIZE=64` shares each INT4 scale and offset across twice as many routed expert weights. It saves 2.01 GB of model memory and can change predictions. The default group size is 32. The option requires 4-bit Qwen4 routed experts. Use `-expert-group-size 64` in the CLI or server and `Options.ExpertGroupSize` in Go. Switching group sizes reuses the dense weights and original download. Keeping both sets of packed experts costs an extra 18.12 GB on disk for the 64-value groups, plus the optional MTP layer.
+`EXPERT_GROUP_SIZE=64` shares each INT4 scale and offset across twice as many routed expert weights. It saves 2.01 GB of model memory on Qwen4 and can change predictions. The default group size is 32. The option requires locally packed 4-bit Qwen4 or Gemma 4 routed experts. Use `-expert-group-size 64` in the CLI or server and `Options.ExpertGroupSize` in Go. Switching group sizes reuses the dense weights and original download. Keeping both sets of packed Qwen4 experts costs an extra 18.12 GB on disk for the 64-value groups, plus the optional MTP layer.
 
 Estimates count weights used for text generation with the optional predictor off. Allow extra memory for the OS, tokenizer, recurrent state, activations and KV cache. At the default 4,096 tokens, keys and values including the compressed index use about 165 MiB. The 40.96 GB n-gram table stays on disk. The engine fetches 16 rows per token from the local SSD. For prompts spanning multiple GPU batches, it reads the next batch while processing the current one.
 
@@ -582,7 +647,7 @@ On first open the [Qwen4 packer](internal/checkpoint/weight.go) converts eligibl
 
 The Go API, CLI, server and benchmark tasks share the [packed weight cache](#shared-model-directory). Writes are atomic. If you have a checkout with an older `.cache/weights` directory, pass `-cache .cache/weights` to keep using it or move its contents to the shared directory when no jobs are packing weights. Cache keys include the resolved absolute path of the source shard. A snapshot reached through a symlink shares the same packed files. If only the old symlink key exists, the loader tries to hard-link it to the resolved key. Large entries are memory-mapped and checked for corruption. The INT4 layout has its own cache key. An upgrade rebuilds the 4-bit files once and leaves existing files in place, so allow about 22 GB of additional space if you already have a 4-bit cache. INT8 files are reusable. Replacing a snapshot while preserving modification times requires a fresh cache directory.
 
-**Qwen4 FP8 on Hugging Face.** Use the original Qwen4 snapshot with this engine. [Qwen’s FP8 release](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/README.md) is a separate download with [60.16 GB of tensor data](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/model.safetensors.index.json). Qwen describes it as a quantized copy of the post-trained model. Wingman currently reads the original checkpoint and packs directly to INT4 or INT8. `BITS=8` selects integer weights. The loader cannot open the FP8 repository.
+**Qwen4 FP8 on Hugging Face.** [Qwen’s FP8 release](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/README.md) is a separate download with [60.16 GB of tensor data](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/model.safetensors.index.json). Qwen describes it as a quantized copy of the post-trained model. Wingman supports the original checkpoint, local packages and NVIDIA’s mixed NVFP4 release. `BITS=8` selects integer weights. `-table fp8` affects only the lexical table. The loader cannot open Qwen’s FP8 repository.
 
 We checked 216 [128 × 128 blocks](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json) across the gate, up and down projections of one expert each in layers 0, 19 and 39. Conversion from the original BF16 weights reproduced all 216 scales and all 3,538,944 sampled E4M3 values exactly. This supports direct conversion for those tensors. It cannot establish the full training history. [vLLM’s note on quantization-aware training](https://github.com/vllm-project/vllm/blob/main/recipes/models/Qwen/Qwen4-35B-A3B.yaml#L361-L366) concerns the NVFP4 KV cache.
 

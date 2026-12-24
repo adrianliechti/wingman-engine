@@ -141,6 +141,58 @@ type Engine struct {
 	window, slots int
 }
 
+func (c config) loadTokenizer(dir string) (*tokenizer.BPE, error) {
+	var err error
+	tokPath := filepath.Join(dir, "tokenizer.json")
+	if _, err := os.Stat(tokPath); os.IsNotExist(err) {
+		tokPath = filepath.Join(dir, "tokenizer-compat", "tokenizer.json")
+	}
+	var tok *tokenizer.BPE
+	if c.Gemma != nil {
+		tok, err = tokenizer.LoadGemma(tokPath, c.Vocab+c.Gemma.Markers)
+		if err == nil {
+			err = gemma.Configure(tok, c.Gemma.BOS, c.EOS)
+		}
+		if err == nil && c.Jina == jina.Decision {
+			err = jina.CheckMarkers(tok, c.Vocab)
+		}
+	} else if c.M5 != nil {
+		tok, err = mistral.Load(filepath.Join(dir, "tekken.json"), c.Vocab)
+	} else {
+		tok, err = tokenizer.Load(tokPath, c.Vocab)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.Ink != nil {
+		if err = inkling.Configure(tok, c.EOS); err != nil {
+			return nil, err
+		}
+	}
+	if c.Muse != nil {
+		if err = muse.Configure(tok, c.Muse.BOS, c.EOS); err != nil {
+			return nil, err
+		}
+	}
+	return tok, nil
+}
+
+func validateExperts(opts Options, hasExperts bool) error {
+	if opts.ExpertBits != 0 && (!hasExperts || opts.ExpertBits != 4 && opts.ExpertBits != 8) {
+		return errors.New("expert bits must be 4 or 8 and require Qwen4 or Gemma 4 MoE")
+	}
+	if n := opts.ExpertGroupSize; n != 0 {
+		bits := opts.ExpertBits
+		if bits == 0 {
+			bits = opts.Bits
+		}
+		if !hasExperts || bits != 4 || (n != 32 && n != 64) {
+			return errors.New("expert group size must be 32 or 64 and requires Qwen4 or Gemma 4 INT4 routed experts")
+		}
+	}
+	return nil
+}
+
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
 	if opts.Parallel < 0 {
@@ -203,17 +255,26 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err = c.validate(); err != nil {
 		return nil, err
 	}
-	if opts.ExpertBits != 0 && (!hasExperts || opts.ExpertBits != 4 && opts.ExpertBits != 8) {
-		return nil, errors.New("expert bits must be 4 or 8 and require Qwen4 or Gemma 4 MoE")
+	if c.modelOpt() {
+		if opts.Bits == 8 || opts.ExpertBits != 0 || opts.ExpertGroupSize != 0 {
+			return nil, errors.New("ModelOpt NVFP4 uses its shipped mixed precision, use bits 0 or 4 without expert overrides")
+		}
+		opts.Bits = 0
 	}
-	if n := opts.ExpertGroupSize; n != 0 {
-		bits := opts.ExpertBits
-		if bits == 0 {
-			bits = opts.Bits
+	snap, err := checkpoint.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if snap.Package != nil {
+		if c.Jina != "" || c.modelOpt() {
+			return nil, errors.New("unsupported Wingman package architecture")
 		}
-		if !hasExperts || bits != 4 || (n != 32 && n != 64) {
-			return nil, errors.New("expert group size must be 32 or 64 and requires Qwen4 or Gemma 4 INT4 routed experts")
+		if err := usePackage(&opts, snap.Package); err != nil {
+			return nil, err
 		}
+	}
+	if err := validateExperts(opts, hasExperts); err != nil {
+		return nil, err
 	}
 	if c.Ink != nil && opts.Bits == 8 {
 		return nil, errors.New("Inkling already has NVFP4 and MXFP8 experts, use bits 4 or 0")
@@ -232,7 +293,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if opts.Context < 2 || opts.Context > c.MaxLen {
 		return nil, fmt.Errorf("context must be between 2 and %d", c.MaxLen)
 	}
-	if (opts.Bits != 0 || opts.ExpertBits != 0) && opts.CacheDir == "" {
+	if snap.Package == nil && (opts.Bits != 0 || opts.ExpertBits != 0) && opts.CacheDir == "" {
 		opts.CacheDir, err = WeightsDir()
 		if err != nil {
 			return nil, err
@@ -240,10 +301,6 @@ func Open(dir string, opts Options) (*Engine, error) {
 	}
 	if opts.CacheDir == "-" {
 		opts.CacheDir = ""
-	}
-	snap, err := checkpoint.Open(dir)
-	if err != nil {
-		return nil, err
 	}
 	drafts, err := draftLength(c, opts)
 	if err != nil {
@@ -273,39 +330,15 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = validateAssignments(program, snap); err != nil {
+		return nil, err
+	}
 	if err = program.PackKV(opts.KVBits); err != nil {
 		return nil, err
 	}
-	tokPath := filepath.Join(dir, "tokenizer.json")
-	if _, err := os.Stat(tokPath); os.IsNotExist(err) {
-		tokPath = filepath.Join(dir, "tokenizer-compat", "tokenizer.json")
-	}
-	var tok *tokenizer.BPE
-	if c.Gemma != nil {
-		tok, err = tokenizer.LoadGemma(tokPath, c.Vocab+c.Gemma.Markers)
-		if err == nil {
-			err = gemma.Configure(tok, c.Gemma.BOS, c.EOS)
-		}
-		if err == nil && c.Jina == jina.Decision {
-			err = jina.CheckMarkers(tok, c.Vocab)
-		}
-	} else if c.M5 != nil {
-		tok, err = mistral.Load(filepath.Join(dir, "tekken.json"), c.Vocab)
-	} else {
-		tok, err = tokenizer.Load(tokPath, c.Vocab)
-	}
+	tok, err := c.loadTokenizer(dir)
 	if err != nil {
 		return nil, err
-	}
-	if c.Ink != nil {
-		if err = inkling.Configure(tok, c.EOS); err != nil {
-			return nil, err
-		}
-	}
-	if c.Muse != nil {
-		if err = muse.Configure(tok, c.Muse.BOS, c.EOS); err != nil {
-			return nil, err
-		}
 	}
 	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
 	e.sessions.budget = opts.SessionCacheBytes
@@ -313,7 +346,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	e.gpuSampling = opts.GPUSampling
 	e.checkpoints, e.interval = max(1, opts.Checkpoints), opts.CheckpointInterval
 	if opts.SessionDiskBytes > 0 && c.Jina == "" {
-		e.disk, err = openSessionDisk(dir, opts)
+		e.disk, err = openSessionDisk(dir, opts, snap.Package)
 		if err != nil {
 			return nil, fmt.Errorf("session disk cache: %w", err)
 		}

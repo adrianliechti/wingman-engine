@@ -11,6 +11,21 @@ import (
 func TestKernels(t *testing.T) {
 	t.Run("audio", func(t *testing.T) { checkAudioKernels(t, gpu.Backend) })
 	t.Run("gemma", func(t *testing.T) { checkGemmaDevice(t, gpu.Backend) })
+	t.Run("modelopt", func(t *testing.T) {
+		for _, kind := range []string{"dense", "moe", "qwen"} {
+			t.Run(kind, func(t *testing.T) {
+				dir, _ := modelOptPair(t, kind)
+				checkFixture(t, dir, gpu.Backend, 1e-3, []int{0})
+				if kind != "dense" {
+					checkModelOptOffload(t, dir, gpu.Backend, kind == "qwen")
+				}
+			})
+		}
+	})
+	t.Run("package", func(t *testing.T) {
+		dir, _ := packFixture(t, qFixture(t), PackOptions{Bits: 4, ExpertGroupSize: 64, Table: "fp8", Profile: "balanced", CacheDir: "-"})
+		checkFixture(t, dir, gpu.Backend, 1e-3, []int{4})
+	})
 	t.Run("jina", func(t *testing.T) { checkJinaDevice(t, gpu.Backend) })
 	t.Run("vision", func(t *testing.T) { checkVisionDevice(t, gpu.Backend) })
 	t.Run("image", func(t *testing.T) { checkImageKernels(t, gpu.Backend) })

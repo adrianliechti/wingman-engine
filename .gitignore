@@ -3,4 +3,6 @@
 /models/
 /.cache/
 *.safetensors
+weights-*.wm
+.wingman-pack-*/
 .DS_Store

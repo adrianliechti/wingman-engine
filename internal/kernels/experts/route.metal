@@ -152,10 +152,15 @@ kernel void wm_experts_compact_routes(
 
 inline void wm_stage_expert(threadgroup float4 *dst, device const uint *w,
                             constant wm_params &p, uint i) {
-    if (p.format==WM_MXFP4) {
+    if (p.format==WM_MXFP4 || p.format==WM_ROUTED_NVFP4) {
         uint word=w[i];
-        uint e=(w[p.elements/8+i/16]>>(8*((i/4)%4)))&255u;
-        float scale=e ? wm_float(e<<23) : 0x1p-127f;
+        float scale;
+        if (p.format==WM_ROUTED_NVFP4) {
+            scale=wm_nv_factor(w,i*8,p.elements)*wm_nv_block(w,i*8,p.elements);
+        } else {
+            uint e=(w[p.elements/8+i/16]>>(8*((i/4)%4)))&255u;
+            scale=e ? wm_float(e<<23) : 0x1p-127f;
+        }
         dst[0]=wm_e2m1x4(word,scale);
         dst[1]=wm_e2m1x4(word>>16,scale);
     } else {
@@ -266,7 +271,7 @@ inline void wm_expert_tile(device float *out, device const float4 *x, device con
     // Compaction assigns slots atomically. A short tail of a busier
     // expert must use the same K order as its full tiles, regardless of
     // which tokens won the last slots. Tiles for each expert are adjacent.
-    if ((Affine || p.format==WM_MXFP4) && n<=8 &&
+    if ((Affine || p.format==WM_MXFP4 || p.format==WM_ROUTED_NVFP4) && n<=8 &&
         (group.y==0 || tiles[group.y].expert!=route.expert)) {
         wm_fragment_tile<1,true,Pair>(out,x,w,p,row+sg*8,tid%32,n,route.slots,route.expert);
     } else if (n<=16) {

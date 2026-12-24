@@ -43,6 +43,7 @@ type cpuRunner struct {
 	p       *graph.Program
 	values  map[*graph.Buffer][]float32
 	weights map[*graph.Buffer]*checkpoint.Weight
+	nvFiles checkpoint.NVFP4Files
 	*cpu.Executor
 }
 
@@ -59,6 +60,18 @@ func newCPU(p *graph.Program, o Options) (graph.Executor, error) {
 			if !o.PagedKV || v.KVRows == 0 {
 				b.values[v] = make([]float32, v.N)
 			}
+			continue
+		}
+		if bank, ok := v.Packed.(*checkpoint.RoutedNVFP4); ok {
+			if b.nvFiles == nil {
+				b.nvFiles = make(checkpoint.NVFP4Files)
+			}
+			w, err := bank.Map(b.nvFiles)
+			if err != nil {
+				b.Close()
+				return nil, fmt.Errorf("%s: %w", v.Name, err)
+			}
+			b.weights[v] = w
 			continue
 		}
 		w, data, err := weights.Load(v)
@@ -92,6 +105,7 @@ func (b *cpuRunner) Close() {
 	for _, w := range b.weights {
 		w.Close()
 	}
+	b.nvFiles.Close()
 	b.Executor = nil
 	b.values = nil
 	b.weights = nil

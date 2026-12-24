@@ -157,7 +157,12 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 	weights.hostExperts = b.experts != nil
 	defer weights.close()
 	bound := map[*graph.Buffer]deviceWeight{}
-	formats := map[string]int{"BF16": 1, "F16": 2, checkpoint.FractionalType: C.WM_FRACTIONAL, checkpoint.MXFP4Type: C.WM_MXFP4, checkpoint.NVFP4Type: C.WM_NVFP4, checkpoint.ExpertNVFP4Type: C.WM_EXPERT_NVFP4, checkpoint.MXFP8Type: C.WM_MXFP8}
+	formats := map[string]int{
+		"BF16": 1, "F16": 2, checkpoint.FractionalType: C.WM_FRACTIONAL,
+		checkpoint.MXFP4Type: C.WM_MXFP4, checkpoint.MXFP8Type: C.WM_MXFP8,
+		checkpoint.NVFP4Type: C.WM_NVFP4, checkpoint.ExpertNVFP4Type: C.WM_EXPERT_NVFP4,
+		checkpoint.RoutedNVFP4Type: C.WM_ROUTED_NVFP4,
+	}
 	for _, v := range p.Buffers {
 		if block := views[v].Storage; block != nil {
 			ptr := storage[block]
@@ -181,6 +186,20 @@ func (b *Executor) bindProgram(p *graph.Program, opt Options) error {
 			}
 			bound[v] = deviceWeight{ptr: ptr}
 			continue
+		}
+		if bank, ok := v.Packed.(*checkpoint.RoutedNVFP4); ok {
+			size := int64(bank.Size())
+			b.expertStats.stats.WeightBytes += size
+			if matrix := offload[v]; matrix != nil {
+				w, err := bank.Map(b.experts.nvFiles)
+				if err != nil {
+					return fmt.Errorf("%s: %w", v.Name, err)
+				}
+				matrix.host = w
+				bound[v] = deviceWeight{ptr: matrix.device, format: C.WM_ROUTED_NVFP4, elements: C.uint(v.N)}
+				continue
+			}
+			b.expertStats.stats.DeviceBytes += size
 		}
 		if v.Packed != nil && Backend == "metal" {
 			size := v.Packed.Size()

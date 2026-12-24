@@ -89,6 +89,9 @@ func (v Visual) Load(buf []byte) error {
 		if err != nil {
 			return err
 		}
+		if err := t.VerifyBytes(buf[:t.Size]); err != nil {
+			return err
+		}
 		buf = buf[t.Size:]
 	}
 	return nil

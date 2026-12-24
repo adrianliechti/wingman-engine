@@ -25,6 +25,9 @@ type Weight struct {
 	// Native holds CPU-only matrices that are already converted to
 	// row-major FP32 at load time (for example, a transposed Conv1D).
 	Native []float32
+	// Projections borrow the CPU or expert cache's read-only shard
+	// mappings instead of materializing an entire routed bank in Data.
+	Projections []NVFP4Projection
 
 	mapping []byte
 }
@@ -66,7 +69,7 @@ func (t Tensor) LoadCPU(bits int, cache string) (*Weight, error) {
 // MapCached validates an existing pack for read-ahead. On a miss the
 // caller can still use LoadMapped to read or build it in the usual order.
 func (t Tensor) MapCached(bits int, cache string) *Weight {
-	if cache == "" || !t.Packed(bits) {
+	if t.stored == nil && (cache == "" || !t.Packed(bits)) {
 		return nil
 	}
 	w, _ := t.load(bits, cache, mappingOnly)
@@ -74,7 +77,7 @@ func (t Tensor) MapCached(bits int, cache string) *Weight {
 }
 
 func (t Tensor) load(bits int, cache string, mode loadMode) (*Weight, error) {
-	if !t.Float() || len(t.Shape) < 1 || len(t.Shape) > 3 || t.Size <= 0 {
+	if !t.Float() && t.StoredBits() == 0 || len(t.Shape) < 1 || len(t.Shape) > 3 || t.Size <= 0 {
 		return nil, fmt.Errorf("unsupported weight %s %v", t.DType, t.Shape)
 	}
 	w := &Weight{DType: t.DType, Rows: 1, Cols: t.Shape[len(t.Shape)-1]}
@@ -87,8 +90,27 @@ func (t Tensor) load(bits int, cache string, mode loadMode) (*Weight, error) {
 	}
 	defer f.Close()
 	src := io.NewSectionReader(f, t.Offset, t.Size)
+	if t.stored != nil {
+		w.Bits, w.Q4Group64 = t.stored.Bits, t.stored.Bits == 4 && t.stored.Group == 64
+		aligned := t.Offset%int64(os.Getpagesize()) == 0
+		if mode != copyWeight && len(t.Shape) > 1 && t.Size >= 1<<20 && (mode == cpuMapping || aligned) && w.mapSource(f, t.Offset, t.Size, mode != cpuMapping) {
+			if !validMapping(f, t.Offset, w.Data, t.stored.checksum) {
+				w.Close()
+				return nil, fmt.Errorf("package checksum mismatch in %s at offset %d", filepath.Base(t.File), t.Offset)
+			}
+			return w, nil
+		}
+		if mode == mappingOnly {
+			return nil, nil
+		}
+		w.Data = make([]byte, t.Size)
+		if _, err := io.ReadFull(src, w.Data); err != nil {
+			return nil, err
+		}
+		return w, t.VerifyBytes(w.Data)
+	}
 	if !t.Packed(bits) {
-		if mode == cpuMapping && len(t.Shape) > 1 && t.Size >= 1<<20 && w.mapSource(f, t.Offset, t.Size) {
+		if mode == cpuMapping && len(t.Shape) > 1 && t.Size >= 1<<20 && w.mapSource(f, t.Offset, t.Size, false) {
 			return w, nil
 		}
 		w.Data = make([]byte, t.Size)
@@ -114,7 +136,9 @@ func (t Tensor) load(bits int, cache string, mode loadMode) (*Weight, error) {
 		if t.legacyFile != "" {
 			if _, err := os.Stat(path); os.IsNotExist(err) {
 				old := t.cachePath(cache, bits, t.legacyFile)
-				if err := os.Link(old, path); err != nil && !os.IsExist(err) {
+				if mode == mappingOnly {
+					readPath = old
+				} else if err := os.Link(old, path); err != nil && !os.IsExist(err) {
 					readPath = old
 				}
 			}
@@ -314,12 +338,12 @@ func (w *Weight) Row(dst []float32, row int) {
 		copy(dst, w.Native[row*w.Cols:][:w.Cols])
 		return
 	}
-	if w.DType == ExpertNVFP4Type || w.DType == MXFP8Type {
-		w.inklingRow(dst, row)
+	if w.DType == NVFP4Type || len(w.Projections) != 0 {
+		w.nvRow(dst, row)
 		return
 	}
-	if w.DType == NVFP4Type {
-		w.nvRow(dst, row)
+	if w.DType == ExpertNVFP4Type || w.DType == RoutedNVFP4Type || w.DType == MXFP8Type {
+		w.expertRow(dst, row)
 		return
 	}
 	if w.DType == MXFP4Type {

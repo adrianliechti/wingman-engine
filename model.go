@@ -36,6 +36,10 @@ type config struct {
 // ErrImageModel is returned by Open for diffusion snapshots.
 var ErrImageModel = errors.New("image generation snapshot: use GenerateImage or wingman image")
 
+func (c config) modelOpt() bool {
+	return c.Q4 != nil && c.Q4.NVFP4 || c.Gemma != nil && c.Gemma.NVFP4
+}
+
 func readConfig(dir string) (config, error) {
 	var c config
 	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
@@ -89,6 +93,9 @@ func readConfig(dir string) (config, error) {
 			return c, err
 		}
 		if c.Jina == jina.Decision {
+			if c.Gemma.NVFP4 {
+				return c, errors.New("Jina Decision requires a floating point Gemma backbone")
+			}
 			c.Gemma.Markers = jina.MarkerCount
 			c.Temperatures, err = jina.LoadTemperatures(dir)
 		} else {
@@ -112,7 +119,8 @@ func readConfig(dir string) (config, error) {
 	}
 	if c.Type == "qwen4_moe" {
 		var nested struct {
-			Text json.RawMessage `json:"text_config"`
+			Text         json.RawMessage      `json:"text_config"`
+			Quantization *checkpoint.ModelOpt `json:"quantization_config"`
 		}
 		if err = json.Unmarshal(raw, &nested); err != nil {
 			return c, err
@@ -121,8 +129,15 @@ func readConfig(dir string) (config, error) {
 		if err = json.Unmarshal(nested.Text, &q); err != nil {
 			return c, fmt.Errorf("qwen4_moe text_config: %w", err)
 		}
+		c.Quantization = nil // validate the root recipe separately from text_config
 		if err = json.Unmarshal(nested.Text, &c); err != nil {
 			return c, err
+		}
+		if nested.Quantization != nil {
+			if len(q.PLE) != 1 || !nested.Quantization.QwenNVFP4(c.Layers, q.PLE[0]-1) {
+				return c, errors.New("expected Qwen4 ModelOpt NVFP4 experts and the FP8 lexical table")
+			}
+			q.NVFP4 = true
 		}
 		c.Type, c.Q4, c.Intermediate, c.Theta = "qwen4_moe", &q, q.ExpertWidth, q.Rope.Theta
 	}
@@ -150,7 +165,7 @@ func (c config) validate() error {
 			return err
 		}
 		if c.Sliding || c.Scaling != nil || c.Quantization != nil || (c.Activation != "" && c.Activation != "silu") {
-			return errors.New("expected Qwen4 SiLU, default RoPE and floating point source weights")
+			return errors.New("expected Qwen4 SiLU, default RoPE and a supported weight layout")
 		}
 	} else if c.Muse != nil {
 		if err := c.Muse.Validate(c.Config); err != nil {
@@ -173,12 +188,15 @@ func (c config) validate() error {
 // Report describes a local snapshot without allocating weights. Estimates
 // cover eligible matrices only and exclude activations and device overhead.
 type Report struct {
-	SpeechGeneration, Transcription, Watermark               bool     `json:",omitempty"`
-	SampleRate                                               int      `json:",omitempty"`
-	Embeddings, Reranking, Decisions, Audio                  bool     `json:",omitempty"`
-	Dimensions                                               int      `json:",omitempty"`
-	Tasks                                                    []string `json:",omitempty"`
-	ImageGeneration                                          bool     `json:",omitempty"`
+	Package                                                  *PackageInfo `json:",omitempty"`
+	StoredWeightBytes                                        int64        `json:",omitempty"`
+	ModelOptNVFP4                                            bool         `json:",omitempty"`
+	SpeechGeneration, Transcription, Watermark               bool         `json:",omitempty"`
+	SampleRate                                               int          `json:",omitempty"`
+	Embeddings, Reranking, Decisions, Audio                  bool         `json:",omitempty"`
+	Dimensions                                               int          `json:",omitempty"`
+	Tasks                                                    []string     `json:",omitempty"`
+	ImageGeneration                                          bool         `json:",omitempty"`
 	Architecture                                             string
 	Image, Video                                             bool
 	VisionReason                                             string `json:",omitempty"`
@@ -229,6 +247,10 @@ func Inspect(dir string) (Report, error) {
 		var plan *graph.Program
 		plan, err = planModel(c, s, c.MaxLen)
 		if err == nil {
+			err = validateAssignments(plan, s)
+		}
+		if err == nil {
+			r.Package, r.ModelOptNVFP4 = s.Package, c.modelOpt()
 			report(plan, &r)
 			r.Supported = true
 			r.ContextLimit = c.MaxLen
@@ -280,16 +302,18 @@ func report(p *graph.Program, r *Report) {
 		if b.Name == "" {
 			continue
 		}
-		if b.Packed != nil {
-			r.WeightBytes4 += int64(b.Packed.Size())
-			r.WeightBytes8 += int64(b.Packed.Size())
-			continue
-		}
 		size := func(bits, expertBits int) int64 {
+			if b.Packed != nil {
+				return int64(b.Packed.Size())
+			}
 			if b.Vector {
 				return int64(b.N) * 4
 			}
 			return b.Tensor.Bytes(b.Bits(bits, expertBits))
+		}
+		if r.Package != nil || r.ModelOptNVFP4 {
+			r.StoredWeightBytes += size(0, 0)
+			continue
 		}
 		r.WeightBytes4 += size(bits4, 0)
 		r.WeightBytes8 += size(8, 0)

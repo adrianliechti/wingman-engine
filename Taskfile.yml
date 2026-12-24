@@ -14,11 +14,16 @@ vars:
   # Select the right task for explicit repositories with local aliases.
   CHECKPOINT: '{{if or (hasPrefix "jinaai/" .REPO) (eq .REPO "ResembleAI/chatterbox-turbo" "openai/whisper-large-v3-turbo")}}{{base .REPO}}{{else}}{{base .MODEL}}{{end}}'
   SOURCE_ONLY: '{{or (hasPrefix "jina-embeddings-" .CHECKPOINT) (hasPrefix "jina-reranker-" .CHECKPOINT) (eq .CHECKPOINT "chatterbox-turbo" "whisper-large-v3-turbo")}}'
-  BITS: '{{default (ternary "0" "4" (eq .SOURCE_ONLY "true")) .BITS}}'
+  PACKAGE:
+    sh: |
+      model={{shellQuote .MODEL}}
+      case "$model" in .|..|*/*) ;; *) model={{shellQuote .MODEL_ROOT}}/"$model" ;; esac
+      if [ -f "$model/wingman.json" ]; then echo true; else echo false; fi
+  BITS: '{{default (ternary "0" "4" (or (eq .SOURCE_ONLY "true") (eq .PACKAGE "true"))) .BITS}}'
   PROMPT: '{{default "What is the capital of Switzerland?" .PROMPT}}'
   LISTEN: '{{default "127.0.0.1:8080" .LISTEN}}'
   DEFAULT_NAME: >-
-    {{- if or (hasPrefix "google/gemma-4-" .REPO) (hasPrefix "gemma-4-" .CHECKPOINT) (hasPrefix "jina-" .CHECKPOINT) (eq .SOURCE_ONLY "true") -}}{{base .MODEL}}
+    {{- if or (eq .PACKAGE "true") (hasPrefix "google/gemma-4-" .REPO) (hasPrefix "nvidia/Gemma-4-" .REPO) (hasPrefix "gemma-4-" .CHECKPOINT) (hasPrefix "Gemma-4-" .CHECKPOINT) (hasPrefix "jina-" .CHECKPOINT) (eq .SOURCE_ONLY "true") -}}{{base .MODEL}}
     {{- else if contains "Muse-Glimmer" .MODEL -}}muse
     {{- else if contains "NemoChonk" .MODEL -}}mistral
     {{- else if contains "Inkling" .MODEL -}}inkling
@@ -53,14 +58,20 @@ tasks:
       - env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
 
   verify:
-    desc: Verify the downloaded model files against Hugging Face checksums
+    desc: Verify a package or check downloaded files against Hugging Face checksums
     cmds:
-      - VERIFY=1 env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
+      - |
+        if [ "{{.PACKAGE}}" = true ]; then
+          env {{.MODEL_ENV}} go run ./cmd/wingman inspect -model "$WM_MODEL" -verify
+        else
+          VERIFY=1 env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL"
+        fi
 
   prepare:
     internal: true
     cmds:
       - |
+        if [ "{{.PACKAGE}}" = true ]; then exit 0; fi
         if [ "$WM_MODEL" = "$WM_MODEL_ROOT/${WM_REPO##*/}" ] || [ "$WM_MODEL" = "${WM_REPO##*/}" ]; then
           # Keep stdout available for WAV or JSON from task run.
           env {{.MODEL_ENV}} ./scripts/download-model.sh "$WM_REPO" "$WM_MODEL" >&2
@@ -105,7 +116,14 @@ tasks:
   inspect:
     desc: Inspect the local checkpoint headers and memory estimates
     cmds:
-      - env {{.MODEL_ENV}} go run ./cmd/wingman inspect -model "$WM_MODEL"
+      - env {{.MODEL_ENV}} go run ./cmd/wingman inspect -model "$WM_MODEL" {{.CLI_ARGS}}
+
+  pack:
+    desc: Pack a local Qwen4 or Gemma 4 snapshot into a new OUTPUT directory
+    env:
+      WM_OUTPUT: '{{default "" .OUTPUT}}'
+    cmds:
+      - env {{.MODEL_ENV}} go run ./cmd/wingman pack -model "$WM_MODEL" -output "$WM_OUTPUT" -bits "$WM_BITS" -expert-bits "$WM_EXPERT_BITS" -expert-group-size "$WM_EXPERT_GROUP_SIZE" {{.CLI_ARGS}}
 
   cli:
     desc: Build a standalone CPU CLI

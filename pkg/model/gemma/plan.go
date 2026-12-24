@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
@@ -26,6 +27,7 @@ type rotary struct {
 }
 
 type Config struct {
+	NVFP4         bool                 `json:"-"`
 	BOS           int                  `json:"bos_token_id"`
 	Types         []string             `json:"layer_types"`
 	GlobalDim     int                  `json:"global_head_dim"`
@@ -56,9 +58,9 @@ type Config struct {
 
 func Parse(raw []byte) (graph.Config, *Config, error) {
 	var root struct {
-		Text         json.RawMessage `json:"text_config"`
-		EOS          json.RawMessage `json:"eos_token_id"`
-		Quantization any             `json:"quantization_config"`
+		Text         json.RawMessage      `json:"text_config"`
+		EOS          json.RawMessage      `json:"eos_token_id"`
+		Quantization *checkpoint.ModelOpt `json:"quantization_config"`
 	}
 	var c graph.Config
 	var g Config
@@ -71,9 +73,10 @@ func Parse(raw []byte) (graph.Config, *Config, error) {
 	if err := json.Unmarshal(root.Text, &g); err != nil {
 		return c, nil, err
 	}
-	if c.Type != "gemma4_text" || root.Quantization != nil {
-		return c, nil, errors.New("expected floating point Gemma 4 text weights")
+	if c.Type != "gemma4_text" || root.Quantization != nil && !root.Quantization.GemmaNVFP4() {
+		return c, nil, errors.New("expected floating point or ModelOpt NVFP4 Gemma 4 text weights")
 	}
+	g.NVFP4 = root.Quantization != nil
 	var end []int
 	if len(root.EOS) > 0 && root.EOS[0] == '[' {
 		if err := json.Unmarshal(root.EOS, &end); err != nil {
@@ -128,12 +131,19 @@ func (g *Config) Plan(c graph.Config, s *checkpoint.Snapshot, limit int) (*graph
 		for _, n := range shape {
 			count *= n
 		}
-		if err == nil && (!t.Float() || !slices.Equal(t.Shape, shape) || count > math.MaxUint32) {
-			err = fmt.Errorf("gemma4 %s: expected floating point %v, got %s %v", name, shape, t.DType, t.Shape)
-		}
 		b := alloc(count)
 		b.Name, b.Tensor = name, t
 		b.Vector, b.Expert = len(shape) == 1, len(shape) == 3
+		if err == nil {
+			switch {
+			case g.NVFP4 && b.Expert:
+				b.Packed, err = s.RoutedNVFP4(name, shape[0], shape[1], shape[2])
+			case g.NVFP4 && !g.MoE && len(shape) == 2 && strings.Contains(name, ".mlp."):
+				b.Packed, err = s.ModelOptNVFP4(strings.TrimSuffix(name, ".weight"), shape[0], shape[1])
+			case !t.Float() && t.StoredBits() == 0 || !slices.Equal(t.Shape, shape) || count > math.MaxUint32:
+				err = fmt.Errorf("gemma4 %s: expected floating point %v, got %s %v", name, shape, t.DType, t.Shape)
+			}
+		}
 		return b
 	}
 	norm := func(dst, x *graph.Buffer, name string) {

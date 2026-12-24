@@ -35,7 +35,7 @@ type diskHeader struct {
 	Lifetime          int64
 }
 
-func openSessionDisk(model string, o Options) (*sessionDisk, error) {
+func openSessionDisk(model string, o Options, pack *PackageInfo) (*sessionDisk, error) {
 	dir := o.SessionCacheDir
 	if dir == "" {
 		home, err := HomeDir()
@@ -53,6 +53,9 @@ func openSessionDisk(model string, o Options) (*sessionDisk, error) {
 	}
 	d := &sessionDisk{dir: dir, budget: o.SessionDiskBytes}
 	h := sha256.New()
+	if pack != nil {
+		fmt.Fprintf(h, "wingman=%s\n", pack.ID)
+	}
 	if o.Backend == "" {
 		o.Backend = "cpu"
 	}

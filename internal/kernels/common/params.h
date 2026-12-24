@@ -4,6 +4,7 @@
 #define WM_NVFP4 6
 #define WM_EXPERT_NVFP4 7
 #define WM_MXFP8 9
+#define WM_ROUTED_NVFP4 10
 #define WM_FRACTIONAL 3
 #define WM_BLOCK_MASK 1
 #define WM_SELECTED_KEYS 2

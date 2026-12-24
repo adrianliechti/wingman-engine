@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
@@ -12,6 +13,7 @@ import (
 // Qwen4 uses a recurrent gated delta network between layers of indexed
 // attention. Up to the indexer's token budget every causal key is selected.
 type Config struct {
+	NVFP4        bool `json:"-"`
 	MTPLayers    int  `json:"mtp_num_hidden_layers"`
 	MTPDedicated bool `json:"mtp_use_dedicated_embeddings"`
 	MTP          struct {
@@ -101,14 +103,19 @@ func (q *Config) plan(c graph.Config, s *checkpoint.Snapshot, limit int, mtp boo
 		for _, d := range shape {
 			n *= d
 		}
-		if err == nil && (!ok || !t.Float() || !slices.Equal(t.Shape, shape) || n > 1<<32-1) {
-			err = fmt.Errorf("qwen4_moe %s: expected floating point %v, got %s %v", name, shape, t.DType, t.Shape)
-		}
 		b := alloc(n)
 		b.Name, b.Tensor = name, t
 		b.Vector = len(shape) == 1 || (len(shape) == 3 && shape[1] == 1)
 		b.Expert = len(shape) == 3 && !b.Vector
 		b.Keep = b.Vector || (len(shape) == 2 && shape[0] <= max(q.Experts, q.Rank))
+		if err == nil {
+			switch {
+			case q.NVFP4 && b.Expert && !strings.HasPrefix(name, "mtp."):
+				b.Packed, err = s.RoutedNVFP4(name, shape[0], shape[1], shape[2])
+			case !ok || !t.Float() && t.StoredBits() == 0 || !slices.Equal(t.Shape, shape) || n > 1<<32-1:
+				err = fmt.Errorf("qwen4_moe %s: expected floating point %v, got %s %v", name, shape, t.DType, t.Shape)
+			}
+		}
 		return b
 	}
 	op := p.Op

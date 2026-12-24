@@ -12,13 +12,18 @@ import (
 	"syscall"
 )
 
-func (w *Weight) mapSource(f *os.File, offset, size int64) bool {
+func (w *Weight) mapSource(f *os.File, offset, size int64, device bool) bool {
 	st, err := f.Stat()
 	if err != nil || offset < 0 || size > st.Size()-offset {
 		return false
 	}
 	prefix := offset % int64(os.Getpagesize())
-	data, err := syscall.Mmap(int(f.Fd()), offset-prefix, int(size+prefix), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	prot := syscall.PROT_READ
+	if device {
+		// Metal requires writable pages even for immutable weight buffers.
+		prot |= syscall.PROT_WRITE
+	}
+	data, err := syscall.Mmap(int(f.Fd()), offset-prefix, int(size+prefix), prot, syscall.MAP_PRIVATE)
 	if err != nil {
 		return false
 	}
@@ -45,7 +50,7 @@ func (w *Weight) mapCache(path string, length int) bool {
 	if err != nil {
 		return false
 	}
-	if !validMapping(f, data[:length], binary.LittleEndian.Uint32(data[length:])) {
+	if !validMapping(f, 0, data[:length], binary.LittleEndian.Uint32(data[length:])) {
 		unmapCache(data)
 		return false
 	}
@@ -56,7 +61,7 @@ func (w *Weight) mapCache(path string, length int) bool {
 
 var checksumBuffers = sync.Pool{New: func() any { return new([1 << 20]byte) }}
 
-func validMapping(f *os.File, data []byte, want uint32) bool {
+func validMapping(f *os.File, offset int64, data []byte, want uint32) bool {
 	if runtime.GOOS != "darwin" {
 		return crc32.ChecksumIEEE(data) == want
 	}
@@ -67,7 +72,7 @@ func validMapping(f *os.File, data []byte, want uint32) bool {
 	defer checksumBuffers.Put(buf)
 	h := crc32.NewIEEE()
 	size := int64(len(data))
-	n, err := io.CopyBuffer(h, io.NewSectionReader(f, 0, size), buf[:])
+	n, err := io.CopyBuffer(h, io.NewSectionReader(f, offset, size), buf[:])
 	return err == nil && n == size && h.Sum32() == want
 }
 

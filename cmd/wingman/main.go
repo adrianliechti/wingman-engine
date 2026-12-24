@@ -1,4 +1,4 @@
-// Command wingman inspects and runs local safetensors models.
+// Command wingman inspects, packs and runs local models.
 package main
 
 import (
@@ -25,7 +25,7 @@ func main() {
 	}
 }
 
-const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] | speech -input TEXT [-output FILE.wav] | transcribe -input FILE [-timestamps] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
+const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] [-verify] | pack [-model NAME_OR_DIR] -output DIR [options] | speech -input TEXT [-output FILE.wav] | transcribe -input FILE [-timestamps] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
 
 func run(command string, args []string) error {
 	switch command {
@@ -49,6 +49,8 @@ func run(command string, args []string) error {
 		return runJina(command, args, os.Stdin, os.Stdout)
 	case "image":
 		return generateImage(args)
+	case "pack":
+		return packModel(args, os.Stdout, os.Stderr)
 	case "inspect", "run":
 	default:
 		fmt.Fprintln(os.Stderr, usage)
@@ -57,7 +59,18 @@ func run(command string, args []string) error {
 	f := flag.NewFlagSet(command, flag.ExitOnError)
 	dir := f.String("model", engine.DefaultModel, "snapshot name in the shared models directory or explicit path")
 	if command == "inspect" {
+		verify := f.Bool("verify", false, "verify all files and tensors of a Wingman package")
 		f.Parse(args)
+		if f.NArg() != 0 {
+			return fmt.Errorf("unexpected argument %q", f.Arg(0))
+		}
+		if *verify {
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer cancel()
+			if err := engine.VerifyPack(ctx, *dir); err != nil {
+				return err
+			}
+		}
 		report, err := engine.Inspect(*dir)
 		if err != nil {
 			return err
@@ -78,7 +91,7 @@ func run(command string, args []string) error {
 	f.IntVar(&opt.DraftTokens, "draft-tokens", 0, "proposals per step (1-3 for Qwen4, 1 for Mistral, 1-7 for DSpark, 1-15 for DFlash-2)")
 	f.IntVar(&opt.Context, "context", 0, "context length")
 	f.IntVar(&opt.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
-	f.IntVar(&opt.Bits, "bits", 4, "0 for source, 4/8 for Qwen4 and Gemma 4, 4 for packed Muse, Inkling or Mistral, 8 for Mistral INT8 dense")
+	f.IntVar(&opt.Bits, "bits", 4, "0 for stored precision (automatic for packages), 4/8 for Qwen4 and Gemma 4, 4 for shipped formats, 8 for Mistral INT8 dense")
 	f.IntVar(&opt.ExpertBits, "expert-bits", 0, "Qwen4 or Gemma 4 routed expert bits (4 or 8, 0 inherits -bits)")
 	f.IntVar(&opt.ExpertGroupSize, "expert-group-size", 0, "Qwen4 or Gemma 4 INT4 routed expert group size (32 or 64, default 32)")
 	expertMiB := f.Int64("expert-cache-mib", 0, "GPU MiB for Qwen4 or Gemma 4 routed experts (0 keeps all resident)")
@@ -100,6 +113,11 @@ func run(command string, args []string) error {
 	f.StringVar(&req.ReasoningEffort, "reasoning-effort", "", "off, minimal, low, medium, high, xhigh or max (overrides -thinking)")
 	f.Func("stop", "stop sequence (repeatable)", func(s string) error { req.Stop = append(req.Stop, s); return nil })
 	f.Parse(args)
+	explicitBits := false
+	f.Visit(func(f *flag.Flag) { explicitBits = explicitBits || f.Name == "bits" })
+	if !explicitBits && engine.IsPackage(*dir) {
+		opt.Bits = 0
+	}
 	if *expertMiB < 0 || *expertMiB > math.MaxInt64>>20 {
 		return fmt.Errorf("invalid -expert-cache-mib")
 	}

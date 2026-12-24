@@ -23,6 +23,11 @@ inspect WINGMAN_HOME="$tmp/unused" WINGMAN_MODELS="$shared"
 WINGMAN_HOME="$tmp/unused" inspect WINGMAN_HOME="$app" MODEL="$name"
 WINGMAN_MODELS="$tmp/unused" inspect WINGMAN_MODELS="$shared" MODEL="$name"
 
+# An exported model loads by name in the same shared directory. The
+# package carries its own precision and never invokes the downloader.
+task --silent pack WINGMAN_MODELS="$shared" MODEL="$name" BITS=8 OUTPUT="$shared/standalone" >/dev/null
+task --silent verify WINGMAN_MODELS="$shared" MODEL=standalone >/dev/null
+
 # Exercise the run command and the downloader without building over a
 # developer's CLI or contacting Hugging Face.
 unset BITS WM_BITS CHECKPOINT WM_CHECKPOINT SOURCE_ONLY
@@ -45,6 +50,8 @@ test "$(run_alias jinaai/jina-decision-v1)" = 'decide 4'
 test "$(run_alias ResembleAI/chatterbox-turbo)" = 'speech 0'
 test "$(run_alias openai/whisper-large-v3-turbo)" = 'transcribe 0'
 test "$(run_alias google/gemma-4-26B-A4B-it)" = 'run 4'
+test "$(task --silent run REPO=fixture/standalone WINGMAN_MODELS="$shared" BACKEND=cpu)" = 'run 0'
+test "$(task --silent run REPO=fixture/standalone WINGMAN_MODELS="$shared" BITS=8 BACKEND=cpu)" = 'run 8'
 
 # The preparation step must not prepend a status line to binary stdout.
 mkdir "$shared/chatterbox-turbo"

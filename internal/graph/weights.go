@@ -34,7 +34,14 @@ func (o WeightOptions) Load(b *Buffer) (*checkpoint.Weight, []float32, error) {
 	if o.Mapped {
 		load = t.LoadMapped
 	}
-	w, err := load(b.Bits(o.Bits, o.ExpertBits), o.CacheDir)
+	bits := b.Bits(o.Bits, o.ExpertBits)
+	if b.CalibrationBits != 0 {
+		if w := t.MapCached(bits, o.CacheDir); w != nil {
+			return w, nil, nil
+		}
+		o.CacheDir = ""
+	}
+	w, err := load(bits, o.CacheDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", b.Name, err)
 	}

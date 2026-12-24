@@ -53,6 +53,67 @@ func TestFP4BadLayout(t *testing.T) {
 	}
 }
 
+// The gate and up projections have independent global scales. Store
+// their codes in the opposite order, with all scales in another shard.
+func TestRoutedNVFP4(t *testing.T) {
+	dir := t.TempDir()
+	codes, scales := filepath.Join(dir, "codes"), filepath.Join(dir, "scales")
+	data := append([]byte{0, 0, 0}, bytes.Repeat([]byte{0x22}, 32)...)
+	data = append(data, bytes.Repeat([]byte{0x44}, 32)...)
+	if err := os.WriteFile(codes, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := []byte{56, 56, 56, 56}
+	for _, v := range []float32{2, 3, 5} {
+		meta = binary.LittleEndian.AppendUint32(meta, math.Float32bits(v))
+	}
+	if err := os.WriteFile(scales, meta, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := Snapshot{Tensors: make(map[string]Tensor)}
+	for i, name := range []string{"gate_proj", "up_proj"} {
+		base := "m.experts.0." + name
+		s.Tensors[base+".weight"] = Tensor{File: codes, DType: "U8", Shape: []int{1, 32}, Offset: int64(35 - 32*i), Size: 32}
+		s.Tensors[base+".weight_scale"] = Tensor{File: scales, DType: "F8_E4M3", Shape: []int{1, 4}, Size: 4}
+		s.Tensors[base+".weight_scale_2"] = Tensor{File: scales, DType: "F32", Offset: int64(4 + 4*i), Size: 4}
+		s.Tensors[base+".input_scale"] = Tensor{File: scales, DType: "F32", Offset: 12, Size: 4}
+	}
+	bank, err := s.RoutedNVFP4("m.experts.gate_up_proj", 1, 2, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := bank.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(NVFP4Files)
+	defer files.Close()
+	mapped, err := bank.Map(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 64)
+	reads := []NVFP4Read{{&mapped.Projections[0], got[:32]}, {&mapped.Projections[1], got[32:]}}
+	if err := ReadNVFP4Codes(reads); err != nil || !bytes.Equal(got, full.Data[:64]) {
+		t.Fatalf("routed projections: %v %x", err, got)
+	}
+	reads[1].Dst = got[33:]
+	if err := ReadNVFP4Codes(reads); err == nil {
+		t.Fatal("accepted short destination")
+	}
+	for i, want := range []float32{4, 3} {
+		for _, w := range []*Weight{mapped, full} {
+			row := make([]float32, 64)
+			w.Row(row, i)
+			for _, v := range row {
+				if v != want {
+					t.Fatalf("row %d: expected %g, got %g", i, want, v)
+				}
+			}
+		}
+	}
+}
+
 // The two shards interleave matrices and scales in a different order
 // from the in-memory bank. One expert has its scale in the other shard.
 func TestMXFP4ExpertOrder(t *testing.T) {

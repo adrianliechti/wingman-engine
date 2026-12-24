@@ -163,6 +163,9 @@ func (b *Executor) Close() {
 	for _, w := range b.mapped {
 		w.Close()
 	}
+	if b.experts != nil {
+		b.experts.nvFiles.Close()
+	}
 	b.experts = nil
 }
 

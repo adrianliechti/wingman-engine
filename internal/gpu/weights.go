@@ -25,11 +25,11 @@ func prefetchWeights(buffers []*graph.Buffer, opt graph.WeightOptions) *mappedWe
 func (r *mappedWeights) advance() {
 	dir := r.opt.CacheDir
 	limit := min(8, runtime.GOMAXPROCS(0))
-	for dir != "" && len(r.pending) < limit && len(r.remaining) > 0 {
+	for len(r.pending) < limit && len(r.remaining) > 0 {
 		v := r.remaining[0]
 		r.remaining = r.remaining[1:]
 		bits := v.Bits(r.opt.Bits, r.opt.ExpertBits)
-		if v.Packed != nil || v.Tensor.Size < 16<<20 || !v.Tensor.Packed(bits) {
+		if v.Packed != nil || v.Tensor.Size < 16<<20 || v.Tensor.StoredBits() == 0 && (dir == "" || !v.Tensor.Packed(bits)) {
 			continue
 		}
 		t := r.opt.Tensor(v)

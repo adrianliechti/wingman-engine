@@ -34,9 +34,12 @@ inline void wm_fragment_tile(
         for (uint j=0;j<R;j++) {
             uint idx=((first+(Pair?p.stride:8)*j)*p.width+k)/8+c/2;
             uint word=w[idx];
-            if ((!Routed && p.format==WM_NVFP4) || (Routed && !Pair && p.format==WM_MXFP4)) {
+            if ((!Routed && p.format==WM_NVFP4) || (Routed && !Pair && p.format==WM_MXFP4) ||
+                (Routed && p.format==WM_ROUTED_NVFP4)) {
                 float scale;
-                if (Routed) {
+                if (Routed && p.format==WM_ROUTED_NVFP4) {
+                    scale=wm_nv_factor(w,idx*8,p.elements)*wm_nv_block(w,idx*8,p.elements);
+                } else if (Routed) {
                     uint e=(w[p.elements/8+idx/16]>>(8*((idx/4)%4)))&255u;
                     scale=e ? wm_float(e<<23) : 0x1p-127f;
                 } else {
@@ -73,7 +76,7 @@ inline void wm_fragment_tile(
         if (token>=count) continue;
         if (Routed) {
             float v=acc[0][t].thread_elements()[i];
-            if (Pair) v=wm_silu_f(v)*acc[1][t].thread_elements()[i];
+            if (Pair) v=wm_expert_gate(v,p)*acc[1][t].thread_elements()[i];
             else if (!p.headsPerKV) {
                 v=max(0.0f,16.0f*tanh(v/16.0f));
                 v*=v;

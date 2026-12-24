@@ -7,9 +7,16 @@ WM_INLINE float wm_mx(uint code, float scale) {
 WM_INLINE float wm_e4m3(uint v) {
     return v<8 ? float(v)*(1.0f/512) : wm_float((v<<20)+(120u<<23));
 }
-WM_INLINE float wm_nv_scale(WM_DEVICE const uint *w,uint i,uint elements) {
+WM_INLINE float wm_nv_block(WM_DEVICE const uint *w,uint i,uint elements) {
     uint v=(w[elements/8+i/64]>>(8*((i/16)%4)))&255u;
-    return wm_e4m3(v)*wm_float(w[elements/8+elements/64]);
+    return wm_e4m3(v);
+}
+WM_INLINE float wm_nv_scale(WM_DEVICE const uint *w,uint i,uint elements) {
+    return wm_nv_block(w,i,elements)*wm_float(w[elements/8+elements/64]);
+}
+WM_INLINE float wm_nv_factor(WM_DEVICE const uint *w,uint i,uint elements) {
+    uint factors=elements/8+elements/64;
+    return wm_float(w[factors+1+i/w[factors]]);
 }
 WM_INLINE float wm_read(WM_DEVICE const uint *w, uint i, uint format, uint elements) {
     if (format == 0) return wm_float(w[i]);

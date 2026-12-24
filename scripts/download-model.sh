@@ -11,6 +11,10 @@ case "$dir" in
     dir="${root%/}/$dir"
     ;;
 esac
+if [ -e "$dir/wingman.json" ]; then
+  echo "A Wingman package already exists at $dir. Use a different directory for downloads." >&2
+  exit 1
+fi
 manifest=qwen4-files.txt
 case "$model" in
   openai/whisper-large-v3-turbo) revision=41f01f3fe87f28c78e2fbf8b568835947dd65ed9; manifest=whisper-large-v3-turbo-files.txt ;;
@@ -19,6 +23,9 @@ case "$model" in
   google/gemma-4-26B-A4B) revision=24548b62aa021d562695c04aaf7758a1ea47990b; manifest=gemma-4-26b-a4b-files.txt ;;
   google/gemma-4-31B-it) revision=842da3794eaa0b77d5f08bae87a17459d91ff475; manifest=gemma-4-31b-it-files.txt ;;
   google/gemma-4-31B) revision=5bbc2fb1c1b2c611d06e3d9f23c170ba21659d89; manifest=gemma-4-31b-files.txt ;;
+  nvidia/Gemma-4-26B-A4B-NVFP4) revision=a19cfe00be84568a6867111c9a68c9c44fdcffe6; manifest=gemma-4-26b-a4b-nvfp4-files.txt ;;
+  nvidia/Gemma-4-31B-IT-NVFP4) revision=4135a98a9b728a548947683219633b25682223ac; manifest=gemma-4-31b-it-nvfp4-files.txt ;;
+  nvidia/Qwen4-35B-A3B-NVFP4) revision=00b1f612ea8c24739c2fc38d010d92ce54349e22; manifest=qwen4-nvfp4-files.txt ;;
   jinaai/jina-embeddings-v5.1-omni-small) revision=9bc22e8cfdcbea08fdf9c58e85a39eeda44a2a78; manifest=jina-embeddings-files.txt ;;
   jinaai/jina-reranker-v3.5) revision=e8a93f33f0b22108f8c2364f8484ce3422552fbc; manifest=jina-reranker-files.txt ;;
   jinaai/jina-decision-v1) revision=906212586beb86beec4c089b5ddaa214bbcf8294; manifest=jina-decision-files.txt ;;
@@ -31,7 +38,7 @@ case "$model" in
   meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) revision=1966a87abdb368b106ae19d1382667ecf6d0b928; manifest=muse-int4-assistant-files.txt ;;
   meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) revision=29586efd3008f8df8f0c6fd573ec283e3cd85e43; manifest=muse-nvfp4-assistant-files.txt ;;
   mistralai/NemoChonk-Nano-95B-A7B-Preview) revision=8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07; manifest=mistral5-files.txt ;;
-  *) echo "Supported snapshots: openai/whisper-large-v3-turbo, ResembleAI/chatterbox-turbo, google/gemma-4-{26B-A4B,31B} (including -it), jinaai/jina-embeddings-v5.1-omni-small, jinaai/jina-reranker-v3.5, jinaai/jina-decision-v1, Qwen/Qwen-Image-2.1 and -Turbo, mistralai/NemoChonk-Nano-95B-A7B-Preview, Qwen/Qwen4-35B-A3B, thinkingmachines/Inkling-2-Mini, meta-models/Muse-Glimmer-1.5-30B-{INT4,NVFP4} (including -assistant)" >&2; exit 2 ;;
+  *) echo "Supported snapshots: openai/whisper-large-v3-turbo, ResembleAI/chatterbox-turbo, google/gemma-4-{26B-A4B,31B} (including -it), nvidia/{Gemma-4-26B-A4B,Gemma-4-31B-IT,Qwen4-35B-A3B}-NVFP4, jinaai/jina-embeddings-v5.1-omni-small, jinaai/jina-reranker-v3.5, jinaai/jina-decision-v1, Qwen/Qwen-Image-2.1 and -Turbo, mistralai/NemoChonk-Nano-95B-A7B-Preview, Qwen/Qwen4-35B-A3B, thinkingmachines/Inkling-2-Mini, meta-models/Muse-Glimmer-1.5-30B-{INT4,NVFP4} (including -assistant)" >&2; exit 2 ;;
 esac
 
 fetch() {

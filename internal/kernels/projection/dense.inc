@@ -30,12 +30,11 @@ WM_INLINE float wm_dot(WM_DEVICE const uint *w, WM_DEVICE const float *x,
         }
         return acc;
     }
-    if (p.format==WM_MXFP4 || p.format==WM_NVFP4 || p.format==WM_EXPERT_NVFP4) {
-        float outer=0.f;
-        if (p.format==WM_EXPERT_NVFP4) {
-            uint factors=p.elements/8+p.elements/64;
-            outer=wm_float(w[factors+1+base/w[factors]]);
-        }
+    // Both expert layouts store a global factor per matrix. Only the
+    // interleaved Inkling layout selects its specialized gate activation.
+    bool expertNV = p.format==WM_EXPERT_NVFP4 || p.format==WM_ROUTED_NVFP4;
+    if (p.format==WM_MXFP4 || p.format==WM_NVFP4 || expertNV) {
+        float outer=expertNV ? wm_nv_factor(w,base,p.elements) : 0.f;
 #if defined(__METAL_VERSION__)
         device const float4 *v=reinterpret_cast<device const float4 *>(x);
         float4 lo=0, hi=0;
@@ -45,8 +44,7 @@ WM_INLINE float wm_dot(WM_DEVICE const uint *w, WM_DEVICE const float *x,
         for (uint i=tid;i<p.width/8;i+=WM_LANES) {
             uint idx=base/8+i, code=w[idx];
             uint exponent=(w[p.elements/8+idx/16]>>(8*((idx/4)%4)))&255u;
-            float scale=p.format==WM_EXPERT_NVFP4 ?
-                outer*wm_e4m3((w[p.elements/8+idx/8]>>(((idx/2)%4)*8))&255u) :
+            float scale=expertNV ? outer*wm_nv_block(w,idx*8,p.elements) :
                 p.format==WM_NVFP4 ? wm_nv_scale(w,idx*8,p.elements) :
                 (exponent ? wm_float(exponent<<23) : 0x1p-127f);
 #if defined(__METAL_VERSION__)

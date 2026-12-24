@@ -50,7 +50,7 @@ func main() {
 	metrics := flag.Bool("metrics", false, "expose generation counters and latency histograms at GET /metrics")
 	flag.StringVar(&opts.Backend, "backend", "cpu", "cpu, metal or cuda")
 	flag.IntVar(&opts.KVBits, "kv-bits", 32, "KV cache precision (32, 8 or 4)")
-	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8); defaults to 0 for embedding, ranking and speech models")
+	flag.IntVar(&opts.Bits, "bits", 4, "weight bits (0, 4, 8), defaults to 0 for packages, embedding, ranking and speech models")
 	imageBits := flag.Int("image-bits", 0, "GPU diffusion weight bits (0 for source, 4 or 8)")
 	flag.IntVar(&opts.ExpertBits, "expert-bits", 0, "routed expert bits (4 or 8, 0 inherits -bits)")
 	flag.IntVar(&opts.ExpertGroupSize, "expert-group-size", 0, "INT4 routed expert group size (32 or 64, default 32)")
@@ -93,14 +93,15 @@ func main() {
 		*name = filepath.Base(filepath.Clean(*model))
 	}
 	var api http.Handler
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "bits" })
+	if !explicit && engine.IsPackage(*model) {
+		opts.Bits = 0
+	}
 	e, err := engine.Open(*model, opts)
-	if errors.Is(err, engine.ErrSourceWeights) {
-		explicit := false
-		flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "bits" })
-		if !explicit {
-			opts.Bits = 0
-			e, err = engine.Open(*model, opts)
-		}
+	if errors.Is(err, engine.ErrSourceWeights) && !explicit {
+		opts.Bits = 0
+		e, err = engine.Open(*model, opts)
 	}
 	switch {
 	case errors.Is(err, engine.ErrImageModel):

@@ -89,9 +89,9 @@ func (b *InklingExperts) LoadInto(dst []byte) error {
 	}
 	return nil
 }
-func (w *Weight) inklingRow(dst []float32, row int) {
+func (w *Weight) expertRow(dst []float32, row int) {
 	offset, n := row*w.Cols, w.Rows*w.Cols
-	if w.DType == ExpertNVFP4Type {
+	if w.DType == ExpertNVFP4Type || w.DType == RoutedNVFP4Type {
 		meta := w.Data[n/2+n/16:]
 		expert := offset / int(binary.LittleEndian.Uint32(meta))
 		factor := math.Float32frombits(binary.LittleEndian.Uint32(meta[(1+expert)*4:]))
