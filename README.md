@@ -229,7 +229,7 @@ The OpenAI server accepts still images via `image_url` in Chat Completions and `
 
 The [encoder](internal/vision) uses the same backend as the language model. Select `-backend metal` or `-backend cuda` to run patch projection, attention, feed-forward layers and the final vision projector on the GPU. This applies to still images and sampled video frames. The CPU handles decoding, resizing, patch layout, normalization, rotary positions and attention heads wider than 128 channels. The CPU backend uses Accelerate on macOS with cgo and portable Go elsewhere. On an M4, Accelerate can be faster than Metal for small images.
 
-The GPU attention kernel adapts [ds4's Qwen vision attention](https://github.com/antirez/ds4/blob/main/metal/qwen4_vision.metal) to a shared Metal and CUDA implementation. It processes four queries together and keeps frames and attention windows separate. Metal also has an eight-query matrix kernel for 128-channel heads. A matching cached prompt skips encoding its cached frames. Changing pixels or their positions invalidates the saved prefix. For an explicit cache boundary inside a message with parts, use the one-based `CacheControl.ThroughPart` with `ThroughMessage`.
+The GPU attention kernel adapts [ds4's Qwen vision attention](https://github.com/antirez/ds4/blob/main/metal/qwen4_vision.metal) to a shared Metal and CUDA implementation. It keeps frames and attention windows separate. Matrix kernels cover the head widths of the supported encoders: Metal shares each tile of keys and values between up to 64 queries, and CUDA uses tensor cores with two BF16 planes per operand. Other shapes use the four-query kernel. A matching cached prompt skips encoding its cached frames. Changing pixels or their positions invalidates the saved prefix. For an explicit cache boundary inside a message with parts, use the one-based `CacheControl.ThroughPart` with `ThroughMessage`.
 
 The Qwen4 spatial positions and Mistral image row separators follow the layouts in [ds4](https://github.com/antirez/ds4/blob/main/ds4.c). The [Qwen4 processor](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/processing_qwen4.py) and [Muse processor](https://github.com/huggingface/transformers/blob/main/src/transformers/models/muse_glimmer/processing_muse_glimmer.py) specify how to mark video frames and timestamps.
 
@@ -1402,7 +1402,7 @@ task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -parallel 2 -session-cache-m
 
 The server queues excess requests. A nonempty `prompt_cache_key` serializes turns for that conversation while unrelated keys can proceed. Requests without a key can run together with independent histories. Use distinct keys for agents and reviews that need reliable follow-up cache hits.
 
-The scheduler releases the executor after each output token, including hidden reasoning. A slow reader keeps its active slot while other admitted requests make progress. Cancel unused requests or break out of the Go iterator to release the slot. Closing the engine rejects queued requests and waits for active iterators to return.
+Each request renders and tokenizes its prompt, compiles schemas and hashes images before it takes the executor, so long or rejected prompts do not pause other readers. The scheduler releases the executor after each output token, including hidden reasoning. A slow reader keeps its active slot while other admitted requests make progress. Cancel unused requests or break out of the Go iterator to release the slot. Closing the engine rejects queued requests and waits for active iterators to return.
 
 On Metal and CUDA, ordinary text generations can decode together. Each submission groups up to eight ready sessions, limited by the backend batch size. Requests join or leave between tokens. The GPU shares projection and expert work while each row keeps its own position, attention and recurrent history. The terminal Go chunk reports `BatchedTokens` for decode steps that actually ran in a group. The first token comes from prefill. CPU generation, speculative decoding, device-side sampling, media requests and expert offloading use individual turns.
 
@@ -1481,7 +1481,7 @@ The endpoint also reports disk snapshot reads and writes in bytes, CUDA graph re
 
 ### Prompt reuse
 
-Send the full history on each turn. The engine checks the rendered token IDs and any media before reusing a prefix. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.
+Send the full history on each turn. The engine checks the rendered token IDs and the pixels of each image before reusing a prefix. A new or edited image leaves the history before it reusable. By default it keeps one conversation. Changing `prompt_cache_key` replaces that conversation. Omitting the key selects the default conversation.
 
 To switch between coding sessions without replaying each prompt, give the server a memory budget for idle conversations. Use a stable, distinct `prompt_cache_key` for each conversation in Chat or Responses.
 
@@ -1511,7 +1511,7 @@ task server REPO=Qwen/Qwen4-35B-A3B CONTEXT=4096 -- -session-disk-mib 2048 -chec
 
 Persistence is off by default. `-session-disk-mib` (`Options.SessionDiskBytes` in bytes) enables it under `$WINGMAN_HOME/cache/sessions`. Use `-session-cache-dir` (`Options.SessionCacheDir`) for a different private directory. **Snapshots contain sensitive model state derived from your prompts.** Files are unencrypted and created with mode 0600. Use a trusted local directory. Use explicit mode without a marker to bypass storage and discard a key.
 
-The engine writes the latest complete prompt boundary per key, including the default key, before decoding. A write adds latency and temporarily needs space for a second file during replacement. Matching extensions reuse the snapshot after restart. Changes to the model files, assistant, backend, context, precision, media or prefix prevent a hit. The engine checks file size and checksum and recomputes on damaged or missing snapshots. It prunes expired and least recently used files on open and after writes. Oversized snapshots are skipped. The terminal Go chunk reports `DiskReadBytes` and `DiskWriteBytes` for successful transfers.
+The engine writes the latest complete prompt boundary per key, including the default key, before decoding. A write adds latency and temporarily needs space for a second file during replacement. Matching extensions reuse the snapshot after restart, including those that add images. Changes to the model files, assistant, backend, context, precision or anything inside the saved prefix prevent a hit. The engine checks file size and checksum and recomputes on damaged or missing snapshots. It prunes expired and least recently used files on open and after writes. Oversized snapshots are skipped. The terminal Go chunk reports `DiskReadBytes` and `DiskWriteBytes` for successful transfers.
 
 #### Sharing prompts across conversations
 
@@ -1521,7 +1521,7 @@ Keys are isolated by default. On a trusted server use `-shared-prefix` (`Options
 task server REPO=Qwen/Qwen4-35B-A3B BACKEND=cuda CONTEXT=32768 -- -session-cache-mib 2048 -shared-prefix -paged-kv
 ```
 
-Use a different `prompt_cache_key` for each agent. For repeated system instructions and tools, mark the common boundary on each request. Recurrent models such as Qwen4 need a saved boundary at or before the first change. Interval checkpoints also work. Pure attention can branch from matching live text rows. The search checks the exact token IDs, media identity and expiration, stops at the marked prompt, and ignores generated continuations and other keys' disk files. Explicit mode without a marker disables both reads and writes.
+Use a different `prompt_cache_key` for each agent. For repeated system instructions and tools, mark the common boundary on each request. Recurrent models such as Qwen4 need a saved boundary at or before the first change. Interval checkpoints also work. Pure attention can branch from matching live text rows. The search checks the exact token IDs, each image and expiration, stops at the marked prompt, and ignores generated continuations and other keys' disk files. Explicit mode without a marker disables both reads and writes.
 
 The Go terminal chunk includes `SharedTokens` in `CachedTokens`. CPU and Metal copy the matching history into private storage. With CUDA and `-paged-kv`, `SharedKVBytes` counts complete target KV pages mapped directly from the other conversation. Partial pages and mutable decoder state stay private. An edit detaches affected pages before the first write. The retention budget and `SessionBytes` conservatively charge the full mapped size to each conversation, even when physical pages are shared.
 

@@ -39,14 +39,14 @@ func checkPrefix(t *testing.T, e *Engine) {
 	e.resetPrefix()
 	saved := test(base, true)
 	test(tail, false)
-	if n, err := e.resume(ctx, base); err != nil || n != len(base) {
+	if n, err := e.resume(ctx, base, nil); err != nil || n != len(base) {
 		t.Fatal(n, err)
 	}
 	if !slices.Equal(saved, test(nil, true)) {
 		t.Fatal("changed prompt logits on retry")
 	}
 	test(tail, false)
-	n, err := e.resume(ctx, branch)
+	n, err := e.resume(ctx, branch, nil)
 	if err != nil || n != len(base) {
 		t.Fatalf("unexpected shared prefix %d: %v", n, err)
 	}
@@ -67,7 +67,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 	test(prompt, true)
 	edit := slices.Clone(prompt)
 	edit[len(edit)-5]++
-	n, err = e.resume(ctx, edit)
+	n, err = e.resume(ctx, edit, nil)
 	expected := len(edit) - 5
 	if e.cfg.Ink != nil { // Editing before the saved convolution checkpoint requires replay.
 		expected = 0
@@ -76,7 +76,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 		t.Fatal("missed resident prefix", n, err)
 	}
 	got = test(edit[n:], true)
-	if n, err = e.resume(ctx, edit[:12]); err != nil || n != 0 {
+	if n, err = e.resume(ctx, edit[:12], nil); err != nil || n != 0 {
 		t.Fatal("reused evicted KV", n, err)
 	}
 	want = test(edit, true)
@@ -110,7 +110,7 @@ func checkPrefix(t *testing.T, e *Engine) {
 			t.Fatal("cannot checkpoint other window", err)
 		}
 	})
-	if n, err := e.resume(ctx, append(slices.Clone(base), 31)); err != nil || n != len(base) {
+	if n, err := e.resume(ctx, append(slices.Clone(base), 31), nil); err != nil || n != len(base) {
 		t.Fatal("failed to restore prompt after eviction", n, err)
 	}
 	if got = test(tail, false); !slices.Equal(got, want) {
@@ -174,7 +174,7 @@ func TestWindowCheckpoint(t *testing.T) {
 		if tc.mode == "change-prompt" {
 			ids[60] = 2
 		}
-		n, err := e.resume(context.Background(), ids)
+		n, err := e.resume(context.Background(), ids, nil)
 		if err != nil || n != tc.reuse || p.saves != 1 || p.restores != tc.restores {
 			t.Errorf("%s reused %d tokens, %d saves, %d restores, err %v", tc.mode, n, p.saves, p.restores, err)
 		}
@@ -416,7 +416,7 @@ func checkMultipleCheckpoints(t *testing.T, backend string) {
 					}
 				})
 			}
-			if n, err := e.resume(ctx, base); err != nil || n != len(base) || len(e.points) != 2 {
+			if n, err := e.resume(ctx, base, nil); err != nil || n != len(base) || len(e.points) != 2 {
 				t.Fatal(n, err)
 			}
 			check := func(a, b []float32) {
@@ -429,7 +429,7 @@ func checkMultipleCheckpoints(t *testing.T, backend string) {
 			}
 			check(saved, advance(nil, true))
 			check(want, advance(suffix, true))
-			if n, err := e.resume(ctx, base[:3]); err != nil || n != 3 || len(e.points) != 1 {
+			if n, err := e.resume(ctx, base[:3], nil); err != nil || n != 3 || len(e.points) != 1 {
 				t.Fatal(n, err)
 			}
 			check(saved, advance(base[3:], true))

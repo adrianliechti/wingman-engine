@@ -85,6 +85,7 @@ type requestMetrics struct {
 	stats             *statistics
 	start             time.Time
 	active, completed bool
+	finished          bool
 	err               error
 	bytes             int64
 }
@@ -135,6 +136,10 @@ func (r *requestMetrics) token(first bool) {
 }
 
 func (r *requestMetrics) finish() {
+	if r.finished {
+		return
+	}
+	r.finished = true
 	elapsed := time.Since(r.start)
 	canceled := errors.Is(r.err, context.Canceled) || errors.Is(r.err, context.DeadlineExceeded)
 	s := r.stats

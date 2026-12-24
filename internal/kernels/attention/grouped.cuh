@@ -1,6 +1,9 @@
 // Jina sends an entire tile of queries and the contiguous KV history
 // through ATTENTION_GROUPED. Convert its layout to the causal prefill kernel.
 static Launch wm_launch_attention_grouped(Device *d,const wm_op &op,wm_params p) {
+    if (CUDART_VERSION>=12000 && d->tensor && d->attention && p.bidirectional && !p.window && p.width<=128)
+        return {1,p.width<=64 ? wm_launch_attention_image<64>(d,op,p) : p.width<=80 ? wm_launch_attention_image<80>(d,op,p) :
+            p.width<=96 ? wm_launch_attention_image<96>(d,op,p) : wm_launch_attention_image<128>(d,op,p)};
     if (CUDART_VERSION<12000 || !d->tensor || !d->attention || !d->affineHalf ||
         p.bidirectional || p.width!=128 || p.headsPerKV!=2 || p.slots%2 ||
         p.stride!=p.slots/2*128 || p.queryScale!=0.08838834764831845f ||

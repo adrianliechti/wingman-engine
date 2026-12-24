@@ -82,6 +82,7 @@ struct Launch {
     cudaError_t status;
 };
 
+#include "../kernels/attention/image.cuh"
 #include "../kernels/attention/grouped.cuh"
 #include "../kernels/attention/dispatch.cuh"
 #include "../kernels/experts/dispatch.cuh"

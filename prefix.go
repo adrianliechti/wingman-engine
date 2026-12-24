@@ -39,11 +39,13 @@ func (e *Engine) savePrompt(ctx context.Context, logits []float32) error {
 	return nil
 }
 
-func (e *Engine) resume(ctx context.Context, ids []int) (int, error) {
+func (e *Engine) resume(ctx context.Context, ids []int, media []mediaKey) (int, error) {
+	previous := e.media
+	e.media = media
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	shared := commonTokens(ids, e.prefix)
+	shared := commonPrefix(ids, e.prefix, media, previous)
 	if e.reuseLimit > 0 {
 		shared = min(shared, e.reuseLimit)
 	}

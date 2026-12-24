@@ -138,6 +138,23 @@ func promptDigest(ids []int) [32]byte {
 	return digest
 }
 
+// Images after the saved boundary do not affect the snapshot.
+func mediaDigest(media []mediaKey, tokens int) [32]byte {
+	var digest [32]byte
+	if len(media) == 0 || media[0].start >= tokens {
+		return digest
+	}
+	h := sha256.New()
+	for _, m := range media {
+		if m.start >= tokens {
+			break
+		}
+		fmt.Fprintf(h, "%d/%x/", m.start, m.hash)
+	}
+	h.Sum(digest[:0])
+	return digest
+}
+
 func (e *Engine) snapshotBytes(n int) int64 {
 	return int64(binary.Size(diskHeader{})+sha256.Size+4*e.cfg.Vocab) + e.run.HistoryBytes(n, true)
 }
@@ -175,12 +192,12 @@ func (e *Engine) restoreDisk(ctx context.Context, ids []int) (int64, error) {
 	src := io.TeeReader(f, h)
 	var header diskHeader
 	if binary.Read(src, binary.LittleEndian, &header) != nil || header.Magic != sessionMagic ||
-		header.ID != id || header.Media != e.mediaKey || header.Tokens == 0 || header.Tokens > uint64(len(ids)) ||
+		header.ID != id || header.Tokens == 0 || header.Tokens > uint64(len(ids)) ||
 		header.Lifetime <= 0 || !time.Now().Before(st.ModTime().Add(time.Duration(header.Lifetime))) {
 		return 0, nil
 	}
 	n := int(header.Tokens)
-	if st.Size() > e.disk.budget || st.Size() != e.snapshotBytes(n) || header.Prefix != promptDigest(ids[:n]) {
+	if st.Size() > e.disk.budget || st.Size() != e.snapshotBytes(n) || header.Media != mediaDigest(e.media, n) || header.Prefix != promptDigest(ids[:n]) {
 		return 0, nil
 	}
 	logits := make([]float32, e.cfg.Vocab)
@@ -214,7 +231,7 @@ func (e *Engine) persistDisk(ctx context.Context, ttl time.Duration, retry bool)
 		return 0
 	}
 	path, id := e.disk.file(e.cacheKey)
-	header := diskHeader{sessionMagic, id, e.mediaKey, promptDigest(e.prefix), uint64(n), int64(cacheLifetime(ttl))}
+	header := diskHeader{sessionMagic, id, mediaDigest(e.media, n), promptDigest(e.prefix), uint64(n), int64(cacheLifetime(ttl))}
 	if retry {
 		if f, st, err := openSnapshot(path); err == nil {
 			var old diskHeader

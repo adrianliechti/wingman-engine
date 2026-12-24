@@ -878,13 +878,27 @@ static int wm_encode_op(WMMetal *m, id<MTLComputeCommandEncoder> enc, const wm_o
             [enc setThreadgroupMemoryLength:(p.width + 4) * sizeof(float) atIndex:0];
         }
         break;
-    case ATTENTION_GROUPED:
+    case ATTENTION_GROUPED: {
+        unsigned int image = p.width == 64 ? ATTENTION_IMAGE_64 : p.width == 72 ? ATTENTION_IMAGE_72 :
+            p.width == 96 ? ATTENTION_IMAGE_96 : p.width == 128 ? ATTENTION_IMAGE_128 : METAL_COUNT;
+        size_t shared = 64 * p.width * sizeof(float);
+        if (image != METAL_COUNT && m->pipeline[image] && p.bidirectional && !p.window &&
+            m->device.maxThreadgroupMemoryLength >= shared) {
+            unsigned int groups = (unsigned int)MIN(m->pipeline[image].maxTotalThreadsPerThreadgroup, 256) / 32;
+            g.kernel = image;
+            g.threads = groups * 32;
+            g.gx = (p.elements + groups*8 - 1) / (groups*8);
+            g.gy = p.slots;
+            [enc setThreadgroupMemoryLength:shared atIndex:0];
+            break;
+        }
         if (m->pipeline[ATTENTION_GROUPED_TILE128] && p.width == 128) {
             g.kernel = ATTENTION_GROUPED_TILE128;
             g.gx = (p.elements+7) / 8;
             g.gy = p.slots;
         }
         break;
+    }
     case CONVOLUTION_CAUSAL: {
         unsigned int tiles = wm_conv_tiles(op, p);
         if ((m->flags & WM_ATTN) && tiles) {

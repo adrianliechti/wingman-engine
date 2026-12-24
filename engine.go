@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
@@ -126,6 +127,7 @@ type Engine struct {
 	visionErr     error
 	cfg           config
 	tok           *tokenizer.BPE
+	languageOnce  sync.Once
 	language      []grammarToken
 	limit         int
 	slot          chan struct{}
@@ -369,12 +371,19 @@ func (e *Engine) Task() string {
 	}
 }
 
-func (e *Engine) acquire(ctx context.Context, task string) error {
+func (e *Engine) accepts(ctx context.Context, task string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if e.Task() != task {
 		return fmt.Errorf("%w: model supports %s, requested %s", ErrInvalidRequest, e.Task(), task)
+	}
+	return nil
+}
+
+func (e *Engine) acquire(ctx context.Context, task string) error {
+	if err := e.accepts(ctx, task); err != nil {
+		return err
 	}
 	select {
 	case e.slot <- struct{}{}:
@@ -429,7 +438,6 @@ func (e *Engine) Close() {
 		e.publishCache()
 		e.run.Close()
 		e.run = nil
-		e.language = nil
 		e.resetPrefix()
 	}
 }
@@ -561,6 +569,40 @@ func (e *Engine) recipient(r Request, thinking bool) recipient {
 	return nil
 }
 
+type preparedRequest struct {
+	Request
+	constraint *structured
+	ids        []int
+	mark       int
+	media      mediaPrompt
+	keys       []mediaKey
+}
+
+// Tokenizing a long prompt or hashing images must not hold up another
+// stream, so this runs without the slot and only reads immutable state.
+func (e *Engine) prepare(ctx context.Context, r Request) (*preparedRequest, error) {
+	if err := e.accepts(ctx, "generate"); err != nil {
+		return nil, err
+	}
+	p := &preparedRequest{Request: r}
+	var err error
+	p.constraint, err = e.constrain(&p.Request)
+	if err == nil {
+		p.ids, err = e.encodePrompt(p.Request, &p.media)
+	}
+	if err == nil && len(p.ids) >= e.limit {
+		err = fmt.Errorf("prompt has %d tokens, context limit is %d", len(p.ids), e.limit)
+	}
+	if err == nil {
+		p.mark, err = e.breakpoint(p.Request, p.ids)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	p.keys, err = p.media.keys(ctx)
+	return p, err
+}
+
 // Generate streams valid UTF-8 text followed by a terminal chunk with usage.
 // Breaking the range immediately releases the slot, including during prefill
 // errors. There is no producer goroutine to drain.
@@ -573,25 +615,33 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 func (e *Engine) generate(ctx context.Context, request Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
 		measurement := e.stats.begin()
+		reject := func(err error) {
+			measurement.err = err
+			measurement.finish()
+			yield(Chunk{}, err)
+		}
 		var turn *generation
 		if s := e.scheduler; s != nil {
 			if err := s.admit(ctx, request.Cache.Key); err != nil {
-				measurement.err = err
-				measurement.finish()
-				yield(Chunk{}, err)
+				reject(err)
 				return
 			}
 			defer s.leave(request.Cache.Key)
 			turn = &generation{e: e}
 		}
+		defer measurement.finish()
+		prompt, err := e.prepare(ctx, request)
+		if err != nil {
+			reject(err)
+			return
+		}
 		if err := e.acquire(ctx, "generate"); err != nil {
-			measurement.err = err
-			measurement.finish()
-			yield(Chunk{}, err)
+			reject(err)
 			return
 		}
 		defer e.release()
 		measurement.admit()
+		// Leave the active count before handing on the slot.
 		defer measurement.finish()
 		defer e.publishCache()
 		if turn != nil {
@@ -608,21 +658,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			}
 			return more
 		}
-		r := request
-		constraint, err := e.constrain(&r)
-		if err != nil {
-			fail(fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-			return
-		}
-		var media mediaPrompt
-		ids, err := e.encodePrompt(r, &media)
-		if err == nil && len(ids) >= e.limit {
-			err = fmt.Errorf("prompt has %d tokens, context limit is %d", len(ids), e.limit)
-		}
-		if err != nil {
-			fail(fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-			return
-		}
+		r, constraint, ids, mark, media := prompt.Request, prompt.constraint, prompt.ids, prompt.mark, prompt.media
 		thinking := r.effort() != "off"
 		maxTokens := r.MaxTokens
 		if maxTokens == 0 {
@@ -631,16 +667,6 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 				maxTokens = 1024
 			}
 		}
-		mark, err := e.breakpoint(r, ids)
-		if err != nil {
-			fail(fmt.Errorf("%w: %v", ErrInvalidRequest, err))
-			return
-		}
-		key, err := media.key(ctx)
-		if err != nil {
-			fail(err)
-			return
-		}
 		if turn != nil {
 			if err := turn.start(r.Cache.Key); err != nil {
 				fail(err)
@@ -648,7 +674,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 			}
 			defer turn.finish()
 		}
-		e.beginSession(r.Cache.Key, key, mark)
+		e.beginSession(r.Cache.Key, mark)
 		e.publishCache()
 		defer e.endSession(r.Cache.TTL, mark)
 		// An edit or a recycled session can leave a large unused suffix.
@@ -656,7 +682,7 @@ func (e *Engine) generate(ctx context.Context, request Request, onToken func(int
 		if pager, ok := e.run.(interface{ TrimKV(int) }); ok {
 			pager.TrimKV(len(ids))
 		}
-		shared, err := e.resume(ctx, ids[:mark])
+		shared, err := e.resume(ctx, ids[:mark], prompt.keys)
 		var diskRead int64
 		if err == nil && e.disk != nil {
 			if mark == 0 {

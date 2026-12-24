@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -46,6 +47,14 @@ func TestVisionMatrix(t *testing.T) {
 		out := make([]float32, w.Count)
 		if err = w.Read(out, make([]byte, w.Bytes())); err != nil || out[0] != tc.a || out[1] != tc.b {
 			t.Fatal(tc.kind, out, err)
+		}
+		half := make([]byte, 2*w.Count)
+		if err = w.ReadBF16(half, make([]byte, w.Bytes())); err != nil || !w.Rounded() {
+			t.Fatal(tc.kind, err)
+		}
+		again := make([]float32, w.Count)
+		if decode(again, half, "BF16"); !slices.Equal(again, out) {
+			t.Fatal(tc.kind, again, out)
 		}
 	}
 }

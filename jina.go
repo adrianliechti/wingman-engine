@@ -105,7 +105,7 @@ func (e *Engine) Decide(ctx context.Context, req DecisionRequest) (DecisionResul
 		if err := ctx.Err(); err != nil {
 			return DecisionResult{}, err
 		}
-		shared, err := e.resume(ctx, q.IDs)
+		shared, err := e.resume(ctx, q.IDs, nil)
 		if err != nil {
 			e.resetPrefix()
 			return DecisionResult{}, err
