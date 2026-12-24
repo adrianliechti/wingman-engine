@@ -16,8 +16,15 @@ import (
 type mediaSpan struct {
 	vision.Frame
 	start, stride int
+	pair          bool // B is a separate video frame
 }
 type mediaPrompt struct{ spans []mediaSpan }
+
+// A session keeps this instead of the caller's images or their embeddings.
+type mediaKey struct {
+	start int
+	hash  [32]byte
+}
 
 func validatePart(p Part) error {
 	if p.Video != nil {
@@ -141,7 +148,7 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 				return nil, fmt.Errorf("media exceeds context limit of %d tokens", e.limit)
 			}
 			if m != nil {
-				m.spans = append(m.spans, mediaSpan{f, len(ids), stride})
+				m.spans = append(m.spans, mediaSpan{f, len(ids), stride, i != j})
 			}
 			for row := range f.Height {
 				for range f.Width {
@@ -180,23 +187,23 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 	return ids, err
 }
 
-// The same placeholder IDs can represent unrelated images. Scope the
-// existing token cache to the exact pixels and their positions. Never
-// retain a caller's images or projected embeddings after generation.
-func (m mediaPrompt) key(ctx context.Context) ([32]byte, error) {
-	var key [32]byte
-	if len(m.spans) == 0 {
-		return key, nil
-	}
-	h := sha256.New()
+// The same placeholder IDs can represent unrelated images. Hash each one
+// separately so that a new image keeps the history before it.
+func (m mediaPrompt) keys(ctx context.Context) ([]mediaKey, error) {
+	var keys []mediaKey
 	for _, s := range m.spans {
+		h := sha256.New()
 		b := s.A.Bounds()
-		fmt.Fprintf(h, "%d/%d/%d/%d/%d/", s.start, s.Width, s.Height, b.Dx(), b.Dy())
+		fmt.Fprintf(h, "%d/%d/%d/%d/", s.Width, s.Height, b.Dx(), b.Dy())
 		row := image.NewRGBA(image.Rect(0, 0, b.Dx(), 1))
-		for _, src := range []image.Image{s.A, s.B} {
+		sources := []image.Image{s.A}
+		if s.pair {
+			sources = append(sources, s.B)
+		}
+		for _, src := range sources {
 			for y := range b.Dy() {
 				if err := ctx.Err(); err != nil {
-					return key, err
+					return nil, err
 				}
 				// Match the RGB conversion in the encoder, including alpha.
 				draw.Draw(row, row.Bounds(), image.White, image.Point{}, draw.Src)
@@ -204,9 +211,11 @@ func (m mediaPrompt) key(ctx context.Context) ([32]byte, error) {
 				h.Write(row.Pix)
 			}
 		}
+		key := mediaKey{start: s.start}
+		h.Sum(key.hash[:0])
+		keys = append(keys, key)
 	}
-	h.Sum(key[:0])
-	return key, nil
+	return keys, nil
 }
 
 // Qwen interleaves temporal, height and width rotary pairs. Text resumes

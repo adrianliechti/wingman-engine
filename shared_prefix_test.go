@@ -185,7 +185,7 @@ func checkSharedPrefixState(t *testing.T, backend string) {
 				}
 				return slices.Clone(v)
 			}
-			e.beginSession("donor", [32]byte{}, len(base))
+			e.beginSession("donor", len(base))
 			advance(base, true)
 			want := advance(suffix, false)
 			if e.cfg.Ink == nil && e.slots > 0 && e.slots+len(e.prefix) < e.limit {
@@ -196,7 +196,7 @@ func checkSharedPrefixState(t *testing.T, backend string) {
 			}
 			e.endSession(time.Minute, len(base))
 			ids := slices.Concat(base, suffix)
-			e.beginSession("child", [32]byte{}, len(ids))
+			e.beginSession("child", len(ids))
 			hit, _, err := e.sharePrefix(ctx, ids)
 			if err != nil || hit != len(base) {
 				t.Fatal("wrong shared boundary", hit, err)
@@ -210,7 +210,7 @@ func checkSharedPrefixState(t *testing.T, backend string) {
 			// Pure attention can share a shorter live text prefix without
 			// requiring a checkpoint exactly at the differing token.
 			e.endSession(time.Minute, len(ids))
-			e.beginSession("branch", [32]byte{}, len(ids))
+			e.beginSession("branch", len(ids))
 			edit := slices.Clone(ids)
 			edit[len(edit)-1]++
 			n, _, err := e.sharePrefix(ctx, edit)
@@ -221,7 +221,7 @@ func checkSharedPrefixState(t *testing.T, backend string) {
 			e.resetPrefix()
 			advance(base, true)
 			advance(suffix, true)
-			if local, err := e.resume(ctx, edit); err != nil || local != n {
+			if local, err := e.resume(ctx, edit, nil); err != nil || local != n {
 				t.Fatal("same-key boundary", local, err)
 			}
 			if !slices.Equal(got, advance(edit[n:], true)) {

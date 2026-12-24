@@ -13,7 +13,7 @@ import (
 // The checkpoint at savedAt also lets an agent retry an edited response.
 type session struct {
 	cacheKey     string
-	mediaKey     [32]byte
+	media        []mediaKey // images in the latest prompt, by position
 	expires      time.Time
 	prefix       []int
 	promptLogits []float32
@@ -27,7 +27,7 @@ type session struct {
 func (s *session) resetPrefix() { *s = session{} }
 
 func (s *session) bytes(state graph.Session) int64 {
-	n := state.Bytes() + int64(cap(s.prefix))*(strconv.IntSize/8) + int64(cap(s.promptLogits))*4 + int64(len(s.cacheKey))
+	n := state.Bytes() + int64(cap(s.prefix))*(strconv.IntSize/8) + int64(cap(s.promptLogits))*4 + int64(cap(s.media))*40 + int64(len(s.cacheKey))
 	for _, p := range s.points {
 		n += int64(cap(p.state))
 		if p.at != s.savedAt { // The newest point owns promptLogits.
@@ -67,7 +67,7 @@ func (c *sessionCache) remove(i int) cachedSession {
 	return s
 }
 
-func (e *Engine) beginSession(key string, media [32]byte, mark int) {
+func (e *Engine) beginSession(key string, mark int) {
 	now := time.Now()
 	c := &e.sessions
 	if len(e.prefix) > 0 && !now.Before(e.expires) {
@@ -87,9 +87,9 @@ func (e *Engine) beginSession(key string, media [32]byte, mark int) {
 			e.switchSession(key, now)
 		}
 	}
-	if mark == 0 || key != e.cacheKey || media != e.mediaKey || !now.Before(e.expires) {
+	if mark == 0 || key != e.cacheKey || !now.Before(e.expires) {
 		e.resetPrefix()
-		e.cacheKey, e.mediaKey = strings.Clone(key), media
+		e.cacheKey = strings.Clone(key)
 	}
 }
 

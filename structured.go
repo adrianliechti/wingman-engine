@@ -29,25 +29,24 @@ type grammarToken struct {
 }
 
 func (e *Engine) grammarTokens() []grammarToken {
-	if e.language != nil {
-		return e.language
-	}
-	e.language = make([]grammarToken, e.cfg.Vocab)
-	for id := range e.language {
-		p := e.tok.Piece(id)
-		if e.isEnd(id, p) {
-			e.language[id].end = true
-			continue
+	e.languageOnce.Do(func() {
+		e.language = make([]grammarToken, e.cfg.Vocab)
+		for id := range e.language {
+			p := e.tok.Piece(id)
+			if e.isEnd(id, p) {
+				e.language[id].end = true
+				continue
+			}
+			if _, special := e.tok.Added[p]; special || p == "" {
+				continue
+			}
+			plain := utf8.ValidString(p)
+			for i := 0; i < len(p) && plain; i++ {
+				plain = p[i] >= 0x20 && p[i] != '"' && p[i] != '\\'
+			}
+			e.language[id] = grammarToken{piece: p, plain: plain}
 		}
-		if _, special := e.tok.Added[p]; special || p == "" {
-			continue
-		}
-		plain := utf8.ValidString(p)
-		for i := 0; i < len(p) && plain; i++ {
-			plain = p[i] >= 0x20 && p[i] != '"' && p[i] != '\\'
-		}
-		e.language[id] = grammarToken{piece: p, plain: plain}
-	}
+	})
 	return e.language
 }
 

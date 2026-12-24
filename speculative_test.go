@@ -289,7 +289,7 @@ func checkTreeLogits(t *testing.T, e *Engine) {
 		if _, err := e.advance(ctx, prompt[:length], false); err != nil {
 			t.Fatal(err)
 		}
-		if reused, err := e.resume(ctx, base); err != nil || reused != pos {
+		if reused, err := e.resume(ctx, base, nil); err != nil || reused != pos {
 			t.Fatalf("reused %d/%d tokens after eviction, err %v", reused, pos, err)
 		}
 		tokens, branch, retry, err := tree.VerifyTree(ctx, first, pos, e.draftTokens)

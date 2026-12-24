@@ -17,6 +17,20 @@ func commonTokens(a, b []int) int {
 	return i
 }
 
+// Equal placeholder IDs only match up to the first image that differs.
+func commonPrefix(a, b []int, x, y []mediaKey) int {
+	n, i := commonTokens(a, b), 0
+	for i < min(len(x), len(y)) && x[i] == y[i] {
+		i++
+	}
+	for _, rest := range [][]mediaKey{x[i:], y[i:]} {
+		if len(rest) > 0 {
+			n = min(n, rest[0].start)
+		}
+	}
+	return n
+}
+
 func (e *Engine) recurrent() bool {
 	return e.cfg.Ink != nil || e.cfg.Q4 != nil || e.cfg.M5 != nil
 }
@@ -33,7 +47,7 @@ func (e *Engine) sharedPoint(s *session, ids []int, minimum int) promptCheckpoin
 	if limit <= minimum {
 		return promptCheckpoint{}
 	}
-	n := commonTokens(ids[:limit], s.prefix)
+	n := commonPrefix(ids[:limit], s.prefix, e.media, s.media)
 	if n <= minimum {
 		return promptCheckpoint{}
 	}
@@ -48,7 +62,7 @@ func (e *Engine) sharedPoint(s *session, ids []int, minimum int) promptCheckpoin
 	} else if n == s.savedAt && (n >= s.rewindFloor || s.savedWindow) {
 		point = promptCheckpoint{at: n, logits: s.promptLogits}
 	}
-	if !e.recurrent() && s.mediaKey == ([32]byte{}) {
+	if !e.recurrent() {
 		// An unsaved boundary still needs its logits.
 		if n == len(ids) {
 			n--
@@ -69,7 +83,7 @@ func (e *Engine) sharePrefix(ctx context.Context, ids []int) (int, int64, error)
 	var point promptCheckpoint
 	for i := len(e.sessions.idle) - 1; i >= 0; i-- {
 		s := &e.sessions.idle[i]
-		if s.cacheKey == e.cacheKey || s.mediaKey != e.mediaKey || !now.Before(s.expires) {
+		if s.cacheKey == e.cacheKey || !now.Before(s.expires) {
 			continue
 		}
 		p := e.sharedPoint(&s.session, ids, best)
@@ -97,10 +111,10 @@ func (e *Engine) sharePrefix(ctx context.Context, ids []int) (int, int64, error)
 	if err != nil {
 		// A failed optional copy can leave the recipient partly overwritten.
 		// Discard its metadata and prefill normally from position zero.
-		e.session = session{cacheKey: e.cacheKey, mediaKey: e.mediaKey}
+		e.session = session{cacheKey: e.cacheKey, media: e.media}
 		return 0, 0, ctx.Err()
 	}
-	e.session = session{cacheKey: e.cacheKey, mediaKey: e.mediaKey, prefix: slices.Clone(ids)}
+	e.session = session{cacheKey: e.cacheKey, media: e.media, prefix: slices.Clone(ids)}
 	if src.External {
 		// Published host snapshots are immutable. Keep the matching one on
 		// this branch, even if the source is immediately evicted.
