@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -159,6 +160,9 @@ func checkImageKernels(t *testing.T, backend string) {
 	}{
 		{17, 4, 2, 128, 0, true}, {41, 2, 2, 128, 7, false}, {11, 3, 3, 96, 0, false}, {1026, 1, 1, 4, 0, true},
 		{24, 3, 3, 128, 7, false}, {32, 2, 2, 128, 0, false},
+		// The head widths of the image encoders, with partial tiles.
+		{131, 2, 2, 64, 0, false}, {97, 3, 3, 72, 0, false}, {65, 4, 2, 96, 0, false}, {70, 2, 2, 128, 0, false},
+		{39, 2, 1, 72, 0, true}, {33, 2, 2, 40, 0, false},
 	} {
 		n, h, kh := tc.n, tc.d*tc.heads, tc.d*tc.kv
 		q, k, v := values(n*h), values((n+tc.prefix)*kh), values((n+tc.prefix)*kh)
@@ -196,43 +200,109 @@ func checkImageKernels(t *testing.T, backend string) {
 		check(q, want)
 	}
 	// Exercise matrix reuse, the fused gate and an output crossing 1,024 rows.
-	const h, m, n = 32, 64, 1031
-	x, a, b, c := values(n*h), values(m*h), values(m*h), values(h*m)
-	gate, up, down := param("gate", a, m, h), param("up", b, m, h), param("down", c, h, m)
-	d, e := make([]float32, n*m), make([]float32, n*m)
-	dense.Multiply(d, x, a, n, m, h)
-	dense.Multiply(e, x, b, n, m, h)
-	g.CacheWeights(true)
-	y := make([]float32, n*m)
-	if err := g.Project(y, x, gate, h, m); err != nil {
-		t.Fatal(err)
-	}
-	check(y, d)
-	for i, u := range d {
-		d[i] = u * e[i] / (1 + float32(math.Exp(-float64(u))))
-	}
-	want := make([]float32, n*h)
-	dense.Multiply(want, d, c, n, h, m)
-	if err := g.Gated(y[:n*h], x, gate, up, down, h, m, false); err != nil {
-		t.Fatal(err)
-	}
-	check(y[:n*h], want)
-	g.CacheWeights(false)
-	biasUp := values(m)
-	for _, approx := range []bool{true, false} {
-		for i := range d {
-			v := float64(e[i] + biasUp[i%m])
-			activation := math.Erf(v / math.Sqrt2)
-			if approx {
-				activation = math.Tanh(math.Sqrt(2/math.Pi) * (v + 0.044715*v*v*v))
-			}
-			d[i] = float32(0.5 * v * (1 + activation))
+	// The device extends a hidden width of 80 to the next multiple of 64.
+	const h, n = 32, 1031
+	for _, m := range []int{64, 80} {
+		x, a, b, c := values(n*h), values(m*h), values(m*h), values(h*m)
+		gate, up, down := param(fmt.Sprint("gate", m), a, m, h), param(fmt.Sprint("up", m), b, m, h), param(fmt.Sprint("down", m), c, h, m)
+		d, e := make([]float32, n*m), make([]float32, n*m)
+		dense.Multiply(d, x, a, n, m, h)
+		dense.Multiply(e, x, b, n, m, h)
+		g.CacheWeights(true)
+		y := make([]float32, n*m)
+		if err := g.Project(y, x, gate, h, m); err != nil {
+			t.Fatal(err)
 		}
+		check(y, d)
+		for i, u := range d {
+			d[i] = u * e[i] / (1 + float32(math.Exp(-float64(u))))
+		}
+		want := make([]float32, n*h)
 		dense.Multiply(want, d, c, n, h, m)
-		if err := g.GELU(y[:n*h], x, biasUp, up, down, h, m, approx); err != nil {
+		if err := g.Gated(y[:n*h], x, gate, up, down, h, m, false); err != nil {
 			t.Fatal(err)
 		}
 		check(y[:n*h], want)
+		g.CacheWeights(false)
+		biasUp := values(m)
+		for _, approx := range []bool{true, false} {
+			for i := range d {
+				v := float64(e[i] + biasUp[i%m])
+				activation := math.Erf(v / math.Sqrt2)
+				if approx {
+					activation = math.Tanh(math.Sqrt(2/math.Pi) * (v + 0.044715*v*v*v))
+				}
+				d[i] = float32(0.5 * v * (1 + activation))
+			}
+			dense.Multiply(want, d, c, n, h, m)
+			if err := g.GELU(y[:n*h], x, biasUp, up, down, h, m, approx); err != nil {
+				t.Fatal(err)
+			}
+			check(y[:n*h], want)
+		}
+	}
+	// Quantized encoder weights must not round the activations to FP16.
+	for _, kind := range []string{"int4", "int8", "mxfp8", "nvfp4"} {
+		const rows, cols, n = 512, 128, 70
+		s := checkpoint.Snapshot{Tensors: map[string]checkpoint.Tensor{}}
+		put := func(name, dtype string, width int, value func() uint16) {
+			var b []byte
+			for range rows * width {
+				b = binary.LittleEndian.AppendUint16(b, value())
+				if dtype != "F16" {
+					b = b[:len(b)-1]
+				}
+			}
+			path := filepath.Join(dir, kind+name)
+			if err := os.WriteFile(path, b, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s.Tensors["q."+name] = checkpoint.Tensor{File: path, DType: dtype, Shape: []int{rows, width}, Size: int64(len(b))}
+		}
+		code := func() uint16 { return uint16(rng.IntN(256)) }
+		scale := func() uint16 { return uint16(0x2000 + rng.IntN(0x400)) }
+		switch kind {
+		case "int4":
+			put("weight_packed", "U8", cols/2, code)
+			put("weight_scale", "F16", cols/32, scale)
+			put("weight_min", "F16", cols/32, func() uint16 { return 0x8000 | 0xc00 + scale() })
+		case "int8":
+			put("weight", "I8", cols, code)
+			put("weight_scale", "F16", cols/32, scale)
+		case "mxfp8":
+			put("weight", "F8_E4M3", cols, func() uint16 { return code() &^ 0x40 })
+			put("weight_scale_inv", "U8", cols/32, func() uint16 { return uint16(125 + rng.IntN(3)) })
+		case "nvfp4":
+			put("weight", "U8", cols/2, code)
+			put("weight_scale", "F8_E4M3", cols/16, func() uint16 { return uint16(0x38 + rng.IntN(16)) })
+			path := filepath.Join(dir, "global")
+			if err := os.WriteFile(path, binary.LittleEndian.AppendUint32(nil, math.Float32bits(0.0123)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s.Tensors["q.weight_scale_2"] = checkpoint.Tensor{File: path, DType: "F32", Shape: []int{1}, Size: 4}
+		}
+		w, err := s.VisionMatrix("q", rows, cols)
+		if err != nil {
+			t.Fatal(kind, err)
+		}
+		data := make([]float32, w.Count)
+		if err := w.Read(data, make([]byte, w.Bytes())); err != nil {
+			t.Fatal(kind, err)
+		}
+		x, got, want := values(n*cols), make([]float32, n*rows), make([]float32, n*rows)
+		dense.Multiply(want, x, data, n, rows, cols)
+		if err := g.Project(got, x, w, cols, rows); err != nil {
+			t.Fatal(kind, err)
+		}
+		var diff, norm float64
+		for i, v := range want {
+			d := float64(got[i] - v)
+			diff += d * d
+			norm += float64(v) * float64(v)
+		}
+		if e := math.Sqrt(diff / norm); !(e < 2e-5) {
+			t.Fatalf("%s relative error %g", kind, e)
+		}
 	}
 	// Compare against direct OIHW convolution, with and without RMSNorm
 	// and SiLU. A second tile must preserve the absolute source coordinates.
@@ -279,8 +349,9 @@ func checkImageKernels(t *testing.T, backend string) {
 		}
 		check(got, want)
 	}
+	square := param("square", values(h*h), h, h)
 	cancel()
-	if err := g.Project(y, x, gate, h, m); err != context.Canceled {
+	if err := g.Project(make([]float32, h), values(h), square, h, h); err != context.Canceled {
 		t.Fatal(err)
 	}
 }

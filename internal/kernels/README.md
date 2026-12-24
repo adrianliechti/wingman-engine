@@ -15,6 +15,7 @@ GPU implementation of grouped attention.
 | CPU math and reference cases | [attention.Grouped](attention/grouped.go) and [grouped_test.go](attention/grouped_test.go) |
 | Shared scalar, Metal and CUDA entry point | [wm_attention_grouped](attention/grouped.inc) |
 | Metal specialization | [wm_attention_grouped_tile128](attention/grouped.metal) |
+| Bidirectional image attention | [Metal](attention/image.metal) and [CUDA](attention/image.cuh) |
 | CUDA launch conditions | [wm_launch_attention_grouped](attention/grouped.cuh) |
 
 ## Where code belongs

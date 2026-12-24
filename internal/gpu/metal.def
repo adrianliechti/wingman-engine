@@ -33,6 +33,10 @@ WM_METAL(ATTENTION_SOFTMAX_BLOCKS,        wm_attention_softmax_blocks,        ma
 WM_METAL(ATTENTION_MIX_BLOCKS,            wm_attention_mix_blocks,            matrix,      0)
 WM_METAL(PROJECTION_UNPACK,               wm_projection_unpack,               matrix,      0)
 WM_METAL(ATTENTION_GROUPED_TILE128,       wm_attention_grouped_tile128,       matrix,      0)
+WM_METAL(ATTENTION_IMAGE_64,              wm_attention_image_64,              matrix,      0)
+WM_METAL(ATTENTION_IMAGE_72,              wm_attention_image_72,              matrix,      0)
+WM_METAL(ATTENTION_IMAGE_96,              wm_attention_image_96,              matrix,      0)
+WM_METAL(ATTENTION_IMAGE_128,             wm_attention_image_128,             matrix,      0)
 WM_METAL(PROJECTION_DENSE_FRAGMENT,       wm_projection_dense_fragment,       matrix,      0)
 
 WM_METAL(ATTENTION_MIX_GQA,               wm_attention_mix_gqa,               true,        0)

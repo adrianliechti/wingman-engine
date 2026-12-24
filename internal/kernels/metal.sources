@@ -10,6 +10,7 @@ activation/gate.metal
 
 attention/selector.metal
 attention/grouped.metal
+attention/image.metal
 attention/prefill.metal
 attention/mix.metal
 attention/softmax.metal

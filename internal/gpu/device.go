@@ -36,6 +36,7 @@ func (b *deviceBuffer) release() {
 type weightKey struct {
 	path   string
 	offset int64
+	count  int
 }
 
 // Device streams projections and holds cached weights for an encoder or diffusion model.
@@ -139,6 +140,53 @@ func (g *Device) reserve(b *deviceBuffer, bytes int) error {
 	return nil
 }
 
+// Upload a quantized matrix in the smallest format that keeps its values.
+// The matrix kernels are much slower with FP32 weights.
+func (g *Device) quantized(w *deviceWeight, b *deviceBuffer, p checkpoint.Visual, cols, height, width int) error {
+	count := height * width
+	var data []byte
+	switch {
+	case p.NVFP4() && count == p.Count:
+		w.format = C.WM_NVFP4
+		data = g.staging(p.Bytes())
+		if err := p.Load(data); err != nil {
+			return err
+		}
+	case p.Rounded():
+		w.format = 1
+		buf := g.staging(2*count + p.Bytes())
+		data = buf[:2*count]
+		if err := p.ReadBF16(data, buf[2*count:]); err != nil {
+			return err
+		}
+		clear(data[2*p.Count:])
+		widen(data[:2*p.Count/cols*width], 2*cols, 2*width)
+	default:
+		if cap(g.expanded) < count {
+			g.expanded = make([]float32, count)
+		}
+		x := g.expanded[:count]
+		if err := p.Read(x, g.staging(p.Bytes())); err != nil {
+			return err
+		}
+		clear(x[p.Count:])
+		widen(x[:p.Count/cols*width], cols, width)
+		if err := g.upload(b, x); err != nil {
+			return err
+		}
+		w.ptr = b.ptr
+		return nil
+	}
+	if err := g.reserve(b, len(data)); err != nil {
+		return err
+	}
+	if C.wm_write(g.device, b.ptr, unsafe.Pointer(&data[0]), C.size_t(len(data))) != 0 {
+		return fmt.Errorf("%s image weight upload failed", Backend)
+	}
+	w.ptr = b.ptr
+	return nil
+}
+
 func (g *Device) upload(b *deviceBuffer, x []float32) error {
 	if err := g.reserve(b, len(x)*4); err != nil {
 		return err
@@ -160,23 +208,31 @@ func (g *Device) staging(n int) []byte {
 // straight into a shared Metal buffer. Reserve the cache only for repeated
 // weights and stream the excess through the same scratch slots.
 func (g *Device) matrix(slot int, p checkpoint.Visual) (deviceWeight, error) {
+	return g.padded(slot, p, p.Count, 1, p.Count)
+}
+
+// Move matrix rows apart in place, starting with the last one.
+func widen[T byte | float32](data []T, cols, width int) {
+	rows := len(data) / width
+	if cols == width {
+		return
+	}
+	for r := rows - 1; r >= 0; r-- {
+		copy(data[r*width:], data[r*cols:][:cols])
+		clear(data[r*width+cols:][:width-cols])
+	}
+}
+
+// Extend a matrix with zeros to height x width.
+func (g *Device) padded(slot int, p checkpoint.Visual, cols, height, width int) (deviceWeight, error) {
 	var w deviceWeight
 	t, raw := p.FloatTensor()
 	b := &g.weights[slot]
-	w.elements = C.uint(p.Count)
+	count := height * width
+	w.elements = C.uint(count)
 	if !raw {
-		if cap(g.expanded) < p.Count {
-			g.expanded = make([]float32, p.Count)
-		}
-		data := g.expanded[:p.Count]
-		if err := p.Read(data, g.staging(p.Bytes())); err != nil {
-			return w, err
-		}
-		if err := g.upload(b, data); err != nil {
-			return w, err
-		}
-		w.ptr = b.ptr
-		return w, nil
+		err := g.quantized(&w, b, p, cols, height, width)
+		return w, err
 	}
 	switch t.DType {
 	case "BF16":
@@ -184,37 +240,41 @@ func (g *Device) matrix(slot int, p checkpoint.Visual) (deviceWeight, error) {
 	case "F16":
 		w.format = 2
 	}
-	key := weightKey{t.File, t.Offset}
+	key := weightKey{t.File, t.Offset, count}
 	if cached, ok := g.cache[key]; ok {
 		return cached, nil
 	}
 	// Jina caches source matrices. Only the diffusion transformer enables
 	// packing, which skips small input and output projections.
-	pack := g.cache != nil && len(t.Shape) == 2 && min(t.Shape[0], t.Shape[1]) >= 256 && t.Packed(g.bits) && !t.Q4Group64
+	pack := g.cache != nil && count == p.Count && len(t.Shape) == 2 && min(t.Shape[0], t.Shape[1]) >= 256 && t.Packed(g.bits) && !t.Q4Group64
 	if pack {
 		b = &g.packing
 	}
-	if err := g.reserve(b, int(t.Size)); err != nil {
+	element := int(t.Size) / p.Count
+	size := count * element
+	if err := g.reserve(b, size); err != nil {
 		return w, err
 	}
 	w.ptr = b.ptr
 	ptr := C.wm_contents(w.ptr)
 	var data []byte
 	if ptr != nil {
-		data = unsafe.Slice((*byte)(ptr), int(t.Size))
+		data = unsafe.Slice((*byte)(ptr), size)
 	} else {
-		data = g.staging(int(t.Size))
+		data = g.staging(size)
 	}
 	f, err := os.Open(t.File)
 	if err != nil {
 		return w, err
 	}
-	_, err = f.ReadAt(data, t.Offset)
+	_, err = f.ReadAt(data[:t.Size], t.Offset)
 	f.Close()
 	if err != nil {
 		return w, err
 	}
-	if ptr == nil && C.wm_write(g.device, w.ptr, unsafe.Pointer(&data[0]), C.size_t(t.Size)) != 0 {
+	clear(data[t.Size:])
+	widen(data[:p.Count/cols*width*element], cols*element, width*element)
+	if ptr == nil && C.wm_write(g.device, w.ptr, unsafe.Pointer(&data[0]), C.size_t(size)) != 0 {
 		return w, fmt.Errorf("%s image weight upload failed", Backend)
 	}
 	if pack {

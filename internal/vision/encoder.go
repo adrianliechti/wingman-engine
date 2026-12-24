@@ -51,11 +51,13 @@ func (w *workspace) addBias(out []float32, p param) {
 		return
 	}
 	bias := w.read(p)
-	for i := 0; i < len(out); i += len(bias) {
+	n := len(bias)
+	dense.Parallel(len(out)/n, n, func(i int) {
+		row := out[i*n:][:n]
 		for j, b := range bias {
-			out[i+j] += b
+			row[j] += b
 		}
-	}
+	})
 }
 
 func (w *workspace) normalize(n norm, x []float32) []float32 {
@@ -70,12 +72,16 @@ func (w *workspace) normalize(n norm, x []float32) []float32 {
 
 func (w *workspace) residual(x, y []float32, p param) {
 	scale := w.read(p)
-	for i, v := range y {
-		if len(scale) > 0 {
-			v *= scale[i%len(scale)]
+	h := w.hidden
+	dense.Parallel(len(y)/h, h, func(i int) {
+		row := x[i*h:][:h]
+		for j, v := range y[i*h:][:h] {
+			if len(scale) > 0 {
+				v *= scale[j]
+			}
+			row[j] += v
 		}
-		x[i] += v
-	}
+	})
 }
 
 func (w *workspace) mlp(b block, x []float32) []float32 {
