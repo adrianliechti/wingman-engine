@@ -12,3 +12,23 @@ type Device interface {
 	GELU(dst, x, bias []float32, up, down checkpoint.Visual, hidden, intermediate int, approximate bool) error
 	Close()
 }
+
+// LayerDevice can run every layer without returning the hidden rows to the
+// CPU in between. It reports false for shapes it does not support.
+type LayerDevice interface {
+	EncodeLayers(x []float32, t Tower) (bool, error)
+}
+
+// Tower describes the layers and the rows of one batch of frames. The rows
+// of each attention region are consecutive, given as start and end.
+type Tower struct {
+	Kind            string
+	Layers          []Layer
+	Heads           int
+	Epsilon         float32
+	Pairing         int        // see wm_attention_rotate
+	Rotations       []Rotation // half a head per row
+	Frames, Windows [][2]int
+}
+
+type Rotation struct{ Cos, Sin float32 }
