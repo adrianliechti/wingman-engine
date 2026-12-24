@@ -241,6 +241,69 @@ func checkImageKernels(t *testing.T, backend string) {
 			check(y[:n*h], want)
 		}
 	}
+	// Quantized encoder weights must not round the activations to FP16.
+	for _, kind := range []string{"int4", "int8", "mxfp8", "nvfp4"} {
+		const rows, cols, n = 512, 128, 70
+		s := checkpoint.Snapshot{Tensors: map[string]checkpoint.Tensor{}}
+		put := func(name, dtype string, width int, value func() uint16) {
+			var b []byte
+			for range rows * width {
+				b = binary.LittleEndian.AppendUint16(b, value())
+				if dtype != "F16" {
+					b = b[:len(b)-1]
+				}
+			}
+			path := filepath.Join(dir, kind+name)
+			if err := os.WriteFile(path, b, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s.Tensors["q."+name] = checkpoint.Tensor{File: path, DType: dtype, Shape: []int{rows, width}, Size: int64(len(b))}
+		}
+		code := func() uint16 { return uint16(rng.IntN(256)) }
+		scale := func() uint16 { return uint16(0x2000 + rng.IntN(0x400)) }
+		switch kind {
+		case "int4":
+			put("weight_packed", "U8", cols/2, code)
+			put("weight_scale", "F16", cols/32, scale)
+			put("weight_min", "F16", cols/32, func() uint16 { return 0x8000 | 0xc00 + scale() })
+		case "int8":
+			put("weight", "I8", cols, code)
+			put("weight_scale", "F16", cols/32, scale)
+		case "mxfp8":
+			put("weight", "F8_E4M3", cols, func() uint16 { return code() &^ 0x40 })
+			put("weight_scale_inv", "U8", cols/32, func() uint16 { return uint16(125 + rng.IntN(3)) })
+		case "nvfp4":
+			put("weight", "U8", cols/2, code)
+			put("weight_scale", "F8_E4M3", cols/16, func() uint16 { return uint16(0x38 + rng.IntN(16)) })
+			path := filepath.Join(dir, "global")
+			if err := os.WriteFile(path, binary.LittleEndian.AppendUint32(nil, math.Float32bits(0.0123)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s.Tensors["q.weight_scale_2"] = checkpoint.Tensor{File: path, DType: "F32", Shape: []int{1}, Size: 4}
+		}
+		w, err := s.VisionMatrix("q", rows, cols)
+		if err != nil {
+			t.Fatal(kind, err)
+		}
+		data := make([]float32, w.Count)
+		if err := w.Read(data, make([]byte, w.Bytes())); err != nil {
+			t.Fatal(kind, err)
+		}
+		x, got, want := values(n*cols), make([]float32, n*rows), make([]float32, n*rows)
+		dense.Multiply(want, x, data, n, rows, cols)
+		if err := g.Project(got, x, w, cols, rows); err != nil {
+			t.Fatal(kind, err)
+		}
+		var diff, norm float64
+		for i, v := range want {
+			d := float64(got[i] - v)
+			diff += d * d
+			norm += float64(v) * float64(v)
+		}
+		if e := math.Sqrt(diff / norm); !(e < 2e-5) {
+			t.Fatalf("%s relative error %g", kind, e)
+		}
+	}
 	// Compare against direct OIHW convolution, with and without RMSNorm
 	// and SiLU. A second tile must preserve the absolute source coordinates.
 	const width, height, in, out = 35, 31, 5, 3

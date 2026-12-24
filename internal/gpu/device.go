@@ -140,6 +140,53 @@ func (g *Device) reserve(b *deviceBuffer, bytes int) error {
 	return nil
 }
 
+// Upload a quantized matrix in the smallest format that keeps its values.
+// The matrix kernels are much slower with FP32 weights.
+func (g *Device) quantized(w *deviceWeight, b *deviceBuffer, p checkpoint.Visual, cols, height, width int) error {
+	count := height * width
+	var data []byte
+	switch {
+	case p.NVFP4() && count == p.Count:
+		w.format = C.WM_NVFP4
+		data = g.staging(p.Bytes())
+		if err := p.Load(data); err != nil {
+			return err
+		}
+	case p.Rounded():
+		w.format = 1
+		buf := g.staging(2*count + p.Bytes())
+		data = buf[:2*count]
+		if err := p.ReadBF16(data, buf[2*count:]); err != nil {
+			return err
+		}
+		clear(data[2*p.Count:])
+		widen(data[:2*p.Count/cols*width], 2*cols, 2*width)
+	default:
+		if cap(g.expanded) < count {
+			g.expanded = make([]float32, count)
+		}
+		x := g.expanded[:count]
+		if err := p.Read(x, g.staging(p.Bytes())); err != nil {
+			return err
+		}
+		clear(x[p.Count:])
+		widen(x[:p.Count/cols*width], cols, width)
+		if err := g.upload(b, x); err != nil {
+			return err
+		}
+		w.ptr = b.ptr
+		return nil
+	}
+	if err := g.reserve(b, len(data)); err != nil {
+		return err
+	}
+	if C.wm_write(g.device, b.ptr, unsafe.Pointer(&data[0]), C.size_t(len(data))) != 0 {
+		return fmt.Errorf("%s image weight upload failed", Backend)
+	}
+	w.ptr = b.ptr
+	return nil
+}
+
 func (g *Device) upload(b *deviceBuffer, x []float32) error {
 	if err := g.reserve(b, len(x)*4); err != nil {
 		return err
@@ -184,20 +231,8 @@ func (g *Device) padded(slot int, p checkpoint.Visual, cols, height, width int) 
 	count := height * width
 	w.elements = C.uint(count)
 	if !raw {
-		if cap(g.expanded) < count {
-			g.expanded = make([]float32, count)
-		}
-		data := g.expanded[:count]
-		if err := p.Read(data, g.staging(p.Bytes())); err != nil {
-			return w, err
-		}
-		clear(data[p.Count:])
-		widen(data[:p.Count/cols*width], cols, width)
-		if err := g.upload(b, data); err != nil {
-			return w, err
-		}
-		w.ptr = b.ptr
-		return w, nil
+		err := g.quantized(&w, b, p, cols, height, width)
+		return w, err
 	}
 	switch t.DType {
 	case "BF16":

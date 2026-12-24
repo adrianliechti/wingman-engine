@@ -70,20 +70,12 @@ func (v Visual) Bytes() int {
 	return int(v.value.Size + v.scale.Size + v.minimum.Size)
 }
 
-func (v Visual) Read(dst []float32, buf []byte) error {
-	dst = dst[:v.Count]
+// Load reads the stored bytes without decoding them.
+func (v Visual) Load(buf []byte) error {
 	buf = buf[:v.Bytes()]
 	if v.nv != nil {
-		if err := v.nv.LoadInto(buf); err != nil {
-			return err
-		}
-		w := Weight{Rows: v.value.Shape[0], Cols: v.value.Shape[1] * 2, Data: buf}
-		dense.Parallel(w.Rows, w.Cols, func(r int) {
-			w.nvRow(dst[r*w.Cols:], r)
-		})
-		return nil
+		return v.nv.LoadInto(buf)
 	}
-	data := buf
 	for _, t := range []Tensor{v.value, v.scale, v.minimum} {
 		if t.Size == 0 {
 			continue
@@ -92,12 +84,28 @@ func (v Visual) Read(dst []float32, buf []byte) error {
 		if err != nil {
 			return err
 		}
-		_, err = f.ReadAt(data[:t.Size], t.Offset)
+		_, err = f.ReadAt(buf[:t.Size], t.Offset)
 		f.Close()
 		if err != nil {
 			return err
 		}
-		data = data[t.Size:]
+		buf = buf[t.Size:]
+	}
+	return nil
+}
+
+func (v Visual) Read(dst []float32, buf []byte) error {
+	dst = dst[:v.Count]
+	buf = buf[:v.Bytes()]
+	if err := v.Load(buf); err != nil {
+		return err
+	}
+	if v.nv != nil {
+		w := Weight{Rows: v.value.Shape[0], Cols: v.value.Shape[1] * 2, Data: buf}
+		dense.Parallel(w.Rows, w.Cols, func(r int) {
+			w.nvRow(dst[r*w.Cols:], r)
+		})
+		return nil
 	}
 	if v.value.Float() {
 		// Parallelize expansion of the large BF16 transformer matrices.
@@ -109,34 +117,66 @@ func (v Visual) Read(dst []float32, buf []byte) error {
 		})
 		return nil
 	}
-	if v.value.DType == "F8_E4M3" {
-		w := Weight{Rows: v.value.Shape[0], Cols: v.value.Shape[1], Data: buf, DType: MXFP8Type}
-		dense.Parallel(w.Rows, w.Cols, func(r int) {
-			w.inklingRow(dst[r*w.Cols:], r)
-		})
-		return nil
-	}
-	scales, mins := buf[v.value.Size:], buf[v.value.Size+v.scale.Size:]
-	dense.Parallel(v.Count/32, 32, func(g int) {
-		scale := half(binary.LittleEndian.Uint16(scales[g*2:]))
-		out := dst[g*32:][:32]
-		if v.value.DType == "I8" {
-			for i, b := range buf[g*32:][:32] {
-				out[i] = float32(int8(b)) * scale
-			}
-		} else {
-			base := half(binary.LittleEndian.Uint16(mins[g*2:]))
-			for i, b := range buf[g*16:][:16] {
-				out[2*i] = float32(b&15)*scale + base
-				out[2*i+1] = float32(b>>4)*scale + base
-			}
-		}
-		for i, x := range out {
-			out[i] = math.Float32frombits(uint32(toBF16(x)) << 16)
+	dense.Parallel(v.Count/32, 32, func(i int) {
+		out := dst[i*32:][:32]
+		for j, x := range v.group(buf, i) {
+			out[j] = math.Float32frombits(uint32(x) << 16)
 		}
 	})
 	return nil
 }
+
+// Rounded reports whether Read rounds a quantized matrix to BF16.
+func (v Visual) Rounded() bool { return v.nv == nil && !v.value.Float() }
+
+// ReadBF16 decodes a rounded matrix without widening its values.
+func (v Visual) ReadBF16(dst, buf []byte) error {
+	dst = dst[:2*v.Count]
+	buf = buf[:v.Bytes()]
+	if err := v.Load(buf); err != nil {
+		return err
+	}
+	dense.Parallel(v.Count/32, 32, func(i int) {
+		out := dst[i*64:][:64]
+		for j, x := range v.group(buf, i) {
+			binary.LittleEndian.PutUint16(out[2*j:], x)
+		}
+	})
+	return nil
+}
+
+// Decode 32 values that share a scale. The products of MXFP8 fit BF16.
+func (v Visual) group(buf []byte, i int) (out [32]uint16) {
+	if v.value.DType == "F8_E4M3" {
+		scale := float32(0x1p-127)
+		if exp := buf[int(v.value.Size)+i]; exp > 0 {
+			scale = math.Float32frombits(uint32(exp) << 23)
+		}
+		for j, b := range buf[i*32:][:32] {
+			out[j] = toBF16(e4m3(b&127)*scale) | uint16(b&128)<<8
+		}
+		return out
+	}
+	scale := half(binary.LittleEndian.Uint16(buf[int(v.value.Size)+2*i:]))
+	if v.value.DType == "I8" {
+		for j, b := range buf[i*32:][:32] {
+			out[j] = toBF16(float32(int8(b)) * scale)
+		}
+		return out
+	}
+	base := half(binary.LittleEndian.Uint16(buf[int(v.value.Size+v.scale.Size)+2*i:]))
+	var codes [16]uint16
+	for q := range codes {
+		codes[q] = toBF16(float32(q)*scale + base)
+	}
+	for j, b := range buf[i*16:][:16] {
+		out[2*j], out[2*j+1] = codes[b&15], codes[b>>4]
+	}
+	return out
+}
+
+// NVFP4 reports whether Load returns the layout the GPU kernels read.
+func (v Visual) NVFP4() bool { return v.nv != nil }
 
 // ReadRows reads selected embedding rows in token order without loading the vocabulary.
 func (t Tensor) ReadRows(ids []int) ([]float32, error) {

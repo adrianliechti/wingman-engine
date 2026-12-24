@@ -10,8 +10,14 @@ import (
 )
 
 func projection(dst, x buffer, w deviceWeight, in, out int) C.wm_op {
-	return C.wm_op{kind: C.PROJECTION_DENSE, groups: C.uint(out), out: dst, x: x, weight: w.ptr,
+	op := C.wm_op{kind: C.PROJECTION_DENSE, groups: C.uint(out), out: dst, x: x, weight: w.ptr,
 		params: C.wm_params{width: C.uint(in), format: w.format, elements: w.elements, xStep: C.uint(in), outStep: C.uint(out)}}
+	if w.format == C.WM_NVFP4 {
+		// Take the path for projections that feed a packed KV cache. The
+		// default rounds activations to FP16, which Muse's encoder amplifies.
+		op.params.kvBits = 8
+	}
+	return op
 }
 
 func (g *Device) Project(dst, x []float32, p checkpoint.Visual, in, out int) error {
