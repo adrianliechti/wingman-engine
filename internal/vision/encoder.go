@@ -31,18 +31,18 @@ func (w *workspace) read(p param) []float32 {
 	return v
 }
 
-func (w *workspace) apply(l linear, x []float32) []float32 {
-	rows := len(x) / l.in
-	out := make([]float32, rows*l.out)
+func (w *workspace) apply(l Linear, x []float32) []float32 {
+	rows := len(x) / l.In
+	out := make([]float32, rows*l.Out)
 	if w.err != nil {
 		return out
 	}
 	if w.device != nil {
-		w.err = w.device.Project(out, x, l.weight, l.in, l.out)
-	} else if weights := w.read(l.weight); w.err == nil {
-		dense.Multiply(out, x, weights, rows, l.out, l.in)
+		w.err = w.device.Project(out, x, l.Weight, l.In, l.Out)
+	} else if weights := w.read(l.Weight); w.err == nil {
+		dense.Multiply(out, x, weights, rows, l.Out, l.In)
 	}
-	w.addBias(out, l.bias)
+	w.addBias(out, l.Bias)
 	return out
 }
 
@@ -60,13 +60,13 @@ func (w *workspace) addBias(out []float32, p param) {
 	})
 }
 
-func (w *workspace) normalize(n norm, x []float32) []float32 {
-	if n.gain.Count == 0 {
+func (w *workspace) normalize(n Norm, x []float32) []float32 {
+	if n.Gain.Count == 0 {
 		return x
 	}
-	gain := slices.Clone(w.read(n.gain))
+	gain := slices.Clone(w.read(n.Gain))
 	out := make([]float32, len(x))
-	normalization.Rows(out, x, gain, w.read(n.bias), w.hidden, w.epsilon)
+	normalization.Rows(out, x, gain, w.read(n.Bias), w.hidden, w.epsilon)
 	return out
 }
 
@@ -84,20 +84,20 @@ func (w *workspace) residual(x, y []float32, p param) {
 	})
 }
 
-func (w *workspace) mlp(b block, x []float32) []float32 {
+func (w *workspace) mlp(b Layer, x []float32) []float32 {
 	if w.device != nil && w.err == nil {
 		out := make([]float32, len(x))
-		if b.gate.in != 0 {
-			w.err = w.device.Gated(out, x, b.gate.weight, b.up.weight, b.down.weight, b.up.in, b.up.out, w.kind == Gemma)
-		} else if bias := w.read(b.up.bias); w.err == nil {
-			w.err = w.device.GELU(out, x, bias, b.up.weight, b.down.weight, b.up.in, b.up.out, w.kind == Qwen)
+		if b.Gate.In != 0 {
+			w.err = w.device.Gated(out, x, b.Gate.Weight, b.Up.Weight, b.Down.Weight, b.Up.In, b.Up.Out, w.kind == Gemma)
+		} else if bias := w.read(b.Up.Bias); w.err == nil {
+			w.err = w.device.GELU(out, x, bias, b.Up.Weight, b.Down.Weight, b.Up.In, b.Up.Out, w.kind == Qwen)
 		}
-		w.addBias(out, b.down.bias)
+		w.addBias(out, b.Down.Bias)
 		return out
 	}
-	y := w.apply(b.up, x)
-	if b.gate.in != 0 {
-		gate := w.apply(b.gate, x)
+	y := w.apply(b.Up, x)
+	if b.Gate.In != 0 {
+		gate := w.apply(b.Gate, x)
 		if w.kind == Gemma {
 			activation.GELU(gate, true)
 			for i, g := range gate {
@@ -111,7 +111,7 @@ func (w *workspace) mlp(b block, x []float32) []float32 {
 	} else {
 		activation.GELU(y, w.kind == Qwen)
 	}
-	return w.apply(b.down, y)
+	return w.apply(b.Down, y)
 }
 
 // Position tables use corner alignment for Qwen and pixel centres for
@@ -152,9 +152,7 @@ func (e *Encoder) addPosition(dst, table []float32, x, y, width, height int) {
 	}
 }
 
-type rotation struct{ cos, sin float32 }
-
-func (e *Encoder) rotary(dst []rotation, x, y int) {
+func (e *Encoder) rotary(dst []Rotation, x, y int) {
 	if e.kind == Inkling || e.kind == Muse {
 		y, x = x+1, y+1
 	}
@@ -173,29 +171,40 @@ func (e *Encoder) rotary(dst []rotation, x, y int) {
 			freq += 0.5
 		}
 		s, c := math.Sincos(float64(pos) * math.Pow(theta, -freq/float64(quarter)))
-		dst[j] = rotation{float32(c), float32(s)}
+		dst[j] = Rotation{float32(c), float32(s)}
 	}
 }
 
-func (e *Encoder) rotatePair(qr, kr []float32, rot []rotation) {
-	d := len(qr)
+// Checkpoints rotate the two halves of a head, neighboring channels, or for
+// Gemma the two quarters that share an axis.
+func (e *Encoder) pairing() int {
+	switch e.kind {
+	case Mistral, Inkling:
+		return 1
+	case Gemma:
+		return 2
+	}
+	return 0
+}
+
+func (e *Encoder) rotatePair(qr, kr []float32, rot []Rotation) {
+	d, pairing := len(qr), e.pairing()
 	for j, r := range rot {
 		a, b := j, j+d/2
-		if e.kind == Gemma {
-			// Each axis rotates two quarters of a head independently.
+		if pairing == 1 {
+			a, b = j*2, j*2+1
+		} else if pairing == 2 {
 			a = j + j/(d/4)*(d/4)
 			b = a + d/4
-		} else if e.kind == Mistral || e.kind == Inkling {
-			a, b = j*2, j*2+1
 		}
-		qr[a], qr[b] = qr[a]*r.cos-qr[b]*r.sin, qr[a]*r.sin+qr[b]*r.cos
-		kr[a], kr[b] = kr[a]*r.cos-kr[b]*r.sin, kr[a]*r.sin+kr[b]*r.cos
+		qr[a], qr[b] = qr[a]*r.Cos-qr[b]*r.Sin, qr[a]*r.Sin+qr[b]*r.Cos
+		kr[a], kr[b] = kr[a]*r.Cos-kr[b]*r.Sin, kr[a]*r.Sin+kr[b]*r.Cos
 	}
 }
 
 // Pack one window in row-major order, preserving the checkpoint's original
 // patch positions for RoPE even when the rows are not consecutive.
-func (w *workspace) attendDevice(out, q, k, v []float32, stride int, rot []rotation, region []int) {
+func (w *workspace) attendDevice(out, q, k, v []float32, stride int, rot []Rotation, region []int) {
 	h, d := w.hidden, w.hidden/w.heads
 	count := len(region) * h
 	queries, keys, values := make([]float32, count), make([]float32, count), make([]float32, count)
@@ -221,7 +230,7 @@ func (w *workspace) attendDevice(out, q, k, v []float32, stride int, rot []rotat
 
 // Gather each attention region by head. Tiling query rows bounds score
 // storage even for a full-resolution frame. Regions never cross frames.
-func (w *workspace) attend(q, k, v []float32, rot []rotation, regions [][]int) []float32 {
+func (w *workspace) attend(q, k, v []float32, rot []Rotation, regions [][]int) []float32 {
 	h, d := w.hidden, w.hidden/w.heads
 	out := make([]float32, len(rot)*2*w.heads)
 	stride := h
@@ -309,7 +318,7 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 	}
 	side := w.mergeSize()
 	rows := count*side*side + cls*len(frames)
-	patches := make([]float32, 0, rows*w.patches.in)
+	patches := make([]float32, 0, rows*w.patches.In)
 	for _, f := range frames {
 		if w.err = w.ctx.Err(); w.err != nil {
 			return nil
@@ -321,7 +330,7 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		return nil
 	}
 	x := make([]float32, rows*h)
-	rot := make([]rotation, rows*d/2)
+	rot := make([]Rotation, rows*d/2)
 	class := slices.Clone(w.read(w.class))
 	for i, v := range w.read(w.classPos) {
 		class[i] += v
@@ -373,49 +382,11 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		offset += width * height
 	}
 	x = w.normalize(w.pre, x)
-	for _, b := range w.layers {
-		if w.err != nil {
-			return nil
-		}
-		in := w.normalize(b.n1, x)
-		q := w.apply(b.q, in)
-		var k, v []float32
-		if b.k.in != 0 {
-			k, v = w.apply(b.k, in), w.apply(b.v, in)
-		}
-		if w.err != nil {
-			return nil
-		}
-		if w.kind == Gemma {
-			normalization.Rows(q, q, w.read(b.qNorm), nil, d, w.epsilon)
-			normalization.Rows(k, k, w.read(b.kNorm), nil, d, w.epsilon)
-			if w.err != nil {
-				return nil
-			}
-			normalization.Rows(v, v, nil, nil, d, w.epsilon)
-			scale := float32(math.Sqrt(float64(d)))
-			for i := range q {
-				q[i] *= scale
-			}
-		}
-		regions := full
-		if b.window {
-			regions = windows
-		}
-		a := w.attend(q, k, v, rot, regions)
-		if w.err != nil {
-			return nil
-		}
-		w.residual(x, w.normalize(b.post1, w.apply(b.o, a)), b.scale1)
-		in = w.normalize(b.n2, x)
-		if w.err != nil {
-			return nil
-		}
-		y := w.mlp(b, in)
-		if w.err != nil {
-			return nil
-		}
-		w.residual(x, w.normalize(b.post2, y), b.scale2)
+	if !w.resident(x, rot, full, windows) {
+		w.encode(x, rot, full, windows)
+	}
+	if w.err != nil {
+		return nil
 	}
 	if w.kind == Gemma {
 		return w.poolGemma(x, merge)
@@ -439,6 +410,88 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 		}
 	}
 	return merged
+}
+
+// Run all layers on the device when it can hold the hidden rows. Sorting the
+// rows by window makes every attention region consecutive. The other
+// operations work on single rows, and full attention ignores their order.
+func (w *workspace) resident(x []float32, rot []Rotation, full, windows [][]int) bool {
+	device, ok := w.device.(LayerDevice)
+	if !ok || w.err != nil {
+		return false
+	}
+	h, half := w.hidden, w.hidden/w.heads/2
+	order := slices.Concat(windows...)
+	rows, angles := x, rot
+	if len(order) > 0 {
+		rows, angles = make([]float32, len(x)), make([]Rotation, len(rot))
+		dense.Parallel(len(order), h, func(i int) {
+			copy(rows[i*h:][:h], x[order[i]*h:])
+			copy(angles[i*half:][:half], rot[order[i]*half:])
+		})
+	}
+	spans := func(regions [][]int) (out [][2]int) {
+		start := 0
+		for _, r := range regions {
+			out = append(out, [2]int{start, start + len(r)})
+			start += len(r)
+		}
+		return out
+	}
+	ok, w.err = device.EncodeLayers(rows, Tower{Kind: w.kind, Layers: w.layers, Heads: w.heads, Epsilon: w.epsilon,
+		Pairing: w.pairing(), Rotations: angles, Frames: spans(full), Windows: spans(windows)})
+	if ok && len(order) > 0 {
+		dense.Parallel(len(order), h, func(i int) { copy(x[order[i]*h:][:h], rows[i*h:]) })
+	}
+	return ok
+}
+
+func (w *workspace) encode(x []float32, rot []Rotation, full, windows [][]int) {
+	d := w.hidden / w.heads
+	for _, b := range w.layers {
+		if w.err != nil {
+			return
+		}
+		in := w.normalize(b.N1, x)
+		q := w.apply(b.Q, in)
+		var k, v []float32
+		if b.K.In != 0 {
+			k, v = w.apply(b.K, in), w.apply(b.V, in)
+		}
+		if w.err != nil {
+			return
+		}
+		if w.kind == Gemma {
+			normalization.Rows(q, q, w.read(b.QNorm), nil, d, w.epsilon)
+			normalization.Rows(k, k, w.read(b.KNorm), nil, d, w.epsilon)
+			if w.err != nil {
+				return
+			}
+			normalization.Rows(v, v, nil, nil, d, w.epsilon)
+			scale := float32(math.Sqrt(float64(d)))
+			for i := range q {
+				q[i] *= scale
+			}
+		}
+		regions := full
+		if b.Window {
+			regions = windows
+		}
+		a := w.attend(q, k, v, rot, regions)
+		if w.err != nil {
+			return
+		}
+		w.residual(x, w.normalize(b.Post1, w.apply(b.O, a)), b.Scale1)
+		in = w.normalize(b.N2, x)
+		if w.err != nil {
+			return
+		}
+		y := w.mlp(b, in)
+		if w.err != nil {
+			return
+		}
+		w.residual(x, w.normalize(b.Post2, y), b.Scale2)
+	}
 }
 
 // Gemma averages 3x3 patches in spatial order and standardizes the pooled

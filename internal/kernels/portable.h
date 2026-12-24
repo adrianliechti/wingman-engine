@@ -22,6 +22,7 @@
 #include "attention/softmax.inc"
 #include "attention/mix.inc"
 #include "attention/image_qk.inc"
+#include "attention/rotate.inc"
 #include "attention/causal.inc"
 #include "attention/grouped.inc"
 #include "attention/relative.inc"

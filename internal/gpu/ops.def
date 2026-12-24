@@ -76,3 +76,4 @@ WM_OP(PROJECTION_SLICE_BIAS,          wm_projection_slice_bias,          "slice_
 WM_OP(ACTIVATION_SNAKE,               wm_activation_snake,               "")
 WM_OP(CONVOLUTION_TEMPORAL,           wm_convolution_temporal,           "")
 WM_OP(ATTENTION_RELATIVE,             wm_attention_relative,             "")
+WM_OP(ATTENTION_ROTATE,               wm_attention_rotate,               "")

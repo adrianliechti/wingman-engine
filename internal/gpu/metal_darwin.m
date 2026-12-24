@@ -404,11 +404,11 @@ static bool wm_encode_selector(WMMetal *m, id<MTLComputeCommandEncoder> enc, con
     return true;
 }
 
-static MPSMatrix *wm_matrix(id<MTLBuffer> buf, NSUInteger rows, NSUInteger cols, MPSDataType type) {
+static MPSMatrix *wm_matrix(id<MTLBuffer> buf, NSUInteger offset, NSUInteger rows, NSUInteger cols, MPSDataType type) {
     NSUInteger pitch = cols * (type == MPSDataTypeFloat32 ? 4 : 2);
     MPSMatrixDescriptor *desc = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols
         rowBytes:pitch dataType:type];
-    return [[[MPSMatrix alloc] initWithBuffer:buf descriptor:desc] autorelease];
+    return [[[MPSMatrix alloc] initWithBuffer:buf offset:offset*sizeof(float) descriptor:desc] autorelease];
 }
 
 // Keep the GPU work in the caller's command buffer. Small projections and
@@ -441,9 +441,9 @@ static bool wm_image_mm(WMMetal *m, id<MTLCommandBuffer> cb, id<MTLComputeComman
         transposeLeft:NO transposeRight:YES resultRows:p.batch resultColumns:p.groups
         interiorColumns:p.width alpha:1 beta:0];
     [mm encodeToCommandBuffer:cb
-        leftMatrix:wm_matrix(op->x,p.batch,p.width,MPSDataTypeFloat32)
-        rightMatrix:wm_matrix(weights,p.groups,p.width,p.format ? MPSDataTypeFloat16 : MPSDataTypeFloat32)
-        resultMatrix:wm_matrix(op->out,p.batch,p.groups,MPSDataTypeFloat32)];
+        leftMatrix:wm_matrix(op->x,op->offset[1],p.batch,p.width,MPSDataTypeFloat32)
+        rightMatrix:wm_matrix(weights,0,p.groups,p.width,p.format ? MPSDataTypeFloat16 : MPSDataTypeFloat32)
+        resultMatrix:wm_matrix(op->out,op->offset[0],p.batch,p.groups,MPSDataTypeFloat32)];
     [mm release];
     return true;
 }

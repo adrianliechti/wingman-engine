@@ -41,7 +41,7 @@ func TestTemporalLayouts(t *testing.T) {
 	}
 	f := Frame{solid(color.RGBA{255, 0, 0, 255}), solid(color.RGBA{0, 255, 0, 255}), 1, 1}
 	for kind, want := range map[string][]float32{Qwen: {1, -1, -1, 1, -1, -1}, Muse: {1, -1, -1, -1, 1, -1}} {
-		e := Encoder{kind: kind, patch: 1, patches: linear{in: 6}}
+		e := Encoder{kind: kind, patch: 1, patches: Linear{In: 6}}
 		got := e.patchify(f)
 		for i := range 4 {
 			if !slices.Equal(got[i*6:][:6], want) {
@@ -102,7 +102,7 @@ func TestAttentionRegions(t *testing.T) {
 	// and rows from other frames or windows cannot contribute.
 	q := make([]float32, 16)
 	v := []float32{1, 2, 3, 4, 11, 12, 13, 14, 3, 4, 5, 6, 13, 14, 15, 16}
-	got := w.attend(q, q, v, make([]rotation, 8), [][]int{{0, 2}, {1, 3}})
+	got := w.attend(q, q, v, make([]Rotation, 8), [][]int{{0, 2}, {1, 3}})
 	want := []float32{2, 3, 4, 5, 12, 13, 14, 15, 2, 3, 4, 5, 12, 13, 14, 15}
 	if !slices.Equal(got, want) {
 		t.Fatal(got)
@@ -115,9 +115,9 @@ func TestRotaryAxes(t *testing.T) {
 		a, b float64
 	}{{Qwen, 2, 3}, {Muse, 4, 3}, {Inkling, 4, 3}, {Mistral, 2, .3}} {
 		e := Encoder{kind: tc.kind}
-		r := make([]rotation, 4)
+		r := make([]Rotation, 4)
 		e.rotary(r, 3, 2)
-		if math.Abs(float64(r[0].sin)-math.Sin(tc.a)) > 1e-6 || math.Abs(float64(r[2].sin)-math.Sin(tc.b)) > 1e-6 {
+		if math.Abs(float64(r[0].Sin)-math.Sin(tc.a)) > 1e-6 || math.Abs(float64(r[2].Sin)-math.Sin(tc.b)) > 1e-6 {
 			t.Fatal(tc, r)
 		}
 	}

@@ -259,7 +259,7 @@ func (e *Encoder) patchify(f Frame) []float32 {
 	p := e.patch
 	merge := e.mergeSize()
 	w, h := merge*f.Width*p, merge*f.Height*p
-	patches := make([]float32, merge*merge*f.Width*f.Height*e.patches.in)
+	patches := make([]float32, merge*merge*f.Width*f.Height*e.patches.In)
 	frames := []image.Image{f.A}
 	if e.kind == Qwen || e.kind == Muse {
 		frames = append(frames, f.B)
@@ -281,7 +281,7 @@ func (e *Encoder) patchify(f Frame) []float32 {
 					case Inkling, Gemma:
 						i = i*3 + c
 					}
-					patches[row*e.patches.in+i] = pixels[(y*w+x)*3+c]
+					patches[row*e.patches.In+i] = pixels[(y*w+x)*3+c]
 				}
 			}
 		}
