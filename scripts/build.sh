@@ -63,6 +63,11 @@ case "$backend" in
     # Include the archive checksum in the cgo cache key.
     export CGO_CFLAGS="-DWM_CUDA_BUILD=$(cksum < "$lib" | cut -d ' ' -f 1)"
     export CGO_LDFLAGS="-L$cuda_root/lib64"
+    # cgo links the archive relative to the engine sources. For the CUDA
+    # server, use the checkout that produced it instead of the module cache.
+    if [ "$target" = server ]; then
+      export GOWORK="$PWD/scripts/server.work"
+    fi
     ;;
   *) echo "Expected BACKEND=cpu, metal or cuda" >&2; exit 2 ;;
 esac

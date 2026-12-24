@@ -26,7 +26,9 @@ On Metal and CUDA, [speculative decoding](#speculative-decoding) is optional. Th
 
 ## Setup
 
-Run the Mac examples from the project root with [Task](https://taskfile.dev/), Go 1.23+, curl and Xcode Command Line Tools. `task run` and `task server` fetch missing files for `REPO` in the shared model directory. Use `MODEL=/path/to/snapshot` to load an existing directory. GPU builds require cgo. The core and CPU binaries also build with `CGO_ENABLED=0`. The server also uses the sibling `../wingman` checkout and its Go version (currently 1.27.5).
+Run the Mac examples from the project root with [Task](https://taskfile.dev/), Go 1.23+, curl and Xcode Command Line Tools. The [server module](server/go.mod) requires Go 1.27.5 or later and pins both Wingman and the engine. Only this repository needs to be cloned.
+
+`task run` and `task server` fetch missing files for `REPO` in the shared model directory. Use `MODEL=/path/to/snapshot` to load an existing directory. GPU builds require cgo. The core and CPU binaries also build with `CGO_ENABLED=0`.
 
 For a first local check, `task demo` builds the GPU CLI and runs a tiny offline checkpoint. It should print `OK`. For an agent, start one of the [servers below](#coding-agents) and keep it running between tool calls.
 
@@ -1298,6 +1300,8 @@ Models choose operations and supply their parameters. The [CPU](internal/cpu) an
 
 `task gpu` and `task gpu-server` use cgo for GPU inference. On macOS the bridge calls the Objective-C Metal host. On Linux it calls the CUDA library built by `nvcc`. The CPU engine works with `CGO_ENABLED=0`. `task cli` and `task build-server` use that setting to build CPU-only binaries. Explicit GPU requests fail if the device is unavailable.
 
+CPU and Metal server builds use the engine revision in [server/go.mod](server/go.mod). The CUDA server build uses a [Go workspace](scripts/server.work) to link the engine in this checkout with the matching `.cache/libwingman_cuda.a`. To test local engine edits with the server, run `GOWORK="$PWD/scripts/server.work" go test ./server/...` from the project root.
+
 The [Go program](pkg/model/qwen/plan.go) describes the 40-layer text decoder with four residual streams, lexical embeddings, gated delta recurrence, indexed attention and eight routed experts plus a shared expert. The [Metal host](internal/gpu/metal_darwin.m) and [CUDA host](internal/gpu/cuda.cu) use the same [projection kernels](internal/kernels/projection/dense.inc) and [portable kernels](internal/kernels/portable.h). The Metal host compiles the embedded source once per engine.
 
 On Apple silicon, Metal uses one command buffer per prompt chunk. [Dense projections](internal/kernels/projection/prefill.metal) accumulate in FP32. For Muse with FP32 KV, wide prefill projections use FP16 operands from 48 tokens per batch. On INT4 projections with at least 4,096 output channels and whole blocks of 128 tokens, the GPU converts the input once and shares each tile of weights across 128 tokens. Smaller batches and devices without enough workspace use 64-token tiles. Short verification batches keep FP32 operands. On long Muse prompts the [Metal scheduler](internal/gpu/metal_darwin.m) divides attention into smaller batches so the projections can still use 512 tokens at a time. Sliding layers use only the visible window for each score row. [Routed experts](internal/kernels/experts/route.metal) share unpacked weights across up to 32 tokens. Recurrent kernels advance in token order. Only the last prompt row needs the vocabulary projection. Short expert batches and Muse verification blocks can multiply directly in SIMD-group registers. Ordinary decode uses one command buffer per step.
@@ -1362,7 +1366,7 @@ For the Spark, use the same setup as the CLI. For example, serve Muse on loopbac
 task server MODEL=/data/wingman/models/Muse-Glimmer-1.5-30B-INT4 NAME=muse BACKEND=cuda BITS=4 KV_BITS=32 CONTEXT=4096
 ```
 
-The [server module](server/go.mod) registers the [local provider](server/local/completer.go) with `config.RegisterCompleter` and mounts Wingman's `server/openai` handler at `/v1`. Only the server and its tests depend on the sibling checkout. Run these requests on the server host. Use `muse` as the model ID for the Spark example.
+The [server module](server/go.mod) registers the [local provider](server/local/completer.go) with `config.RegisterCompleter` and mounts Wingman's `server/openai` handler at `/v1`. Run these requests on the server host. Use `muse` as the model ID for the Spark example.
 
 ```sh
 curl http://127.0.0.1:8080/v1/models

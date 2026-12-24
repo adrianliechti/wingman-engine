@@ -131,7 +131,7 @@ tasks:
       - CGO_ENABLED=0 go build -o bin/wingman ./cmd/wingman
 
   build-server:
-    desc: Build a CPU server using the sibling Wingman checkout
+    desc: Build a standalone CPU server
     dir: server
     cmds:
       - CGO_ENABLED=0 go build -o ../bin/wingman-server .
