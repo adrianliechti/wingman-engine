@@ -14,7 +14,7 @@ import (
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 )
 
-// Run a Gemma or GPT-2 prompt layer by layer. This amortizes weight unpacking over
+// Run a Gemma or Voxtral prompt layer by layer. This amortizes weight unpacking over
 // the prompt and materializes the K/V for an entire image before any of
 // its patches attend to other patches in the same image.
 type gemmaBatch struct {
@@ -30,6 +30,11 @@ func (b *Executor) batchedPrompt(ctx context.Context, ids []int, pos int, logits
 	runner.values = maps.Clone(b.values)
 	g := gemmaBatch{Executor: &runner, ctx: ctx, pitch: b.p.Pitches(), data: map[*graph.Buffer][]float32{}}
 	history, _ := b.p.PrefillPrefix(g.pitch)
+	last := b.p.Steps[len(b.p.Steps)-1].Dst
+	var rows []float32
+	if b.p.AllRows {
+		rows = make([]float32, 0, len(ids)*last.N)
+	}
 	for len(ids) > 0 {
 		visual := b.mediaRows[pos] != nil
 		n := min(gemma.MaxBatch, len(ids))
@@ -40,15 +45,21 @@ func (b *Executor) batchedPrompt(ctx context.Context, ids []int, pos int, logits
 			}
 		}
 		steps := b.p.Steps
-		if !logits || n < len(ids) {
+		if !logits || n < len(ids) && !b.p.AllRows {
 			steps = steps[:history]
 		}
 		if err := g.batch(ids[:n], pos, visual, steps); err != nil {
 			return nil, err
 		}
+		if b.p.AllRows && logits {
+			rows = append(rows, g.data[last]...)
+		}
 		ids, pos = ids[n:], pos+n
 	}
-	return b.values[b.p.Steps[len(b.p.Steps)-1].Dst], nil
+	if b.p.AllRows {
+		return rows, nil
+	}
+	return b.values[last], nil
 }
 
 func (g *gemmaBatch) matrixRows(b *graph.Buffer, rows int) []float32 {
@@ -88,6 +99,15 @@ func (g *gemmaBatch) batch(ids []int, pos int, visual bool, steps []graph.Step) 
 			}
 			i++
 			continue
+		case op.Kind == "triplet":
+			// Each acoustic flow step batches two independent sequences.
+			q, k, v := g.matrixRows(op.Dst, n), g.matrixRows(op.Y, n), g.matrixRows(op.W, n)
+			copy(q, g.matrixRows(op.X, n))
+			stride := op.Groups * op.Width
+			for j := 0; j < n; j += 3 {
+				attention.Grouped(g.ctx, q[j*stride:][:3*stride], k[j*op.Stride:][:3*op.Stride], v[j*op.Stride:][:3*op.Stride], op.Groups, op.Stride/op.Width, op.Width, 0, op.QueryScale, false)
+			}
+			continue
 		case op.Kind == "score":
 			// Score, softmax and weighted sum share one bounded workspace.
 			g.attention(op, steps[i+2], pos, n, visual)
@@ -124,6 +144,9 @@ func (g *gemmaBatch) project(dst, x []float32, w *checkpoint.Weight, start, out 
 	rows := len(x) / in
 	if w.Native != nil {
 		dense.Multiply(dst, x, w.Native[start*in:], rows, out, in)
+		return nil
+	}
+	if g.p.DensePrompt && w.Bits == 0 && w.DType == "BF16" && dense.BF16Rows(dst, x, w.Data[2*start*in:], rows, out, in) {
 		return nil
 	}
 	tile := min(out, max(1, (8<<20)/in))

@@ -307,12 +307,7 @@ func checkJinaDevice(t *testing.T, backend string) {
 				compareJina(t, want, got)
 				return
 			}
-			candidate := testJinaOpen(t, dir, Options{Context: 4096})
-			var err error
-			candidate.encoder.Device, err = gpu.NewEncoderDevice(backend)
-			if err != nil {
-				t.Fatal(err)
-			}
+			candidate := testJinaOpen(t, dir, Options{Context: 4096, Backend: backend})
 			if task == "rerank" {
 				req := RerankRequest{Query: "q", Documents: []string{"one", "two", "three"}, ReturnEmbeddings: true}
 				want, err := e.Rerank(ctx, req)

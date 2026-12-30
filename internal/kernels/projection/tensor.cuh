@@ -2,10 +2,6 @@
 #include <cuda_bf16.h>
 #include <mma.h>
 
-#ifdef WM_SM12_FP4
-#include <cuda_fp4.h>
-#endif
-
 // Muse's W4A16 path expands each packed word directly to FP16. For
 // high-precision projections, split into high and residual BF16 planes.
 // Apply both NVFP4 scales before splitting. Moving the global scale
@@ -33,13 +29,7 @@ __device__ __forceinline__ uint4 wm_tensor_weight(const uint *w,uint index,wm_pa
     for (uint j=0;j<4;j++) {
         float2 f;
         if (Format==WM_NVFP4) {
-#ifdef WM_SM12_FP4
-            __half2 v=__nv_cvt_fp4x2_to_halfraw2((unsigned char)(code>>(8*j)),__NV_E2M1);
-            f=__half22float2(v);
-            f.x*=scale.scale; f.y*=scale.scale;
-#else
-            f=make_float2(wm_mx(code>>(8*j),scale.scale),wm_mx(code>>(8*j+4),scale.scale));
-#endif
+            f=wm_mx_pair(code>>(8*j),scale.scale);
         } else if (Format==8) {
             uint pair=reinterpret_cast<unsigned short *>(&bytes)[j];
             f.x=float(pair&255u)*scale.scale+scale.bias;

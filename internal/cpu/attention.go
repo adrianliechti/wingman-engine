@@ -12,6 +12,14 @@ import (
 func (b *Executor) rope(op graph.Step, pos int, eps float32, dst, x, gain []float32) {
 	d, layout := op.Width, op.Aux
 	stride, offset := d, kv.Slot(pos, op.Slots)*op.Stride
+	if layout >= graph.RopeSplit {
+		row := dst[offset:][:d*op.Groups]
+		copy(row, x)
+		if layout != graph.StoreValue {
+			attention.Rotate(row, d, pos, b.p.Config.Theta, layout == graph.RopeAdjacent)
+		}
+		return
+	}
 	half := b.p.Config.Dim / 8
 	rms := normalization.RMS{Epsilon: eps, Centered: layout < 5}
 	switch layout {

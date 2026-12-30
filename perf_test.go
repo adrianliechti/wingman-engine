@@ -212,6 +212,18 @@ func (e *Engine) fullLogits(ctx context.Context, ids []int, pos int) ([]float32,
 	return logits, err
 }
 
+func printDecodeHashes(t *testing.T, pos, first, last int, prompt, final []float32, generated []int) {
+	t.Helper()
+	digest := sha256.New()
+	for _, row := range [][]float32{prompt, final} {
+		if err := binary.Write(digest, binary.LittleEndian, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fmt.Printf("pos=%d first=%d last=%d logits=%x ids=%x\n", pos, first, last,
+		digest.Sum(nil), sha256.Sum256([]byte(fmt.Sprint(generated))))
+}
+
 func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, verbose, save bool) (float64, float64, int, int) {
 	t.Helper()
 	ctx := context.Background()
@@ -262,16 +274,6 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 			t.Fatal(err)
 		}
 	}
-	if greedy && e.draftTokens > 0 {
-		tg, last := timeDraftDecode(t, e, ids[:prefill], logits, decode)
-		if save {
-			if err := e.run.Checkpoint(false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		report(decode)
-		return pp, tg, first, last
-	}
 	// A kernel comparison should catch divergent continuations even when
 	// the first and last predicted tokens happen to agree. Copy the first
 	// row before EOS masking, and hash both rows outside the timed sections.
@@ -280,6 +282,21 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 	if greedy && os.Getenv("WM_BENCH_HASHES") == "1" {
 		promptLogits = slices.Clone(logits)
 		generated = make([]int, decode)
+	}
+	if greedy && e.draftTokens > 0 {
+		tg, last, final := timeDraftDecode(t, e, ids[:prefill], logits, decode, generated)
+		if generated != nil {
+			// Verification returns raw logits. Match fullLogits after timing.
+			e.softcap(final)
+			printDecodeHashes(t, prefill, first, last, promptLogits, final, generated)
+		}
+		if save {
+			if err := e.run.Checkpoint(false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		report(decode)
+		return pp, tg, first, last
 	}
 	step := func(i int) {
 		if !greedy {
@@ -306,14 +323,7 @@ func timeInterval(t *testing.T, e *Engine, ids []int, pos, prefill, decode int, 
 	end := time.Now()
 	last := check(logits)
 	if generated != nil {
-		digest := sha256.New()
-		for _, row := range [][]float32{promptLogits, logits} {
-			if err := binary.Write(digest, binary.LittleEndian, row); err != nil {
-				t.Fatal(err)
-			}
-		}
-		fmt.Printf("pos=%d first=%d last=%d logits=%x ids=%x\n", prefill, first, last,
-			digest.Sum(nil), sha256.Sum256([]byte(fmt.Sprint(generated))))
+		printDecodeHashes(t, prefill, first, last, promptLogits, logits, generated)
 	}
 	if save {
 		if err := e.run.Checkpoint(false); err != nil {

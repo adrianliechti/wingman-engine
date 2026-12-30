@@ -9,16 +9,10 @@ func Resample(x []float32, from, to int) []float32 {
 		return x
 	}
 	if from == 24000 && (to == 16000 || to == 32000) || from == 32000 && to == 24000 {
-		// Match the passband and Kaiser window of the HQ resampler
-		// used for the voice encoder, T3 prompt and Perth watermark.
+		// Use a Kaiser window for high-quality voice resampling.
 		return sinc(x, from, to, 96.83367736, 0.95687183, 13.0401227)
 	}
 	return sinc(x, from, to, 32, 0.955, 0)
-}
-
-// Prompt16k uses the six-lobe Hann kernel of S3Gen's reference resampler.
-func Prompt16k(x []float32) []float32 {
-	return sinc(x, 24000, 16000, 6/0.99, 0.99, 0)
 }
 
 func sinc(x []float32, from, to int, halfWidth, rolloff, beta float64) []float32 {

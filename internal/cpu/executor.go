@@ -3,6 +3,7 @@ package cpu
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 
@@ -70,7 +71,15 @@ func (b *Executor) parallel(count, width int, work func(lo, hi int, row []float3
 	wg.Wait()
 }
 
-// Forward updates the cache starting at pos and returns the final token's logits.
+func (b *Executor) SetVector(v *graph.Buffer, x []float32) error {
+	if !v.Mutable || !v.Vector || len(x) != v.N || len(b.values[v]) != v.N {
+		return errors.New("invalid mutable vector")
+	}
+	copy(b.values[v], x)
+	return nil
+}
+
+// Forward updates the cache starting at pos and returns the requested rows.
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	return b.forward(ctx, ids, pos, true)
 }
@@ -83,7 +92,7 @@ func (b *Executor) Prefill(ctx context.Context, ids []int, pos, tail int) error 
 func (b *Executor) forward(ctx context.Context, ids []int, pos int, logits bool) ([]float32, error) {
 	p := b.p
 	b.growKV(pos + len(ids))
-	if (p.Config.Type == "gemma4" || p.Config.Type == "chatterbox_turbo") && len(ids) > 1 {
+	if (p.Config.Type == "gemma4" || p.DensePrompt) && len(ids) > 1 {
 		return b.batchedPrompt(ctx, ids, pos, logits)
 	}
 	for i, id := range ids {

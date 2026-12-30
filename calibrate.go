@@ -66,7 +66,7 @@ func calibrate(ctx context.Context, dir string, c config, s *checkpoint.Snapshot
 	if !utf8.ValidString(prompt) {
 		return nil, errors.New("calibration text must be UTF-8")
 	}
-	e := Engine{cfg: c, tok: tok}
+	e := Engine{cfg: c, tok: c.textTokenizer(tok)}
 	ids, err := e.encode(Request{Prompt: prompt})
 	if err != nil {
 		return nil, err

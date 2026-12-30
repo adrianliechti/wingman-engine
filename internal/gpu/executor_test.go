@@ -93,12 +93,16 @@ func TestGPUPrefillPrefix(t *testing.T) {
 	if err := p.PackKV(8); err != nil {
 		t.Fatal(err)
 	}
-	r, err := New(p, Options{Backend: Backend, WeightOptions: graph.WeightOptions{Bits: 4, Mapped: true}, KVBits: 8, Context: limit})
+	const proposals = 3
+	r, err := New(p, Options{Backend: Backend, WeightOptions: graph.WeightOptions{Bits: 4, Mapped: true}, KVBits: 8, Context: limit, DraftTokens: proposals})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
 	b := r.(*Executor)
+	if want := (proposals + 1) * cfg.Vocab; len(b.many) != want {
+		t.Fatalf("DFlash verification allocated %d logits, want %d", len(b.many), want)
+	}
 	if b.historyOps <= 0 || b.historyOps >= p.Output || b.minTail != p.Slots {
 		t.Fatalf("unexpected early cutoff %d/%d, tail %d, ring %d", b.historyOps, p.Output, b.minTail, p.Slots)
 	}
@@ -114,7 +118,7 @@ func TestGPUPrefillPrefix(t *testing.T) {
 			t.Fatal(err)
 		}
 		saved := slices.Clone(logits)
-		guess, err := b.Propose(ctx, ids, 65, 3)
+		guess, err := b.Propose(ctx, ids, 65, proposals)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -607,15 +607,26 @@ static void wm_individual_gqa(WMGrid *g, wm_params p, bool score) {
 }
 
 static bool wm_muse_gqa(WMGrid *g, wm_params p, bool score, bool tree) {
-    if (p.width != 128 || p.headsPerKV != 16 || p.indexed || (p.kvBits && !tree) || p.bidirectional ||
-        p.position < 64 || p.batch > WM_TREE_ROWS || (!p.verify && p.batch >= 16) || p.stride % 2 ||
-        p.groups % (score ? 16 : 2048))
+    if (p.width != 128 || p.indexed || (p.kvBits && !tree) || p.batch > WM_TREE_ROWS || p.stride % 2)
+        return false;
+    if (p.bidirectional) {
+        if (tree || p.first || !p.window || p.headsPerKV != 4 || p.yStep || p.groups % (score ? 4 : 512))
+            return false;
+    } else if (p.headsPerKV == 4) {
+        // Voxtral Realtime uses the same four-head score layout with
+        // a causal ring. Distribute long single-row reads across channels.
+        if (tree || p.first || !p.window || !p.slots || p.position < 64 || p.batch >= 16 ||
+            p.groups % (score ? 4 : 512)) return false;
+    } else if (p.headsPerKV != 16 || p.position < 64 || (!p.verify && p.batch >= 16) || p.groups % (score ? 16 : 2048))
         return false;
     if (score) {
         unsigned int keys = p.position + p.batch;
         if (p.window) keys = MIN(keys, p.window);
         g->kernel = ATTENTION_SCORE_MUSE;
-        g->gx = (p.groups / 8) * ((keys + 7) / 8);
+        g->gx = (p.groups / (p.headsPerKV == 4 ? 4 : 8)) * ((keys + 7) / 8);
+    } else if (p.batch == 1 && !tree && !p.bidirectional) {
+        g->kernel = ATTENTION_MIX_MUSE_SINGLE;
+        g->gx /= 32;
     } else {
         g->kernel = ATTENTION_MIX_MUSE;
         g->gx /= 128;
@@ -693,9 +704,13 @@ static bool wm_wide_tile(WMMetal *m, int kernel) {
 // Fall back to in-tile conversion if the device can't fit the workspace.
 static void wm_prepare_half(WMMetal *m, id<MTLComputeCommandEncoder> enc, WMGrid *g, wm_params p) {
     int kernel = p.format == WM_NVFP4 ? PROJECTION_DENSE_NVFP4 : PROJECTION_DENSE_FRACTIONAL;
-    if (p.stride || p.groups < 4096 || p.batch%128 ||
+    // Use the wider tile when it covers the same number of rows as
+    // 64-row tiles. Each input conversion group handles 512 elements.
+    unsigned int tail = p.batch % 128;
+    if (p.stride || p.groups < 4096 || (tail && tail <= 64) ||
         p.width%64 || p.xStep != p.width || !wm_wide_tile(m, kernel)) return;
     size_t elements = (size_t)p.batch*p.width;
+    if (elements % 512) return;
     if (m->halfInput.length < elements*2) {
         id<MTLBuffer> next = [m->device newBufferWithLength:elements*2 options:MTLResourceStorageModePrivate];
         if (!next) return;
@@ -709,7 +724,8 @@ static void wm_prepare_half(WMMetal *m, id<MTLComputeCommandEncoder> enc, WMGrid
     if (m->profile) m->stats.dispatches++;
     g->kernel = kernel;
     g->x = m->halfInput;
-    g->gy = p.batch / 128;
+    g->xOffset = 0;
+    g->gy = (p.batch + 127) / 128;
     g->threads = 256;
 }
 
@@ -764,8 +780,9 @@ static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, co
         ((p.format == WM_FRACTIONAL && (p.verify || p.batch >= 4)) ||
          (p.format == WM_NVFP4 && (p.verify || p.batch >= 2)))) {
         // Verified branches keep the same reduction even on a short tail.
-        g.kernel = PROJECTION_DENSE_FRAGMENT;
-        g.gx /= 16;
+        bool narrow = p.groups <= 8192;
+        g.kernel = narrow ? PROJECTION_DENSE_FRAGMENT8 : PROJECTION_DENSE_FRAGMENT;
+        g.gx /= narrow ? 8 : 16;
         g.gy = 1;
         if (m->profile) m->stats.tiled++;
     } else if (!op->decodeRows && m->pipeline[PROJECTION_DENSE_MM] && p.batch >= 8 && p.width % 32 == 0 && p.groups % 32 == 0 &&
@@ -791,6 +808,9 @@ static int wm_encode_projection(WMMetal *m, id<MTLComputeCommandEncoder> enc, co
                m->pipeline[PROJECTION_WIDE_BF16].maxTotalThreadsPerThreadgroup >= 128) {
         g.kernel = PROJECTION_WIDE_BF16;
         g.threads = 128;
+    } else if ((m->flags & WM_MULTIROW) && p.batch == 1 && p.groups <= 1024 && p.width >= 4096 &&
+               p.width % 16 == 0 && (p.format == WM_FRACTIONAL || p.format == WM_NVFP4)) {
+        g.kernel = PROJECTION_DENSE_NARROW;
     } else if ((m->flags & WM_MULTIROW) && (p.batch < 8 || op->decodeRows) && p.groups % 4 == 0 &&
                (p.format == 4 || p.format == WM_FRACTIONAL || (p.format == WM_NVFP4 && p.width % 16 == 0))) {
         g.kernel = PROJECTION_DENSE_4;

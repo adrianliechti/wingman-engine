@@ -51,3 +51,28 @@ WM_KERNEL(wm_attention_grouped) {
         }
     }
 }
+
+// Each flow matching branch sees three rows (acoustic sample, time, text).
+// The conditional and unconditional branches share a projection batch,
+// with independent, fully visible attention. K and V point at row zero.
+WM_KERNEL(wm_attention_triplet) {
+    uint d=p.width, first=(p.position/3)*3;
+    uint base=first*p.stride+(row/p.headsPerKV)*d;
+    float scores[3];
+    for (uint j=0;j<3;j++) {
+        float dot=0;
+        for (uint i=lane;i<d;i+=WM_LANES) dot+=x[row*d+i]*y[base+j*p.stride+i];
+        scores[j]=wm_sum(dot)*p.queryScale;
+    }
+    float peak=fmax(scores[0],fmax(scores[1],scores[2]));
+    float sum=0;
+    for (uint j=0;j<3;j++) {
+        scores[j]=exp(scores[j]-peak);
+        sum+=scores[j];
+    }
+    for (uint i=lane;i<d;i+=WM_LANES) {
+        float value=0;
+        for (uint j=0;j<3;j++) value+=scores[j]*wm_float(w[base+j*p.stride+i]);
+        out[row*d+i]=value/sum;
+    }
+}

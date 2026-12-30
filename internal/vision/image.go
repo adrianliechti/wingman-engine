@@ -14,6 +14,26 @@ type Frame struct {
 	Width, Height int
 }
 
+// FrameIndices spaces count samples across the first and last source frames.
+// Processors round either down or to the nearest frame. Divide before
+// multiplying so a large source frame count cannot overflow an index.
+func FrameIndices(total, count int, nearest bool) []int {
+	if total <= 0 || count <= 0 {
+		return nil
+	}
+	steps := max(1, count-1)
+	stride, remainder := (total-1)/steps, (total-1)%steps
+	bias := 0
+	if nearest {
+		bias = steps / 2
+	}
+	indices := make([]int, count)
+	for i := range indices {
+		indices[i] = i*stride + (i*remainder+bias)/steps
+	}
+	return indices
+}
+
 func (e *Encoder) Frame(a, b image.Image, video bool) (Frame, error) {
 	return e.frame(a, b, video, 0)
 }
@@ -200,24 +220,62 @@ func byteFilter(table [][]tap) {
 	}
 }
 
+// When either axis grows, OpenCV INTER_AREA uses two taps on both axes.
+// Derive the source pixel from the reciprocal resize factor, as OpenCV
+// does. On an exact pixel boundary even a one-ulp difference can pick
+// the other source row.
+func areaUpscale(src, dst int) [][]tap {
+	table := make([][]tap, dst)
+	ratio := float64(dst) / float64(src)
+	scale := 1 / ratio
+	for i := range table {
+		j := int(float64(i) * scale)
+		f := float32(float64(i+1) - float64(j+1)*ratio)
+		if f <= 0 || j+1 >= src {
+			table[i] = []tap{{j, 1}}
+			continue
+		}
+		f -= float32(int(f))
+		table[i] = []tap{{j, 1 - f}, {j + 1, f}}
+	}
+	return table
+}
+
 func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 	b := src.Bounds()
-	fx, fy := filter(b.Dx(), w, e.kind), filter(b.Dy(), h, e.kind)
+	var fx, fy [][]tap
+	if e.clipstral && (b.Dx() < w || b.Dy() < h) {
+		fx, fy = areaUpscale(b.Dx(), w), areaUpscale(b.Dy(), h)
+	} else {
+		fx, fy = filter(b.Dx(), w, e.kind), filter(b.Dy(), h, e.kind)
+	}
 	bytePixels := e.kind == Gemma || e.omni
 	if bytePixels {
 		byteFilter(fx)
 		byteFilter(fy)
 	}
-	row := image.NewRGBA(image.Rect(0, 0, b.Dx(), 1))
+	var row draw.Image
+	var pixels []byte
+	op := draw.Over
+	if e.clipstral {
+		// PIL convert("RGB") ignores alpha.
+		r := image.NewNRGBA(image.Rect(0, 0, b.Dx(), 1))
+		row, pixels, op = r, r.Pix, draw.Src
+	} else {
+		r := image.NewRGBA(image.Rect(0, 0, b.Dx(), 1))
+		row, pixels = r, r.Pix
+	}
 	temp := make([]float32, 3*w*b.Dy())
 	for y := range b.Dy() {
-		draw.Draw(row, row.Bounds(), image.White, image.Point{}, draw.Src)
-		draw.Draw(row, row.Bounds(), src, b.Min.Add(image.Pt(0, y)), draw.Over)
+		if op == draw.Over {
+			draw.Draw(row, row.Bounds(), image.White, image.Point{}, draw.Src)
+		}
+		draw.Draw(row, row.Bounds(), src, b.Min.Add(image.Pt(0, y)), op)
 		for x, taps := range fx {
 			dst := temp[(y*w+x)*3:][:3]
 			for _, t := range taps {
 				for c := range 3 {
-					dst[c] += float32(row.Pix[4*t.index+c]) * t.weight
+					dst[c] += float32(pixels[4*t.index+c]) * t.weight
 				}
 			}
 			if bytePixels {

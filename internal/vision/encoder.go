@@ -13,18 +13,28 @@ import (
 
 type workspace struct {
 	*Encoder
-	device Device
-	ctx    context.Context
-	err    error
-	raw    []byte
-	weight []float32
+	device  Device
+	causal  bool
+	pairing int
+	ctx     context.Context
+	err     error
+	raw     []byte
+	weight  []float32
 }
 
 func (w *workspace) read(p param) []float32 {
-	v := w.weight[:p.Count]
 	if w.err == nil {
 		w.err = w.ctx.Err()
 	}
+	if w.cache != nil {
+		if w.err != nil {
+			return nil
+		}
+		var x []float32
+		x, w.err = w.cache.Read(p)
+		return x
+	}
+	v := w.weight[:p.Count]
 	if w.err == nil && p.Count > 0 {
 		w.err = p.Read(v, w.raw)
 	}
@@ -51,6 +61,9 @@ func (w *workspace) addBias(out []float32, p param) {
 		return
 	}
 	bias := w.read(p)
+	if w.err != nil {
+		return
+	}
 	n := len(bias)
 	dense.Parallel(len(out)/n, n, func(i int) {
 		row := out[i*n:][:n]
@@ -187,8 +200,8 @@ func (e *Encoder) pairing() int {
 	return 0
 }
 
-func (e *Encoder) rotatePair(qr, kr []float32, rot []Rotation) {
-	d, pairing := len(qr), e.pairing()
+func (w *workspace) rotatePair(qr, kr []float32, rot []Rotation) {
+	d, pairing := len(qr), w.pairing
 	for j, r := range rot {
 		a, b := j, j+d/2
 		if pairing == 1 {
@@ -219,7 +232,7 @@ func (w *workspace) attendDevice(out, q, k, v []float32, stride int, rot []Rotat
 			w.rotatePair(queries[j:][:d], keys[j:][:d], angles)
 		}
 	})
-	w.err = w.device.Attention(queries, keys, values, nil, nil, w.heads, w.heads, d, false)
+	w.err = w.device.Attention(queries, keys, values, nil, nil, w.heads, w.heads, d, w.causal)
 	if w.err != nil {
 		return
 	}
@@ -262,7 +275,7 @@ func (w *workspace) attend(q, k, v []float32, rot []Rotation, regions [][]int) [
 				}
 				w.rotatePair(qr, kr, rot[row*(d/2):][:d/2])
 			}
-			attention.Single(w.ctx, queries, keys, values, d, false)
+			attention.Single(w.ctx, queries, keys, values, d, w.causal)
 			for i, row := range region {
 				copy(out[row*h+head*d:][:d], queries[i*d:][:d])
 			}
@@ -284,7 +297,7 @@ func (e *Encoder) EncodeWithDevice(ctx context.Context, frames []Frame, device D
 	if len(frames) == 0 {
 		return nil, nil
 	}
-	w := workspace{Encoder: e, device: device, ctx: ctx, raw: make([]byte, e.maxBytes), weight: make([]float32, e.maxWeight)}
+	w := workspace{Encoder: e, device: device, ctx: ctx, pairing: e.pairing(), raw: make([]byte, e.maxBytes), weight: make([]float32, e.maxWeight)}
 	var out [][]float32
 	for len(frames) > 0 {
 		total, n := 0, 0
@@ -439,7 +452,7 @@ func (w *workspace) resident(x []float32, rot []Rotation, full, windows [][]int)
 		return out
 	}
 	ok, w.err = device.EncodeLayers(rows, Tower{Kind: w.kind, Layers: w.layers, Heads: w.heads, Epsilon: w.epsilon,
-		Pairing: w.pairing(), Rotations: angles, Frames: spans(full), Windows: spans(windows)})
+		Pairing: w.pairing, Rotations: angles, Frames: spans(full), Windows: spans(windows)})
 	if ok && len(order) > 0 {
 		dense.Parallel(len(order), h, func(i int) { copy(x[order[i]*h:][:h], rows[i*h:]) })
 	}

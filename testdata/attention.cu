@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <vector>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <cstdlib>
 
@@ -116,6 +117,50 @@ static void inklingAttention() {
     }
 }
 
+// The DFlash assistant sees every mask in the block. Compare each
+// stage against the original 32-lane dot product and value reduction.
+// Include the target's single-token reduction on both sides of 32K.
+static void museDecode() {
+    struct Case { uint pos, batch, window; };
+    for (Case c : {Case{65,1,0},Case{2851,1,2048},Case{32781,1,0},
+                   Case{16,3,2048},Case{2045,8,2048},Case{4121,16,2048}}) {
+        const bool draft=c.batch>1;
+        uint heads=draft ? 8 : 32, hidden=heads*128, n=c.batch;
+        uint slots=c.window ? c.window+16 : c.pos+n;
+        uint pitch=heads*std::min(c.pos+n,c.window ? c.window : slots);
+        wm_params p={};
+        p.width=128; p.groups=heads; p.headsPerKV=draft ? 4 : 16;
+        p.stride=256; p.xStep=hidden; p.outStep=pitch;
+        p.origin=p.position=c.pos; p.batch=n; p.bidirectional=draft;
+        p.window=c.window; p.slots=c.window ? slots : 0;
+        auto q=alloc(n*hidden,true), k=alloc(slots*256,true), v=alloc(slots*256,true);
+        auto scores=alloc(n*pitch), ref=alloc(n*pitch);
+        auto out=alloc(n*hidden), want=alloc(n*hidden);
+        wm_attention_score<<<dim3(pitch,n),32>>>(ref,q,k,nullptr,p,nullptr);
+        wm_launch_gqa_score<false>(nullptr,scores,q,k,p,nullptr);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref,scores,n*pitch*sizeof(float))) {
+            std::fprintf(stderr,"Muse score pos=%u batch=%u differs\n",c.pos,n);
+            std::exit(1);
+        }
+        p.xStep=pitch; p.groups=p.outStep=hidden;
+        if (draft) {
+            wm_attention_mix<<<dim3(hidden,n),32>>>(want,ref,v,nullptr,p,nullptr);
+            wm_attention_mix_dflash<<<dim3(heads/4,4,n),dim3(32,32)>>>(out,scores,v,p);
+        } else {
+            wm_attention_mix_decode<<<heads*4,dim3(32,8)>>>(want,ref,v,p);
+            wm_attention_mix_decode_gqa<false,1><<<dim3(heads,2),dim3(32,8)>>>(out,scores,v,p);
+        }
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(out,want,n*hidden*sizeof(float))) {
+            std::fprintf(stderr,"Muse mix pos=%u batch=%u differs\n",c.pos,n);
+            std::exit(1);
+        }
+        for (auto a : {q,k,v,scores,ref,out,want}) check(cudaFree(a));
+    }
+    std::printf("Muse single-token and DFlash masked attention pass\n");
+}
+
 // Build each root-to-node history independently and run ordinary
 // one-token attention on it. Include siblings, a window transition,
 // and a retained branch whose physical rows cross the end of a ring.
@@ -126,7 +171,7 @@ static void museTree() {
     check(cudaMallocManaged(&tree,sizeof(wm_tree)));
     if (!wm_build_tree(tree,parent,n)) std::exit(1);
     struct Case { uint pos, window; };
-    for (Case c : {Case{529,0},Case{110,113},Case{383,113},Case{2051,0},Case{25389,0}}) {
+    for (Case c : {Case{529,0},Case{110,113},Case{383,113},Case{2051,0},Case{25389,0},Case{32793,0}}) {
         const uint slots=c.window ? c.window+n : c.pos+n;
         const uint keys=c.window ? c.window : slots, pitch=keys*heads;
         wm_params p={};
@@ -142,16 +187,13 @@ static void museTree() {
         norm.xStep=mix.xStep=pitch;
         mix.groups=mix.outStep=hidden;
         wm_attention_tree_rope<<<dim3(heads,n),32>>>(rot,q,nullptr,rope,tree);
+        wm_launch_gqa_score<true>(nullptr,scores,rot,k,p,tree);
         if (keys>2048)
-            wm_attention_score_gqa<true,true><<<dim3((keys+255)/256,heads/4,n),dim3(32,4)>>>(scores,rot,k,p,tree);
-        else
-            wm_attention_score_gqa<true><<<dim3((keys+511)/512,heads/4,n),dim3(32,4)>>>(scores,rot,k,p,tree);
-        if (keys>2048) {
             wm_attention_softmax_long<<<dim3(heads,n),keys>8192 ? 1024 : 512>>>(scores,scores,norm,tree);
-            wm_attention_mix_decode_gqa<true,true><<<dim3(heads/4,n),dim3(32,8)>>>(out,scores,v,mix,tree);
-        } else {
+        else
             wm_attention_tree_softmax<<<dim3(heads,n),32>>>(scores,scores,norm,tree);
-            wm_attention_mix_decode_gqa<true><<<dim3(heads/4,n),dim3(32,8)>>>(out,scores,v,mix,tree);
+        wm_attention_mix_decode_gqa<true><<<dim3(heads/2,2,n),dim3(32,8)>>>(out,scores,v,mix,tree);
+        if (keys<=2048) {
             auto fused=alloc(n*hidden);
             wm_attention_window<true><<<dim3(heads/4,n),dim3(32,8)>>>(fused,rot,k,v,p,hidden,tree);
             check(cudaDeviceSynchronize());
@@ -232,7 +274,7 @@ static void museAttention() {
             wm_attention_score_gqa<<<dim3((keys+511)/512,heads/4,n),dim3(32,4)>>>(scores,q,k,p);
             if (keys>768) wm_attention_softmax_block<8><<<dim3(heads,n),256>>>(scores,scores,norm);
             else wm_attention_softmax<<<dim3(heads,n),32>>>(scores,scores,nullptr,nullptr,norm,nullptr);
-            wm_attention_mix_decode_gqa<<<dim3(heads/4,n),dim3(32,8)>>>(wide,scores,v,mix);
+            wm_attention_mix_decode_gqa<<<dim3(heads/2,2,n),dim3(32,8)>>>(wide,scores,v,mix);
             auto fused=alloc(n*hidden);
             wm_attention_window<<<dim3(heads/4,n),dim3(32,8)>>>(fused,q,k,v,p,hidden);
             check(cudaDeviceSynchronize());
@@ -640,6 +682,7 @@ int main() {
     museAttention();
     museLongPrompt();
     longSoftmax();
+    museDecode();
     museTree();
     selectedBlocks();
     selectedKeys();

@@ -60,8 +60,8 @@ func ChatWithTools(t *tokenizer.BPE, messages []model.Message, tools []model.Too
 		ids = append(ids, t.Encode(text)...)
 		ids = append(ids, t.Added[close])
 	}
-	// The preview reasons even when settings are omitted. Request its
-	// lowest effort for interactive chat and preserve high effort on opt-in.
+	// Effort is a setting. The model can start with text, a tool call or
+	// [THINK] at any effort, including the lowest interactive default.
 	var settings string
 	switch effort {
 	case "off", "minimal", "low":
@@ -122,11 +122,8 @@ func ChatWithTools(t *tokenizer.BPE, messages []model.Message, tools []model.Too
 			return nil, fmt.Errorf("unsupported role %q", m.Role)
 		}
 	}
-	if generation && defs != "" {
+	if generation {
 		sendSettings()
-	}
-	if generation && effort != "off" {
-		ids = append(ids, t.Added["[THINK]"])
 	}
 	return ids, nil
 }

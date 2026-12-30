@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/adrianliechti/wingman v0.0.0-20261223075955-732f3016febb
 	github.com/adrianliechti/wingman-engine v0.0.0-20261224135234-1eb60556385f
+	github.com/coder/websocket v1.8.17
 	github.com/go-chi/chi/v5 v5.5.0
 )
 
@@ -40,7 +41,6 @@ require (
 	github.com/buger/jsonparser v1.7.0 // indirect
 	github.com/cenkalti/backoff/v7 v7.1.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/coder/websocket v1.8.17 // indirect
 	github.com/coreos/go-oidc/v3 v3.22.0 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect

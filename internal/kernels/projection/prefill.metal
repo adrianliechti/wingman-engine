@@ -158,6 +158,23 @@ kernel void wm_projection_dense_small(
     wm_dense_tile<32,32>(out,x,w,p,tile,tid,sg,mem);
 }
 
+// A final partial tile reuses the last input row. Store full matrices
+// where possible and write only the valid lanes of the last eight rows.
+template<typename T, typename Matrix>
+inline void wm_muse_store(device T *out, constant wm_params &p, uint row, uint col,
+                          ushort lane, thread Matrix &value) {
+    if (row+8<=p.batch) {
+        simdgroup_store(value,out+row*p.outStep+col,p.outStep,0,false);
+    } else {
+        row+=((lane>>2)&4u)+((lane>>1)&3u);
+        col+=((lane>>1)&4u)+2*(lane&1u);
+        if (row<p.batch) {
+            out[row*p.outStep+col]=value.thread_elements()[0];
+            out[row*p.outStep+col+1]=value.thread_elements()[1];
+        }
+    }
+}
+
 // A full Muse tile advances 64 columns per pair of barriers.
 // In the 128-token tile eight SIMD groups reuse the same 64 weight rows.
 template<uint Tokens, typename T, uint Format, bool Gate=false>
@@ -193,7 +210,8 @@ inline void wm_muse_tile(
             }
         }
         for (uint i=0;i<4;i++) {
-            uint at=((t+row+Step*i)*p.xStep+k+col)/4;
+            uint token=min(t+row+Step*i,p.batch-1);
+            uint at=(token*p.xStep+k+col)/4;
             inputs[2*i]=half4(x[at]);
             inputs[2*i+1]=half4(x[at+1]);
         }
@@ -230,10 +248,10 @@ inline void wm_muse_tile(
                 float a=acc[i][j].thread_elements()[k], b=acc[i][j+2].thread_elements()[k];
                 y.thread_elements()[k]=half(wm_gate_value(a,b));
             }
-            simdgroup_store(y,hidden+(t+tm+8*i)*p.outStep+r+tn+8*j,p.outStep,0,false);
+            wm_muse_store(hidden,p,t+tm+8*i,r+tn+8*j,tid%32,y);
         }
     } else for (uint i=0;i<4;i++) for (uint j=0;j<4;j++)
-        simdgroup_store(acc[i][j],out+(t+tm+8*i)*p.outStep+r+tn+8*j,p.outStep,0,false);
+        wm_muse_store(out,p,t+tm+8*i,r+tn+8*j,tid%32,acc[i][j]);
 }
 
 // Round each input once before it is shared by many output tiles.
@@ -271,9 +289,11 @@ kernel void wm_projection_dense_half(
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 mem[1024];
-    if (p.format==WM_FRACTIONAL && !p.stride && p.width%64==0 && (tile.y+1)*64<=p.batch) {
-        wm_muse_tile<64,float,WM_FRACTIONAL>(out,reinterpret_cast<device const float4 *>(x),w,p,tile,tid,sg,
-                                            reinterpret_cast<threadgroup half4 *>(mem));
+    if (!p.stride && p.width%64==0 && (p.format==WM_FRACTIONAL || p.format==WM_NVFP4)) {
+        auto input=reinterpret_cast<device const float4 *>(x);
+        auto scratch=reinterpret_cast<threadgroup half4 *>(mem);
+        if (p.format==WM_NVFP4) wm_muse_tile<64,float,WM_NVFP4>(out,input,w,p,tile,tid,sg,scratch);
+        else wm_muse_tile<64,float,WM_FRACTIONAL>(out,input,w,p,tile,tid,sg,scratch);
         return;
     }
     wm_dense_tile<64,64,false,half,simdgroup_half8x8>(out,x,w,p,tile,tid,sg,mem);

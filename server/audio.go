@@ -3,16 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"iter"
-	"log"
 	"net/http"
 	"os/exec"
 	"strconv"
-	"strings"
-	"sync"
 
 	engine "github.com/adrianliechti/wingman-engine"
 	"github.com/adrianliechti/wingman-engine/internal/audio"
@@ -26,6 +22,9 @@ import (
 
 type audioEngine interface {
 	Task() string
+	StreamsTranscription() bool
+	TranscribeStream(context.Context, engine.TranscribeRequest, iter.Seq2[[]float32, error]) iter.Seq2[string, error]
+	SynthesizeStream(context.Context, engine.SpeechRequest) iter.Seq2[engine.SpeechResult, error]
 	Synthesize(context.Context, engine.SpeechRequest) (engine.SpeechResult, error)
 	Transcribe(context.Context, engine.TranscribeRequest) (engine.Transcription, error)
 }
@@ -33,7 +32,6 @@ type audioEngine interface {
 type audioAPI struct {
 	name  string
 	model audioEngine
-	warn  sync.Once
 }
 
 func audioHandler(name string, model audioEngine) http.Handler {
@@ -49,6 +47,9 @@ func audioHandler(name string, model audioEngine) http.Handler {
 	r.Route("/v1", func(r chi.Router) {
 		models.New(cfg).Attach(r)
 		openai.New(cfg).Attach(r)
+		if model.StreamsTranscription() {
+			r.Get("/realtime", api.realtime)
+		}
 	})
 	return http.MaxBytesHandler(r, 25<<20)
 }
@@ -69,26 +70,10 @@ func (a *audioAPI) Synthesize(ctx context.Context, input string, opts *provider.
 			opts = &provider.SynthesizeOptions{}
 		}
 		if opts.Instructions != "" || opts.Speed != nil && *opts.Speed != 1 {
-			yield(nil, provider.InvalidRequest(errors.New("Chatterbox Turbo supports normal speed and no extra instructions")))
+			yield(nil, provider.InvalidRequest(errors.New("Voxtral TTS supports normal speed and no extra instructions")))
 			return
 		}
-		req := engine.SpeechRequest{Input: input, ModelSampling: true}
-		if opts.Voice != "" && opts.Voice != "default" {
-			// Never interpret a client-provided voice as a path or remote URL.
-			raw, ok := strings.CutPrefix(opts.Voice, "data:audio/wav;base64,")
-			if !ok {
-				yield(nil, provider.InvalidRequest(errors.New("voice must be default or a base64 WAV data URL")))
-				return
-			}
-			b, err := base64.StdEncoding.DecodeString(raw)
-			if err == nil {
-				req.Reference, err = engine.DecodeWAV(b, engine.SpeechSampleRate, 60*engine.SpeechSampleRate)
-			}
-			if err != nil {
-				yield(nil, provider.InvalidRequest(err))
-				return
-			}
-		}
+		req := engine.SpeechRequest{Input: input, Voice: opts.Voice}
 		format := opts.Format
 		if format == "" {
 			format = "wav"
@@ -98,8 +83,22 @@ func (a *audioAPI) Synthesize(ctx context.Context, input string, opts *provider.
 			yield(nil, provider.InvalidRequest(fmt.Errorf("unsupported response_format %q", format)))
 			return
 		}
+		// PCM chunks can be forwarded immediately. A WAV header needs
+		// the complete sample count and compressed formats use FFmpeg.
+		if format == "pcm" {
+			for result, err := range a.model.SynthesizeStream(ctx, req) {
+				if err != nil {
+					yield(nil, audioError(err))
+					return
+				}
+				if !yield(&provider.Synthesis{Model: a.name, ContentType: mime, Content: result.PCM()}, nil) {
+					return
+				}
+			}
+			return
+		}
 		var cmd *exec.Cmd
-		if format != "wav" && format != "pcm" {
+		if format != "wav" {
 			if format == "aac" {
 				format = "adts"
 			}
@@ -114,24 +113,14 @@ func (a *audioAPI) Synthesize(ctx context.Context, input string, opts *provider.
 			yield(nil, audioError(err))
 			return
 		}
-		if !result.Watermarked {
-			a.warn.Do(func() {
-				log.Printf("%s is generating unwatermarked speech. Use task download REPO=ResembleAI/chatterbox-turbo to include Perth.", a.name)
-			})
-		}
-		var data []byte
-		switch {
-		case cmd != nil:
-			cmd.Stdin = bytes.NewReader(result.WAV())
+		data := result.WAV()
+		if cmd != nil {
+			cmd.Stdin = bytes.NewReader(data)
 			data, err = cmd.Output()
 			if err != nil {
 				yield(nil, audioError(err))
 				return
 			}
-		case format == "pcm":
-			data = result.PCM()
-		default:
-			data = result.WAV()
 		}
 		yield(&provider.Synthesis{Model: a.name, ContentType: mime, Content: data}, nil)
 	}
@@ -143,7 +132,7 @@ func (a *audioAPI) Transcribe(ctx context.Context, file provider.File, opts *pro
 			opts = &provider.TranscribeOptions{}
 		}
 		if len(opts.Languages) > 1 || opts.Diarize || len(opts.Speakers) > 0 || len(opts.Keywords) > 0 || opts.ChunkingStrategy != "" && opts.ChunkingStrategy != "auto" {
-			yield(nil, provider.InvalidRequest(errors.New("Whisper accepts one language and an optional prompt with automatic chunking and no diarization")))
+			yield(nil, provider.InvalidRequest(errors.New("expected at most one language, automatic chunking and no diarization or keywords")))
 			return
 		}
 		wav, err := audio.Decode(ctx, file.Content, engine.TranscriptionSampleRate, 3600*engine.TranscriptionSampleRate)
@@ -158,6 +147,25 @@ func (a *audioAPI) Transcribe(ctx context.Context, file provider.File, opts *pro
 		req := engine.TranscribeRequest{Audio: wav, Prompt: opts.Instructions, Timestamps: opts.Timestamps}
 		if len(opts.Languages) == 1 {
 			req.Language = opts.Languages[0]
+		}
+		if a.model.StreamsTranscription() && !req.Timestamps {
+			duration := float64(len(wav)) / engine.TranscriptionSampleRate
+			sent := false
+			for delta, err := range a.model.TranscribeStream(ctx, req, nil) {
+				if err != nil {
+					yield(nil, audioError(err))
+					return
+				}
+				if !yield(&provider.Transcription{Model: a.name, Text: delta, Duration: duration}, nil) {
+					return
+				}
+				sent = true
+			}
+			if !sent {
+				// Silent recordings still have a duration and model ID.
+				yield(&provider.Transcription{Model: a.name, Duration: duration}, nil)
+			}
+			return
 		}
 		result, err := a.model.Transcribe(ctx, req)
 		if err != nil {

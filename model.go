@@ -7,12 +7,13 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/clipstral"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
 	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
+	"github.com/adrianliechti/wingman-engine/internal/voxtral"
 	"github.com/adrianliechti/wingman-engine/internal/whisper"
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
@@ -36,6 +37,14 @@ type config struct {
 // ErrImageModel is returned by Open for diffusion snapshots.
 var ErrImageModel = errors.New("image generation snapshot: use GenerateImage or wingman image")
 
+func (c *config) audio() bool {
+	return c.Type == voxtral.TTS || c.Type == whisper.Architecture || c.Type == voxtral.Realtime
+}
+
+func (c *config) encoder() bool {
+	return c.Jina == jina.Omni || c.Jina == jina.Ranking || c.Type == clipstral.Architecture
+}
+
 func (c config) modelOpt() bool {
 	return c.Q4 != nil && c.Q4.NVFP4 || c.Gemma != nil && c.Gemma.NVFP4
 }
@@ -44,13 +53,17 @@ func readConfig(dir string) (config, error) {
 	var c config
 	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if os.IsNotExist(err) {
-		// Chatterbox distributes independent T3, S3Gen and speaker
-		// checkpoints without a top-level Transformers config.
-		if _, e := os.Stat(filepath.Join(dir, chatterbox.Checkpoint)); e == nil {
-			c.Type = chatterbox.Architecture
-			return c, nil
-		}
 		if data, e := os.ReadFile(filepath.Join(dir, "params.json")); e == nil {
+			var header struct {
+				Type string `json:"model_type"`
+			}
+			if err = json.Unmarshal(data, &header); err != nil {
+				return c, err
+			}
+			if header.Type == voxtral.TTS {
+				c.Type = header.Type
+				return c, nil
+			}
 			c.Config, c.M5, err = mistral.Parse(data)
 			if c.M5 != nil {
 				c.Vision = c.M5.Vision
@@ -74,7 +87,7 @@ func readConfig(dir string) (config, error) {
 	if err = json.Unmarshal(raw, &header); err != nil {
 		return c, err
 	}
-	if header.Type == whisper.Architecture {
+	if header.Type == whisper.Architecture || header.Type == voxtral.Realtime || header.Type == clipstral.Architecture {
 		c.Type = header.Type
 		return c, nil
 	}
@@ -174,7 +187,7 @@ func (c config) validate() error {
 	} else if c.Type == "muse_glimmer" {
 		return errors.New("muse_glimmer requires packed fractional_q4 INT4 or ModelOpt NVFP4 weights")
 	} else {
-		return fmt.Errorf("unsupported architecture %q (expected Chatterbox Turbo, Whisper large-v3-turbo, Gemma 4, Jina, qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
+		return fmt.Errorf("unsupported architecture %q (expected Voxtral Realtime, Voxtral TTS, Whisper large-v3-turbo, Gemma 4, Jina, mistral_contrastive, qwen4_moe, muse_glimmer, inkling2_loop or mistral5_nano)", c.Type)
 	}
 	if c.Hidden <= 0 || c.Hidden > 65536 || c.Intermediate <= 0 || c.Intermediate > 262144 ||
 		c.Heads <= 0 || c.Heads > 512 || c.KVHeads <= 0 || c.Heads%c.KVHeads != 0 ||
@@ -191,11 +204,11 @@ type Report struct {
 	Package                                                  *PackageInfo `json:",omitempty"`
 	StoredWeightBytes                                        int64        `json:",omitempty"`
 	ModelOptNVFP4                                            bool         `json:",omitempty"`
-	SpeechGeneration, Transcription, Watermark               bool         `json:",omitempty"`
+	SpeechGeneration, Transcription, StreamingTranscription  bool         `json:",omitempty"`
 	SampleRate                                               int          `json:",omitempty"`
 	Embeddings, Reranking, Decisions, Audio                  bool         `json:",omitempty"`
 	Dimensions                                               int          `json:",omitempty"`
-	Tasks                                                    []string     `json:",omitempty"`
+	Tasks, Voices                                            []string     `json:",omitempty"`
 	ImageGeneration                                          bool         `json:",omitempty"`
 	Architecture                                             string
 	Image, Video                                             bool
@@ -232,10 +245,10 @@ func Inspect(dir string) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
-		return inspectJina(dir, c.Jina)
+	if c.encoder() {
+		return inspectEncoder(dir, c.Type)
 	}
-	if c.Type == chatterbox.Architecture || c.Type == whisper.Architecture {
+	if c.audio() {
 		return inspectAudio(dir, c.Type), nil
 	}
 	s, err := checkpoint.Open(dir)

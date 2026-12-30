@@ -122,7 +122,7 @@ func main() {
 		api = audioHandler(*name, e)
 	case e.Task() != "generate":
 		defer e.Close()
-		api = jinaHandler(*name, e)
+		api = encoderHandler(*name, e)
 	default:
 		defer e.Close()
 		api = handler(*name, &local.Completer{Model: *name, Engine: e, ModelSampling: *sampling})
@@ -144,6 +144,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Shutdown does not close upgraded WebSockets. Stop pending microphone
+	// reads before waiting for the model to release the transcription slot.
+	if e != nil && e.StreamsTranscription() {
+		srv.BaseContext = func(net.Listener) context.Context { return ctx }
+	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener) }()
 	log.Printf("serving %s on http://%s/v1 (%s)", *name, listener.Addr(), opts.Backend)

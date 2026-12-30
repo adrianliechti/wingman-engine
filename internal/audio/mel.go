@@ -106,7 +106,7 @@ var whisperBank = sync.OnceValue(func() []float32 { return Slaney(SampleRate, ff
 func Frames(samples int) int { return (samples + hop - 1) / hop }
 
 // LogMel computes Whisper's 128 log-mel features. Jina trims the padded
-// frames, Whisper retains them, and S3 reflects the actual clip.
+// frames and Whisper retains them.
 func LogMel(samples []float32, window, frames int) []float32 {
 	peak := float32(1)
 	for _, v := range samples {
@@ -136,4 +136,21 @@ func LogMel(samples []float32, window, frames int) []float32 {
 		features[i] = (max(maximum-8, v) + 4) / 4
 	}
 	return features
+}
+
+// StreamingMel takes continuous audio including the overlap on both sides
+// of a block of 10 ms frames. Voxtral uses a fixed log-power ceiling, so a
+// frame is independent of the loudest sample in the rest of the recording.
+func StreamingMel(samples []float32, n int) []float32 {
+	x := make([]float32, n*fftSize)
+	for i := range n {
+		copy(x[i*fftSize:][:fftSize], samples[i*hop:][:fftSize])
+	}
+	power := Power(x, WhisperDFT(), fftSize)
+	mel := make([]float32, n*MelBins)
+	dense.Multiply(mel, power, whisperBank(), n, MelBins, fftSize/2+1)
+	for i, v := range mel {
+		mel[i] = (max(-6.5, float32(math.Log10(max(1e-10, float64(v))))) + 4) / 4
+	}
+	return mel
 }

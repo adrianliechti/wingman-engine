@@ -3,28 +3,28 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"iter"
 
 	"github.com/adrianliechti/wingman-engine/internal/audio"
-	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
+	"github.com/adrianliechti/wingman-engine/internal/graph"
+	"github.com/adrianliechti/wingman-engine/internal/voxtral"
 	"github.com/adrianliechti/wingman-engine/internal/whisper"
+	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
 const (
-	SpeechSampleRate        = chatterbox.SampleRate
+	SpeechSampleRate        = voxtral.SampleRate
 	TranscriptionSampleRate = audio.SampleRate
 )
 
-type SpeechRequest = chatterbox.Request
-type TranscribeRequest = whisper.Request
-type Transcription = whisper.Result
-type TranscriptSegment = whisper.Segment
+type SpeechRequest = model.SpeechRequest
+type TranscribeRequest = model.TranscribeRequest
+type Transcription = model.Transcription
+type TranscriptSegment = model.TranscriptSegment
 
 // SpeechResult holds mono floating-point audio at SampleRate Hz.
-type SpeechResult struct {
-	Samples     []float32
-	SampleRate  int
-	Watermarked bool // Perth was applied to the output
-}
+type SpeechResult model.Synthesis
 
 // WAV returns a complete PCM16 WAV file.
 func (s SpeechResult) WAV() []byte { return audio.WAV(s.Samples, s.SampleRate) }
@@ -33,7 +33,7 @@ func (s SpeechResult) WAV() []byte { return audio.WAV(s.Samples, s.SampleRate) }
 func (s SpeechResult) PCM() []byte { return audio.PCM16(s.Samples) }
 
 // DecodeWAV mixes a PCM or floating-point WAV to mono and resamples it
-// for a speech reference or transcription. Limit is in output samples.
+// at the requested sample rate. Limit is in output samples.
 func DecodeWAV(data []byte, rate, limit int) ([]float32, error) {
 	return audio.DecodeWAV(data, rate, limit)
 }
@@ -42,16 +42,26 @@ func inspectAudio(dir, arch string) Report {
 	r := Report{Architecture: arch}
 	var base *audio.Base
 	switch arch {
-	case chatterbox.Architecture:
-		m, err := chatterbox.Open(dir)
+	case voxtral.TTS:
+		m, err := voxtral.OpenTTS(dir)
 		if err != nil {
 			r.Reason = err.Error()
 			return r
 		}
 		defer m.Close()
 		base = &m.Base
-		r.Watermark = m.HasWatermark()
-		r.SpeechGeneration, r.SampleRate, r.ContextLimit = true, SpeechSampleRate, chatterbox.MaxTextTokens
+		r.Voices = m.Voices
+		r.SpeechGeneration, r.SampleRate, r.ContextLimit = true, SpeechSampleRate, voxtral.SpeechContext
+	case voxtral.Realtime:
+		m, err := voxtral.OpenRealtime(dir)
+		if err != nil {
+			r.Reason = err.Error()
+			return r
+		}
+		defer m.Close()
+		base = &m.Base
+		r.Transcription, r.SampleRate, r.ContextLimit = true, TranscriptionSampleRate, m.Limit
+		r.StreamingTranscription = true
 	case whisper.Architecture:
 		m, err := whisper.Open(dir)
 		if err != nil {
@@ -78,54 +88,78 @@ func openAudio(dir string, c config, o Options) (*Engine, error) {
 		return nil, errors.New("speech models have fixed context and do not support speculative decoding")
 	}
 	e := &Engine{cfg: c, slot: make(chan struct{}, 1)}
-	if c.Type == whisper.Architecture {
+	var base *audio.Base
+	var bind func(voxtral.Bind) error
+	switch c.Type {
+	case voxtral.Realtime:
+		m, err := voxtral.OpenRealtime(dir)
+		if err != nil {
+			return nil, err
+		}
+		e.transcriber, base, bind = m, &m.Base, m.Bind
+	case voxtral.TTS:
+		m, err := voxtral.OpenTTS(dir)
+		if err != nil {
+			return nil, err
+		}
+		e.synthesizer, base, bind = m, &m.Base, m.Bind
+	case whisper.Architecture:
 		m, err := whisper.Open(dir)
 		if err != nil {
 			return nil, err
 		}
-		m.Device, err = newEncoderDevice(o.Backend, &m.Weights)
-		if err != nil {
-			m.Close()
-			return nil, err
-		}
-		e.transcriber = m
-		return e, nil
+		e.transcriber, base = m, &m.Base
+	default:
+		return nil, fmt.Errorf("unsupported audio model %q", c.Type)
 	}
-	m, err := chatterbox.Open(dir)
-	if err != nil {
-		return nil, err
-	}
-	m.Device, err = newEncoderDevice(o.Backend, &m.Weights)
-	if err != nil {
-		m.Close()
-		return nil, err
-	}
-	o.Context = m.Program.Config.MaxLen
-	if o.Backend == "" || o.Backend == "cpu" {
-		m.Decoder, err = newCPU(m.Program, o)
-	} else {
-		m.Decoder, err = newGPU(m.Program, o)
+
+	var err error
+	base.Device, err = newEncoderDevice(o.Backend, &base.Weights)
+	if err == nil && bind != nil {
+		err = bind(func(p *graph.Program) (graph.Executor, error) {
+			o.Context = p.Config.MaxLen
+			if o.Backend == "" || o.Backend == "cpu" {
+				return newCPU(p, o)
+			}
+			return newGPU(p, o)
+		})
 	}
 	if err != nil {
-		m.Close()
+		e.Close()
 		return nil, err
 	}
-	e.speech = m
 	return e, nil
 }
 
-// Synthesize speaks English text with the built-in voice or a 24 kHz
-// mono reference. Each request owns its output samples.
+// Synthesize speaks text with one of Voxtral's preset voices. Each
+// result owns its samples. Inspect lists the names in Report.Voices.
 func (e *Engine) Synthesize(ctx context.Context, req SpeechRequest) (SpeechResult, error) {
-	if err := e.acquire(ctx, "speech"); err != nil {
-		return SpeechResult{}, err
+	var out SpeechResult
+	for part, err := range e.SynthesizeStream(ctx, req) {
+		if err != nil {
+			return SpeechResult{}, err
+		}
+		out.SampleRate = part.SampleRate
+		out.Samples = append(out.Samples, part.Samples...)
 	}
-	defer e.release()
-	samples, err := e.speech.Generate(ctx, req)
-	if err != nil {
-		return SpeechResult{}, err
+	return out, nil
+}
+
+// SynthesizeStream yields consecutive mono 24 kHz audio chunks. Concatenate
+// samples or PCM bytes in order. Ending iteration stops generation.
+func (e *Engine) SynthesizeStream(ctx context.Context, req SpeechRequest) iter.Seq2[SpeechResult, error] {
+	return func(yield func(SpeechResult, error) bool) {
+		if err := e.acquire(ctx, "speech"); err != nil {
+			yield(SpeechResult{}, err)
+			return
+		}
+		defer e.release()
+		for part, err := range e.synthesizer.Synthesize(ctx, req) {
+			if !yield(SpeechResult(part), err) || err != nil {
+				return
+			}
+		}
 	}
-	return SpeechResult{Samples: samples, SampleRate: SpeechSampleRate, Watermarked: e.speech.HasWatermark()}, nil
 }
 
 // Transcribe recognizes speech in mono 16 kHz audio, optionally returning
@@ -136,4 +170,30 @@ func (e *Engine) Transcribe(ctx context.Context, req TranscribeRequest) (Transcr
 	}
 	defer e.release()
 	return e.transcriber.Transcribe(ctx, req)
+}
+
+// StreamsTranscription reports whether the active model accepts incremental audio.
+func (e *Engine) StreamsTranscription() bool {
+	_, ok := e.transcriber.(model.StreamingTranscriber)
+	return ok
+}
+
+// TranscribeStream emits incremental UTF-8 text from a streaming recognizer.
+// Supply mono 16 kHz PCM in any chunk size, or pass nil for chunks to
+// stream the recognition of req.Audio. The input iterator must respect
+// cancellation when waiting for audio. Use Transcribe for timestamps.
+func (e *Engine) TranscribeStream(ctx context.Context, req TranscribeRequest, chunks iter.Seq2[[]float32, error]) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		if err := e.acquire(ctx, "transcribe"); err != nil {
+			yield("", err)
+			return
+		}
+		defer e.release()
+		stream, ok := e.transcriber.(model.StreamingTranscriber)
+		if !ok {
+			yield("", fmt.Errorf("%w: model does not support streaming transcription", ErrInvalidRequest))
+			return
+		}
+		stream.TranscribeStream(ctx, req, chunks)(yield)
+	}
 }

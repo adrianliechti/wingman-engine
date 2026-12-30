@@ -92,18 +92,8 @@ template<bool Tree>
 static void wm_launch_attention_gqa(cudaStream_t stream,const wm_op &op,wm_params p,const wm_tree *tree) {
     float *out=(float *)op.out;
     const float *x=(const float *)op.x, *y=(const float *)op.y;
-    bool linear=!p.window && !p.slots && !p.kvBits && p.position+p.batch>2048;
     if (op.kind==ATTENTION_SCORE) {
-        uint keys=p.position+p.batch;
-        if (p.window && keys>p.window) keys=p.window;
-        uint tile=linear ? 256 : 512;
-        dim3 blocks((keys+tile-1)/tile,p.groups/4,p.batch);
-        if (linear) wm_attention_score_gqa<Tree,true><<<blocks,dim3(32,4),0,stream>>>(out,x,y,p,tree);
-        else wm_attention_score_gqa<Tree><<<blocks,dim3(32,4),0,stream>>>(out,x,y,p,tree);
-        return;
-    }
-    if (linear) {
-        wm_attention_mix_decode_gqa<Tree,true><<<dim3(p.groups/512,p.batch),dim3(32,8),0,stream>>>(out,x,y,p,tree);
+        wm_launch_gqa_score<Tree>(stream,out,x,y,p,tree);
         return;
     }
     // Keep the original short-prefix reduction for FP4 prefill.
@@ -112,8 +102,14 @@ static void wm_launch_attention_gqa(cudaStream_t stream,const wm_op &op,wm_param
     if (start) wm_attention_mix<<<dim3(p.groups,start),32,0,stream>>>(out,x,y,(const uint *)op.weight,p,nullptr);
     if (start<p.batch) {
         p.position+=start;
-        dim3 blocks(p.groups/512,p.batch-start);
-        wm_attention_mix_decode_gqa<Tree><<<blocks,dim3(32,8),0,stream>>>(out+start*p.outStep,x+start*p.xStep,y,p,tree);
+        out+=start*p.outStep;
+        x+=start*p.xStep;
+        if (p.batch==1)
+            wm_attention_mix_decode_gqa<Tree,1><<<dim3(p.groups/128,2),dim3(32,8),0,stream>>>(out,x,y,p,tree);
+        else {
+            dim3 blocks(p.groups/256,2,p.batch-start);
+            wm_attention_mix_decode_gqa<Tree><<<blocks,dim3(32,8),0,stream>>>(out,x,y,p,tree);
+        }
     }
 }
 
@@ -279,7 +275,21 @@ static Launch wm_launch_attention_mix(cudaStream_t stream,const wm_op &op,wm_par
 static Launch wm_launch_attention(Device *d,const wm_op *ops,int j,int count,wm_params p,const wm_tree *tree) {
     const wm_op &op=ops[j];
     cudaStream_t stream=d->stream;
-    if (!d->attention || p.bidirectional) return {};
+    if (!d->attention) return {};
+    if (p.bidirectional) {
+        // Only the masked DFlash assistant has this shared sliding window.
+        if (tree || p.first || p.indexed || !p.window || p.kvBits || p.width!=128 ||
+            p.headsPerKV!=4 || p.yStep || p.decode) return {};
+        auto out=(float *)op.out;
+        auto x=(const float *)op.x, y=(const float *)op.y;
+        if (op.kind==ATTENTION_SCORE && p.groups%4==0 && p.stride==p.groups/4*128)
+            wm_launch_gqa_score<false>(stream,out,x,y,p,nullptr);
+        else if (op.kind==ATTENTION_MIX && p.groups%512==0 && p.stride==p.groups/4) {
+            dim3 blocks(p.groups/512,4,p.batch);
+            wm_attention_mix_dflash<<<blocks,dim3(32,32),0,stream>>>(out,x,y,p);
+        } else return {};
+        return {1};
+    }
     if (op.kind==ATTENTION_SCORE) {
         if (p.verify && p.position>=64 && !p.indexed && p.width==128 && p.headsPerKV==16 &&
             (p.position+p.batch<=2048 || (p.window && p.window<=2048)) && wm_attention_triplet(ops,j,count,p))

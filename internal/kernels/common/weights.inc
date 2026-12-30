@@ -4,6 +4,23 @@ WM_INLINE float wm_mx(uint code, float scale) {
     float f=mag<4 ? float(mag)*0.5f : float(2+(mag&1u))*float(1u<<((mag-4)/2));
     return (code&8u ? -f : f)*scale;
 }
+#if defined(__CUDACC__)
+#ifdef WM_SM12_FP4
+#include <cuda_fp4.h>
+#endif
+// E2M1 values are exact in half. Apply the block scale in FP32, just
+// as in the scalar path, before rounding or accumulating either value.
+__device__ __forceinline__ float2 wm_mx_pair(uint codes,float scale) {
+#ifdef WM_SM12_FP4
+    __half2 pair=__nv_cvt_fp4x2_to_halfraw2((unsigned char)codes,__NV_E2M1);
+    float2 f=__half22float2(pair);
+    return make_float2(f.x*scale,f.y*scale);
+#else
+    return make_float2(wm_mx(codes,scale),wm_mx(codes>>4,scale));
+#endif
+}
+#endif
+
 WM_INLINE float wm_e4m3(uint v) {
     return v<8 ? float(v)*(1.0f/512) : wm_float((v<<20)+(120u<<23));
 }
@@ -58,6 +75,18 @@ inline float4 wm_e2m1x4(uint word, float scale) {
     ushort4 u=ushort4(ushort(word))>>ushort4(0,4,8,12), m=u&7u;
     ushort4 b=select((m&1u)*ushort(14u<<10),(m<<9)+ushort(14u<<10),m>=2u);
     return float4(as_type<half4>(b^((u&8u)<<12)))*scale;
+}
+
+// Short dense projections reuse this 64-byte table across the whole
+// SIMD group. Keep the signed zero and apply the block scale in FP32.
+constant float wm_e2m1_values[16]={
+    0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f,
+    -0.f,-.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f
+};
+
+inline float4 wm_e2m1_lookup(uint word) {
+    return float4(wm_e2m1_values[word&15u],wm_e2m1_values[(word>>4)&15u],
+                  wm_e2m1_values[(word>>8)&15u],wm_e2m1_values[(word>>12)&15u]);
 }
 
 // Expand four adjacent BF16 weights without converting through FP16.

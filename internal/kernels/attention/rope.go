@@ -42,3 +42,19 @@ func RoPEBatch(q, k []float32, heads, kvHeads, d, pos int, theta float64) {
 		}
 	})
 }
+
+// Rotate applies RoPE to raw multi-head projections. Mistral's original
+// checkpoints pair adjacent channels, Transformers pairs split halves.
+func Rotate(row []float32, dim, pos int, theta float64, adjacent bool) {
+	for j := range dim / 2 {
+		s, c := math.Sincos(float64(pos) * math.Pow(theta, -2*float64(j)/float64(dim)))
+		sn, cs := float32(s), float32(c)
+		a, b := j, j+dim/2
+		if adjacent {
+			a, b = j*2, j*2+1
+		}
+		for ; a < len(row); a, b = a+dim, b+dim {
+			row[a], row[b] = row[a]*cs-row[b]*sn, row[a]*sn+row[b]*cs
+		}
+	}
+}

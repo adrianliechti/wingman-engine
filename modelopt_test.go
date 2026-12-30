@@ -393,6 +393,64 @@ func TestModelOptScales(t *testing.T) {
 	}
 }
 
+func TestModelOptKVScheme(t *testing.T) {
+	for _, kind := range []string{"dense", "moe", "qwen"} {
+		t.Run(kind, func(t *testing.T) {
+			dir, _ := modelOptPair(t, kind)
+			path := filepath.Join(dir, "config.json")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			recipe := cfg["quantization_config"].(map[string]any)
+			var want []float32
+			for _, tc := range []struct {
+				scheme any
+				valid  bool
+			}{
+				{nil, true}, {"NVFP4", true},
+				{map[string]any{"type": "float", "num_bits": 8, "dynamic": false}, true},
+				{"", false}, {"INT4", false}, {4, false}, {map[string]any{}, false},
+				{map[string]any{"type": "float", "num_bits": 8, "dynamic": true}, false},
+			} {
+				recipe["kv_cache_scheme"] = tc.scheme
+				data, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				e, err := Open(dir, Options{Bits: 4})
+				if !tc.valid {
+					if err == nil {
+						e.Close()
+						t.Errorf("accepted KV scheme %v", tc.scheme)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("scheme %v: %v", tc.scheme, err)
+				}
+				logits, err := e.fullLogits(context.Background(), []int{1, 12, 23}, 0)
+				got := slices.Clone(logits)
+				e.Close()
+				if err != nil || len(got) == 0 {
+					t.Fatalf("scheme %v: no logits: %v", tc.scheme, err)
+				}
+				if want != nil && !slices.Equal(got, want) {
+					t.Errorf("KV metadata %v changed CPU logits", tc.scheme)
+				}
+				want = got
+			}
+		})
+	}
+}
+
 func TestModelOptValidation(t *testing.T) {
 	dir, _ := modelOptPair(t, "qwen")
 	for _, opt := range []Options{{Bits: 8}, {ExpertBits: 4}, {ExpertGroupSize: 64}} {

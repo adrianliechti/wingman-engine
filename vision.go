@@ -13,6 +13,13 @@ import (
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
+// A generative model may have a visual encoder for its media positions.
+type visionEncoder interface {
+	Video() bool
+	Frame(a, b image.Image, video bool) (vision.Frame, error)
+	EncodeWithDevice(context.Context, []vision.Frame, vision.Device) ([][]float32, error)
+}
+
 type mediaSpan struct {
 	vision.Frame
 	start, stride int
@@ -51,7 +58,7 @@ func (e *Engine) expandMedia(template []int, parts []Part, m *mediaPrompt) ([]in
 	var ids []int
 	var err error
 	marker := func(name string) int {
-		id, ok := e.tok.Added[name]
+		id, ok := e.tok.SpecialToken(name)
 		if !ok && err == nil {
 			err = fmt.Errorf("missing vision marker %s", name)
 		}

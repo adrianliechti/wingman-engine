@@ -12,11 +12,9 @@
 #include "activation/silu.inc"
 #include "activation/head_gate.inc"
 #include "activation/sqrelu.inc"
-#include "activation/snake.inc"
 
 #include "projection/dense.inc"
 #include "projection/pack.inc"
-#include "projection/slice_bias.inc"
 
 #include "attention/score.inc"
 #include "attention/softmax.inc"
@@ -25,7 +23,6 @@
 #include "attention/rotate.inc"
 #include "attention/causal.inc"
 #include "attention/grouped.inc"
-#include "attention/relative.inc"
 #include "attention/rope.inc"
 #include "attention/pool.inc"
 #include "attention/index.inc"
@@ -34,7 +31,6 @@
 #include "attention/inkling.inc"
 
 #include "convolution/patch.inc"
-#include "convolution/temporal.inc"
 #include "convolution/causal.inc"
 #include "convolution/inkling.inc"
 

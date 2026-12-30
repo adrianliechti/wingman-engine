@@ -4,15 +4,17 @@ import (
 	"math"
 	"slices"
 	"testing"
+
+	"github.com/adrianliechti/wingman-engine/internal/dense"
 )
 
-func TestNormalize1D(t *testing.T) {
+func TestCausalWeights(t *testing.T) {
 	const in, out, n = 2, 3, 13
 	x := make([]float32, n*in)
 	for i := range x {
 		x[i] = float32(i%5-2) / 3
 	}
-	for _, tc := range []struct{ size, stride, dilation int }{{3, 1, 1}, {7, 1, 5}, {16, 8, 1}, {11, 5, 1}, {7, 3, 1}} {
+	for _, tc := range []struct{ size, stride int }{{3, 1}, {7, 1}, {4, 2}} {
 		size, stride := tc.size, tc.stride
 		rows, cols := out, in
 		if stride > 1 {
@@ -26,11 +28,12 @@ func TestNormalize1D(t *testing.T) {
 		for i := range gain {
 			gain[i] = float32(i+1) * .2
 		}
-		weights, taps := Normalize1D(w, gain, in, out, size, stride)
+		weights := CausalWeights(w, gain, in, out, size, stride)
+		taps := size / stride
 		got, want := make([]float32, n*stride*out), make([]float32, n*stride*out)
-		for i := 0; i < n; i += 4 {
-			block := min(4, n-i)
-			Dilated1D(got[i*stride*out:][:block*stride*out], make([]float32, block*taps*in), x, weights, in, stride*out, taps, tc.dilation, i)
+		padded := append(make([]float32, (taps-1)*in), x...)
+		for i := range n {
+			dense.Multiply(got[i*stride*out:], padded[i*in:], weights, 1, stride*out, in*taps)
 		}
 		// Direct scatter from each input frame in the checkpoint's layout.
 		for r, g := range gain {
@@ -43,10 +46,10 @@ func TestNormalize1D(t *testing.T) {
 				for i := range n {
 					for k := range size {
 						src, dst := c, r
-						t := i + (size/2-k)*tc.dilation
+						t := i + size - 1 - k
 						if stride > 1 {
 							src, dst = r, c
-							t = i*stride + k - (size-stride)/2
+							t = i*stride + k
 						}
 						if t >= 0 && t < n*stride {
 							want[t*out+dst] += x[i*in+src] * filter[c*size+k] * g / float32(math.Sqrt(norm))
@@ -69,10 +72,5 @@ func TestDilatedWindows(t *testing.T) {
 	Windows(got, x, 2, 3, 2, 2, -2)
 	if want := []float32{0, 1, 3, 0, 11, 13, 1, 3, 5, 11, 13, 15, 3, 5, 0, 13, 15, 0}; !slices.Equal(got, want) {
 		t.Fatal(got)
-	}
-	y := make([]float32, len(x))
-	AddDepthwise(y, x, []float32{1, 0, -1, 0, 2, 0}, 2, 3)
-	if want := []float32{-2, 22, -2, 24, -2, 26, -2, 28, 4, 30}; !slices.Equal(y, want) {
-		t.Fatal(y)
 	}
 }

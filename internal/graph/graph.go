@@ -1,4 +1,4 @@
-// Package graph defines the decoder operations shared by the CPU and GPU runners.
+// Package graph defines the operations shared by the CPU and GPU runners.
 package graph
 
 import "github.com/adrianliechti/wingman-engine/internal/checkpoint"
@@ -65,6 +65,8 @@ type Program struct {
 	Window, Slots       int
 	VisionAttention     bool // local attention can see all patches in the current image
 	Output              int  // first operation needed only for the last token
+	DensePrompt         bool // CPU can batch independent dense layers and attention
+	AllRows             bool // return one output row per input token
 }
 type Packed interface {
 	Format() string
@@ -79,7 +81,8 @@ type Buffer struct {
 	Tensor               checkpoint.Tensor
 	Packed               Packed
 	Vector, Keep, Expert bool
-	CalibrationBits      int // offline precision trial, never populates the disk cache
+	Mutable              bool // request-specific normalization gain
+	CalibrationBits      int  // offline precision trial, never populates the disk cache
 }
 type Step struct {
 	Kind                       string
@@ -92,7 +95,7 @@ type Step struct {
 	Iteration                  int     // one-based, sequential proposal within a masked block
 	Indirect                   bool    // W lists the absolute key positions for this attention row
 	Theta                      float64 // optional rotary base for this layer
-	GELU                       bool    // GELU expert activation, or tanh approximation for a gelu step
+	GELU                       bool    // GELU expert activation
 	QueryScale                 float32
 	Epsilon                    float32
 }
@@ -116,6 +119,14 @@ const (
 	RMSPlain
 )
 
+// Additional rope4 layouts for pre-norm attention without Q/K normalization.
+// Keep in sync with kernels/attention/rope.inc.
+const (
+	RopeSplit = 9 + iota
+	RopeAdjacent
+	StoreValue
+)
+
 // Only activations have one row per token. KV slots are addressed by
 // absolute position. Convolution, delta and pooling keep one history each.
 func (p *Program) Pitches() map[*Buffer]int {
@@ -132,7 +143,7 @@ func (p *Program) Pitches() map[*Buffer]int {
 	for _, steps := range ops {
 		for _, op := range steps {
 			switch op.Kind {
-			case "project", "slice_bias", "rope4", "pack_kv", "tap", "m_norm", "ik_clip":
+			case "project", "rope4", "pack_kv", "tap", "m_norm", "ik_clip":
 				if op.Stride != 0 {
 					step[op.Dst] = 0
 				}
@@ -143,7 +154,9 @@ func (p *Program) Pitches() map[*Buffer]int {
 			}
 		}
 	}
-	step[p.Steps[len(p.Steps)-1].Dst] = 0
+	if !p.AllRows {
+		step[p.Steps[len(p.Steps)-1].Dst] = 0
+	}
 	return step
 }
 

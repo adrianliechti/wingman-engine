@@ -1,8 +1,8 @@
-// Compute four rows per SIMD group. Rows can be consecutive (dense),
+// Compute up to four rows per SIMD group. Rows can be consecutive (dense),
 // a pair of gate/up projections, or the four streams of a mixer.
 // For a group with scale s and bias b the dot is s*dot(q,x)+b*sum(x).
 // Divide x by the nibble place values once and use masked nibbles directly.
-template<uint Tokens>
+template<uint Tokens, uint Rows=4>
 inline void wm_affine_tile(device const uint *w, device const float *x,
                            uint4 rows, constant wm_params &p, uint lane,
                            thread float4 (&sums)[Tokens]) {
@@ -22,7 +22,7 @@ inline void wm_affine_tile(device const uint *w, device const float *x,
             b[t]*=shift;
         }
         #pragma unroll
-        for (uint j=0;j<4;j++) {
+        for (uint j=0;j<Rows;j++) {
             uint index=start[j]+i;
             uint word=w[index];
             wm_affine params=wm_affine4(w,index,p);
@@ -48,21 +48,26 @@ inline float4 wm_sum4(float4 values) {
 }
 
 // One NVFP4 scale covers two consecutive words. Reuse the same input
-// vector across four output rows and apply the tensor scale once.
+// vector across output rows and apply the tensor scale once.
+template<uint Rows>
 inline float4 wm_nv_rows(device const uint *w, device const float *x,
                          uint first, constant wm_params &p, uint lane) {
+    // Match the FP32 sum produced by the bit decoder on Apple silicon.
+    // Accumulate the low halves of both words before their high halves.
+    #pragma clang fp reassociate(off)
     device const float4 *v=reinterpret_cast<device const float4 *>(x);
     device const uchar *scales=reinterpret_cast<device const uchar *>(w+p.elements/8);
     float4 sums=0.0f;
+    #pragma unroll (4/Rows)
     for (uint i=lane;i<p.width/16;i+=32) {
         float4 a=v[4*i], b=v[4*i+1], c=v[4*i+2], d=v[4*i+3];
         #pragma unroll
-        for (uint j=0;j<4;j++) {
+        for (uint j=0;j<Rows;j++) {
             uint idx=(first+j)*(p.width/16)+i;
             uint2 word=reinterpret_cast<device const uint2 *>(w)[idx];
-            float lo=dot(a,wm_e2m1x4(word.x,1.0f))+dot(b,wm_e2m1x4(word.x>>16,1.0f));
-            float hi=dot(c,wm_e2m1x4(word.y,1.0f))+dot(d,wm_e2m1x4(word.y>>16,1.0f));
-            sums[j]+=wm_e4m3(scales[idx])*(lo+hi);
+            float q=dot(a,wm_e2m1_lookup(word.x))+dot(c,wm_e2m1_lookup(word.y))
+                   +dot(b,wm_e2m1_lookup(word.x>>16))+dot(d,wm_e2m1_lookup(word.y>>16));
+            sums[j]+=wm_e4m3(scales[idx])*q;
         }
     }
     return wm_sum4(sums)*wm_float(w[p.elements/8+p.elements/64]);
@@ -73,12 +78,30 @@ kernel void wm_projection_dense_4(
     device const uint *w [[buffer(3)]], constant wm_params &p [[buffer(4)]],
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     uint t=p.first+group.y, r=group.x*4;
-    float4 y=p.format==WM_NVFP4 ? wm_nv_rows(w,x+t*p.xStep,r,p,lane)
+    float4 y=p.format==WM_NVFP4 ? wm_nv_rows<4>(w,x+t*p.xStep,r,p,lane)
                                 : wm_sum4(wm_affine_rows(w,x+t*p.xStep,r+uint4(0,1,2,3),p,lane));
     if (!lane) {
         uint dst=t*p.outStep+wm_slot(p.position+t,p)*p.stride+r;
         *reinterpret_cast<device float4 *>(out+dst)=y;
     }
+}
+
+// A Muse key or value projection has only 256 rows. Give each row
+// its own SIMD group to keep more cores busy during single-token decode.
+kernel void wm_projection_dense_narrow(
+    device float *out [[buffer(0)]], device const float *x [[buffer(1)]],
+    device const uint *w [[buffer(3)]], constant wm_params &p [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    x+=p.first*p.xStep;
+    float y;
+    if (p.format==WM_NVFP4) {
+        y=wm_nv_rows<1>(w,x,r,p,lane).x;
+    } else {
+        float4 sums[1]={};
+        wm_affine_tile<1,1>(w,x,uint4(r),p,lane,sums);
+        y=simd_sum(sums[0].x);
+    }
+    if (!lane) out[p.first*p.outStep+wm_slot(p.position+p.first,p)*p.stride+r]=y;
 }
 
 // Reuse each packed weight across the anchor and all proposed tokens.

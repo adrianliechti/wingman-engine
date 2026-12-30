@@ -3,7 +3,19 @@ package graph
 import (
 	"context"
 	"io"
+
+	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 )
+
+// EncoderDevice provides the shared CPU and GPU operations for speech
+// and embedding models. Each request borrows the device exclusively.
+type EncoderDevice interface {
+	SetContext(context.Context)
+	Project(dst, x []float32, w checkpoint.Visual, in, out int) error
+	LoRA(dst, x []float32, w checkpoint.Visual, a checkpoint.Adapter, in, out int) error
+	GroupedAttention(q, k, v []float32, heads, kvHeads, d, window int, scale float32, causal bool) error
+	Close()
+}
 
 // Session owns one decoder's history and checkpoints. The executor closes
 // its bound session. The caller closes any sessions it keeps unbound.
@@ -31,6 +43,11 @@ type PrefixExecutor interface {
 	Prefill(ctx context.Context, ids []int, pos, tail int) error
 }
 
+// VectorSetter installs a per-request gain without reloading model weights.
+type VectorSetter interface {
+	SetVector(*Buffer, []float32) error
+}
+
 // Executor shares a program, weights and workspace across sessions. Only
 // one session can be bound at a time, including during speculative decoding.
 type Executor interface {
@@ -42,6 +59,7 @@ type Executor interface {
 	CopyPrefix(ctx context.Context, src PrefixSource) (int64, error)
 
 	// Forward overwrites the cache from pos and returns the last token's raw projection.
+	// AllRows programs instead return every output row in input order.
 	Forward(ctx context.Context, ids []int, pos int) ([]float32, error)
 	Checkpoint(save bool) error
 	WindowCheckpoint(save bool) bool

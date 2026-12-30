@@ -132,7 +132,8 @@ func TestQwenToolMarkersInText(t *testing.T) {
 	}
 	// One example in the initial instructions and one real call.
 	for tag, want := range map[string]int{"<tool_call>": 2, "</tool_call>": 2, "<tool_response>": 0} {
-		if got := n[e.tok.Added[tag]]; got != want {
+		id, _ := e.tok.SpecialToken(tag)
+		if got := n[id]; got != want {
 			t.Errorf("got %d control tokens for %s, want %d", got, tag, want)
 		}
 	}

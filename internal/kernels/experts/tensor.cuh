@@ -23,13 +23,7 @@ __device__ __forceinline__ uint2 wm_pair_bf(uint pair,float scale,float bias) {
 }
 
 __device__ __forceinline__ uint wm_mx_pair_bf(uint codes,float scale) {
-#ifdef WM_SM12_FP4
-    __half2 pair=__nv_cvt_fp4x2_to_halfraw2((unsigned char)codes,__NV_E2M1);
-    float2 f=__half22float2(pair);
-    __nv_bfloat162 v=__floats2bfloat162_rn(f.x*scale,f.y*scale);
-#else
-    __nv_bfloat162 v=__floats2bfloat162_rn(wm_mx(codes,scale),wm_mx(codes>>4,scale));
-#endif
+    __nv_bfloat162 v=__float22bfloat162_rn(wm_mx_pair(codes,scale));
     uint bits;
     memcpy(&bits,&v,sizeof(uint));
     return bits;

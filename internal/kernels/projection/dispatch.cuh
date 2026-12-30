@@ -165,9 +165,13 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
     if (d->museFP4(p) && p.calibrated && p.format==WM_NVFP4 && !p.stride && p.groups%64==0 && p.width%64==0)
         return {1,wm_launch_projection_muse_fp4(d,op,p)};
 #endif
-    // Independent sessions must keep the same reduction as single-token
-    // decode even when eight requests are ready in the same turn.
-    bool decode=p.batch<8 || op.decodeRows;
+    // Seven DFlash proposals plus the anchor fill one decode tile.
+    // Only the assistant graph ends in edge scores. An eight-token
+    // target prompt must keep its usual prefill reduction.
+    bool masked=p.batch==8 && (p.format==WM_FRACTIONAL || p.format==WM_NVFP4) &&
+                p.xStep%4==0 && ops[count-1].kind==DRAFT_DFLASH_EDGES;
+    // Independent sessions also keep the single-token reduction.
+    bool decode=p.batch<8 || op.decodeRows || masked;
     if (!decode && p.groups%64==0 && p.width%32==0) {
         if (p.format==0 || p.format==2) {
             wm_projection_dense_mm<<<dim3(p.groups/64,(p.batch+31)/32),128,0,stream>>>(
@@ -179,8 +183,10 @@ static Launch wm_launch_projection(Device *d,const wm_op *ops,int count,wm_param
     }
     // The shared BF16 tile launches one block per four output channels.
     // For narrow projections keep the token dimension in the grid so
-    // three to eight rows can fill the device. Preserve the paired path.
-    bool wideRows=op.decodeRows>2 && p.batch<=8 && !p.stride && p.groups>512;
+    // three to eight rows can fill the device. Voxtral projects four
+    // audio frames or six acoustic rows together in ordinary decoding.
+    bool wideRows=(op.decodeRows>2 || (!p.first && !p.verify && (p.batch==4 || p.batch==6))) &&
+                  p.batch<=8 && !p.stride && p.groups>512;
     if (p.format==1 && p.batch>=256 && p.width==2048 && !p.first && !p.stride && !p.verify &&
         (p.groups==32 || p.groups==1)) {
         dim3 blocks(p.groups==32 ? 4 : 1,(p.batch+7)/8);

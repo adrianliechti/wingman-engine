@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
@@ -79,7 +80,7 @@ type Model struct {
 	Limit, Hidden, Shards, Tensors int
 	SourceBytes                    int64
 	Tasks                          []string
-	Device                         Device
+	Device                         graph.EncoderDevice
 
 	cfg       config
 	tok       *tokenizer.BPE
@@ -319,4 +320,12 @@ func (m *Model) LoadTokenizer(dir string) error {
 		return err
 	}
 	return m.checkTokens()
+}
+
+// Close releases the encoder device and its host-side caches.
+func (m *Model) Close() {
+	if m.Device != nil {
+		m.Device.Close()
+	}
+	*m = Model{}
 }

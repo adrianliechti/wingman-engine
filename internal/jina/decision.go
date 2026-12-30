@@ -2,6 +2,7 @@ package jina
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
@@ -14,77 +15,10 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
+	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
 const MarkerCount = choices + levels + 2
-
-// DecisionRequest asks independent questions about one text or JSON state.
-type DecisionRequest struct {
-	State     any                         `json:"state"`
-	Questions map[string]DecisionQuestion `json:"questions"`
-}
-
-// Criteria is an object of keyed choices, an ordered array of score
-// levels, or optional definitions of "true" and "false" for noul.
-type DecisionQuestion struct {
-	Type         string `json:"type"`
-	Instructions any    `json:"instructions,omitempty"`
-	Criteria     any    `json:"criteria,omitempty"`
-}
-
-// Keep the input key order. The order determines which trained marker
-// represents each option and can affect the probabilities.
-func (r *DecisionRequest) UnmarshalJSON(data []byte) error {
-	var wire struct {
-		State     json.RawMessage             `json:"state"`
-		Questions map[string]DecisionQuestion `json:"questions"`
-		Assets    json.RawMessage             `json:"assets"`
-	}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	if wire.State == nil {
-		return fmt.Errorf("decision request needs state")
-	}
-	if len(wire.Assets) > 0 {
-		var assets []any
-		if err := json.Unmarshal(wire.Assets, &assets); err != nil || len(assets) > 0 {
-			return fmt.Errorf("Jina Decision accepts text or JSON state without assets")
-		}
-	}
-	r.State, r.Questions = wire.State, wire.Questions
-	return nil
-}
-
-func (q *DecisionQuestion) UnmarshalJSON(data []byte) error {
-	var wire struct {
-		Type         string          `json:"type"`
-		Instructions json.RawMessage `json:"instructions"`
-		Criteria     json.RawMessage `json:"criteria"`
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&wire); err != nil {
-		return err
-	}
-	q.Type, q.Instructions, q.Criteria = wire.Type, wire.Instructions, wire.Criteria
-	return nil
-}
-
-type DecisionAnswer struct {
-	Type          string                     `json:"type"`
-	Noul          *float64                   `json:"noul,omitempty"`
-	Choice        string                     `json:"choice,omitempty"`
-	Score         *float64                   `json:"score,omitempty"`
-	Confidence    *float64                   `json:"confidence,omitempty"`
-	Probabilities map[string]float64         `json:"probabilities,omitempty"`
-	Legend        map[string]json.RawMessage `json:"legend,omitempty"`
-}
-
-type DecisionResult struct {
-	Answers     map[string]DecisionAnswer `json:"answers"`
-	InputTokens int                       `json:"input_tokens"`
-}
 
 type Temperatures map[string]float64
 
@@ -243,7 +177,7 @@ func (q *Question) optionsFrom(criteria json.RawMessage) error {
 	return nil
 }
 
-func (q *Question) prompt(state string, in DecisionQuestion) (string, error) {
+func (q *Question) prompt(state string, in model.DecisionQuestion) (string, error) {
 	instructions, err := compact(in.Instructions)
 	if err != nil {
 		return "", err
@@ -289,9 +223,47 @@ func (q *Question) prompt(state string, in DecisionQuestion) (string, error) {
 	return b.String(), nil
 }
 
-// Prepare yields one question at a time so that a long shared state
+// Decider owns the Jina prompt and scoring rules. The engine supplies a
+// forward pass that reuses the shared prefix of consecutive questions.
+type Decider struct {
+	tok          *tokenizer.BPE
+	limit        int
+	temperatures Temperatures
+	forward      func(context.Context, []int) ([]float32, error)
+}
+
+func NewDecider(tok *tokenizer.BPE, limit int, temperatures Temperatures, forward func(context.Context, []int) ([]float32, error)) *Decider {
+	return &Decider{tok: tok, limit: limit, temperatures: temperatures, forward: forward}
+}
+
+func (d *Decider) Close() { *d = Decider{} }
+
+func (d *Decider) Decide(ctx context.Context, req model.DecisionRequest) (model.DecisionResult, error) {
+	result := model.DecisionResult{Answers: make(map[string]model.DecisionAnswer)}
+	for q, err := range d.prepare(req) {
+		if err != nil {
+			return model.DecisionResult{}, fmt.Errorf("%w: %v", model.ErrInvalidRequest, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return model.DecisionResult{}, err
+		}
+		logits, err := d.forward(ctx, q.IDs)
+		if err != nil {
+			return model.DecisionResult{}, err
+		}
+		answer, err := q.Answer(logits, d.temperatures)
+		if err != nil {
+			return model.DecisionResult{}, err
+		}
+		result.Answers[q.Name] = answer
+		result.InputTokens += len(q.IDs)
+	}
+	return result, nil
+}
+
+// prepare yields one question at a time so that a long shared state
 // occupies only one token buffer, independent of the number of questions.
-func Prepare(tok *tokenizer.BPE, req DecisionRequest, limit int) iter.Seq2[Question, error] {
+func (d *Decider) prepare(req model.DecisionRequest) iter.Seq2[Question, error] {
 	return func(yield func(Question, error) bool) {
 		if len(req.Questions) == 0 || req.State == nil {
 			yield(Question{}, fmt.Errorf("provide state and at least one question"))
@@ -311,9 +283,9 @@ func Prepare(tok *tokenizer.BPE, req DecisionRequest, limit int) iter.Seq2[Quest
 				yield(Question{}, fmt.Errorf("question %q: %w", name, err))
 				return
 			}
-			q.IDs = formatted(tok, s)
-			if len(q.IDs) > limit {
-				yield(Question{}, fmt.Errorf("question %q has %d tokens, context limit is %d", name, len(q.IDs), limit))
+			q.IDs = formatted(d.tok, s)
+			if len(q.IDs) > d.limit {
+				yield(Question{}, fmt.Errorf("question %q has %d tokens, context limit is %d", name, len(q.IDs), d.limit))
 				return
 			}
 			if !yield(q, nil) {
@@ -325,8 +297,8 @@ func Prepare(tok *tokenizer.BPE, req DecisionRequest, limit int) iter.Seq2[Quest
 
 // The marker head is linear. Apply temperature once to the requested
 // options, without the language model's vocabulary soft cap.
-func (q Question) Answer(logits []float32, t Temperatures) (DecisionAnswer, error) {
-	a := DecisionAnswer{Type: q.kind}
+func (q Question) Answer(logits []float32, t Temperatures) (model.DecisionAnswer, error) {
+	a := model.DecisionAnswer{Type: q.kind}
 	if len(logits) != MarkerCount {
 		return a, fmt.Errorf("expected %d decision logits", MarkerCount)
 	}

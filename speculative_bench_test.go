@@ -57,24 +57,35 @@ func generationOptions(t *testing.T, opt Options) Options {
 
 // Match timeInterval's fixed number of decode steps. Ignore EOS in the
 // inputs to those steps and report the unmasked prediction after the last.
-func timeDraftDecode(t *testing.T, e *Engine, prompt []int, logits []float32, steps int) (float64, int) {
+func timeDraftDecode(t *testing.T, e *Engine, prompt []int, logits []float32, steps int, generated []int) (float64, int, []float32) {
 	t.Helper()
 	ctx := context.Background()
 	e.prefix = append(e.prefix[:0], prompt...)
 	left := steps
 	var stats Speculation
+	var final []float32
 	draw := func(row []float32) int {
 		left--
 		if left > 0 {
 			row[e.cfg.EOS] = float32(math.Inf(-1))
+		} else {
+			final = row
 		}
-		return e.draw(row, 0, nil)
+		id := e.draw(row, 0, nil)
+		if generated != nil && left > 0 {
+			// Only the verified path reaches draw, including corrections.
+			generated[steps-left] = id
+		}
+		return id
 	}
 	start := time.Now()
 	logits[e.cfg.EOS] = float32(math.Inf(-1))
 	id := sample(logits, 0, nil)
 	if id < 0 {
 		t.Fatal("invalid first token")
+	}
+	if generated != nil {
+		generated[0] = id
 	}
 	for left > 1 {
 		group, err := e.speculate(ctx, id, left, draw, &stats)
@@ -94,7 +105,7 @@ func timeDraftDecode(t *testing.T, e *Engine, prompt []int, logits []float32, st
 	if id < 0 || left != 0 || stats.Verifications == 0 {
 		t.Fatalf("invalid decode probe, %d remaining, last token %d, stats %+v", left, id, stats)
 	}
-	return float64(steps) / elapsed.Seconds(), id
+	return float64(steps) / elapsed.Seconds(), id, final
 }
 
 // TestSpeculativeThroughput times user-visible greedy chat, including

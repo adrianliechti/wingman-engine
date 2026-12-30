@@ -288,6 +288,54 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
                 exit(1);
             }
         }
+        if (window) {
+            // Voxtral Realtime has several distinct KV heads. Cross the
+            // end of its causal ring with single and batched queries.
+            wm_op causal[]={ops[0],ops[1],ops[2]};
+            for (int j=0;j<3;j++) causal[j].params.verify=0;
+            for (int j=0;j<=2;j+=2) {
+                causal[j].params.headsPerKV=4;
+                causal[j].params.stride=hidden/4;
+                causal[j].y=buffer(m,cacheRows*hidden/4,true);
+            }
+            unsigned flags=m->flags;
+            for (unsigned batch=1;batch<=8;batch*=2) {
+                size_t size=batch*hidden*sizeof(float);
+                m->flags=flags & ~WM_ATTN;
+                if (wm_run(m,causal,3,ids,batch,3*slots-2,ref,size,error)) exit(1);
+                m->flags=flags;
+                memset(output.contents,0,size);
+                if (wm_run(m,causal,3,ids,batch,3*slots-2,NULL,0,error)) exit(1);
+                float *got=output.contents;
+                for (unsigned i=0;i<batch*hidden;i++) {
+                    if (!(fabsf(got[i]-ref[i])<1e-6f)) {
+                        fprintf(stderr,"Voxtral attention differs (batch %u, index %u)\n",batch,i);
+                        exit(1);
+                    }
+                }
+            }
+            // A single KV head serves all four masked DFlash queries.
+            // A divisor of eight forces the generic score and grouped mix.
+            wm_op mask[]={ops[0],ops[1],ops[2]};
+            mask[0].groups=mask[1].groups=4;
+            mask[2].groups=4*width;
+            for (int j=0;j<3;j++) {
+                mask[j].params.bidirectional=1;
+                mask[j].params.verify=0;
+            }
+            for (unsigned batch=2;batch<=16;batch*=2) {
+                size_t size=batch*hidden*sizeof(float);
+                mask[0].params.headsPerKV=mask[2].params.headsPerKV=8;
+                memset(output.contents,0,size);
+                if (wm_run(m,mask,3,ids,batch,pos,ref,size,error)) exit(1);
+                memset(output.contents,0,size);
+                mask[0].params.headsPerKV=mask[2].params.headsPerKV=4;
+                if (wm_run(m,mask,3,ids,batch,pos,NULL,0,error) || memcmp(ref,output.contents,size)) {
+                    fprintf(stderr,"DFlash masked attention differs (batch %u) %s\n",batch,error);
+                    exit(1);
+                }
+            }
+        }
         // Verify all siblings at once, then compact a non-contiguous
         // path and compare every retained row with a fresh linear run.
         const unsigned char parent[]={0,0,0,2,2,1,4,6,5,8,7,10,9,11,13,14};
@@ -350,8 +398,6 @@ static void sliced_attention(WMMetal *m, unsigned window, unsigned rows) {
     }
 }
 
-// Check complete and partial 64-row tiles against the FP32 projection,
-// including a value-cache write that wraps across the end of the ring.
 static id<MTLBuffer> muse_matrix(WMMetal *m, unsigned format, unsigned elements) {
     unsigned words=elements/8;
     id<MTLBuffer> w=buffer(m,words+elements/64+1,false);
@@ -369,9 +415,9 @@ static id<MTLBuffer> muse_matrix(WMMetal *m, unsigned format, unsigned elements)
 
 // Compare the two-tile MLP with the same stages separated by a submit.
 // Distinct widths catch swapped gate and down strides.
-static void muse_mlp(WMMetal *m, unsigned format) {
+static void muse_mlp(WMMetal *m, unsigned format, unsigned n) {
     @autoreleasepool {
-        const unsigned n=128, h=4096, f=4160;
+        const unsigned h=4096, f=4160;
         id<MTLBuffer> x=buffer(m,n*h,true), out=buffer(m,n*h,false);
         id<MTLBuffer> ff=buffer(m,n*f,false), up=buffer(m,n*f,false);
         id<MTLBuffer> a=muse_matrix(m,format,h*f), b=muse_matrix(m,format,h*f);
@@ -412,10 +458,46 @@ static void muse_mlp(WMMetal *m, unsigned format) {
     }
 }
 
+// Compare narrow cache writes with the same rows of a wider projection.
+// Exercise single-token decode and both DFlash verification tile heights.
+static void narrow_projection(WMMetal *m, unsigned format) {
+    @autoreleasepool {
+        enum { width=4096, rows=8256, kv=256, slots=23, pos=45 };
+        id<MTLBuffer> x=buffer(m,16*width,true), w=muse_matrix(m,format,width*rows);
+        id<MTLBuffer> ref=buffer(m,16*rows,false), out=buffer(m,slots*kv,false);
+        char error[WM_ERROR_SIZE]={0};
+        int tokens[16]={0};
+        const unsigned batches[]={1,8,16};
+        for (unsigned i=0;i<sizeof(batches)/sizeof(*batches);i++) {
+            unsigned n=batches[i];
+            wm_op op={.kind=PROJECTION_DENSE, .groups=rows, .out=ref, .x=x, .y=x, .weight=w,
+                      .params={.width=width, .format=format, .elements=width*rows,
+                               .xStep=width, .outStep=rows, .verify=n>1}};
+            if (wm_run(m,&op,1,tokens,n,pos,NULL,0,error)) exit(1);
+            op.groups=kv;
+            op.out=out;
+            op.params.outStep=0;
+            op.params.stride=kv;
+            op.params.slots=slots;
+            memset(out.contents,0,slots*kv*sizeof(float));
+            if (wm_run(m,&op,1,tokens,n,pos,NULL,0,error)) exit(1);
+            for (unsigned t=0;t<n;t++) {
+                float *a=(float *)ref.contents+t*rows, *b=(float *)out.contents+((pos+t)%slots)*kv;
+                if (memcmp(a,b,kv*sizeof(float))) {
+                    fprintf(stderr,"narrow projection differs for format %u, batch %u, token %u\n",format,n,t);
+                    exit(1);
+                }
+            }
+        }
+        [x release]; [w release]; [ref release]; [out release];
+    }
+}
 
+// Check complete and partial 64- and 128-row tiles against the FP32 projection,
+// including a value-cache write that wraps across the end of the ring.
 static void projection(WMMetal *m, unsigned format, unsigned n, bool ring) {
     @autoreleasepool {
-        const unsigned width=256, rows=n==128 ? 4096 : 512, elements=width*rows;
+        const unsigned width=512, rows=n>=96 ? 4096 : 512, elements=width*rows;
         unsigned slots=ring ? n+7 : n, count=slots*rows;
         id<MTLBuffer> x=buffer(m,n*width,true), w=muse_matrix(m,format,elements);
         id<MTLBuffer> out=buffer(m,count,false), ref=buffer(m,count,false);
@@ -691,16 +773,15 @@ int main(void) {
         sliced_attention(m,0,39);
         sliced_attention(m,113,32);
         sliced_attention(m,113,67);
-        muse_mlp(m,WM_FRACTIONAL);
-        muse_mlp(m,WM_NVFP4);
-        projection(m,WM_FRACTIONAL,64,false);
-        projection(m,WM_FRACTIONAL,117,false);
-        projection(m,WM_FRACTIONAL,128,false);
-        projection(m,WM_FRACTIONAL,67,true);
-        projection(m,WM_NVFP4,64,false);
-        projection(m,WM_NVFP4,117,false);
-        projection(m,WM_NVFP4,128,false);
-        projection(m,WM_NVFP4,67,true);
+        const unsigned formats[]={WM_FRACTIONAL,WM_NVFP4}, batches[]={48,64,65,117,127,128};
+        for (unsigned i=0;i<sizeof(formats)/sizeof(*formats);i++) {
+            muse_mlp(m,formats[i],117);
+            muse_mlp(m,formats[i],128);
+            narrow_projection(m,formats[i]);
+            for (unsigned j=0;j<sizeof(batches)/sizeof(*batches);j++)
+                projection(m,formats[i],batches[j],false);
+            projection(m,formats[i],67,true);
+        }
         normalization(m,2048,4);
         normalization(m,3072,1);
         normalization(m,6656,1);

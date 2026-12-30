@@ -9,16 +9,6 @@ import (
 	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
 )
 
-// Device executes projections and grouped attention. The model selects the
-// adapter and the attention window independently of the backend.
-type Device interface {
-	SetContext(context.Context)
-	Project(dst, x []float32, w param, in, out int) error
-	LoRA(dst, x []float32, w param, a Adapter, in, out int) error
-	GroupedAttention(q, k, v []float32, heads, kvHeads, d, window int, scale float32, causal bool) error
-	Close()
-}
-
 // A backend can fuse the plain feed-forward block when no adapter is active.
 type gatedDevice interface {
 	Gated(dst, x []float32, gate, up, down param, h, m int, gelu bool) error

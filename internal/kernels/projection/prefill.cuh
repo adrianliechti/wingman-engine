@@ -62,65 +62,83 @@ __global__ void wm_projection_dense_mm(float *out,const float *x,const uint *w,w
 
 // Each warp covers one 256-element group per iteration. Neighboring lanes
 // fetch adjacent packed words. Vector loads avoid eight strided passes over x.
-// Verification shares each packed word across a few consecutive tokens.
-// Keep the single-token reduction order for each lane and each output row.
-template<int Format, int Tokens>
+// In Muse verification, share a weight word across tokens and each
+// pair of input vectors across Rows output channels. Each dot product
+// keeps the same lane order and FP32 reduction as single-token decode.
+template<int Format, int Tokens, int Rows=1>
 __global__ void wm_projection_dense_mv(float *out, const float *x, const uint *w, wm_params p) {
     if (p.stride) wm_decode_params(p);
-    const uint r=blockIdx.x*4+threadIdx.y, first=blockIdx.y*Tokens, l=threadIdx.x;
-    const uint base=r*(p.width/8);
-    float sum[Tokens]={};
-    #pragma unroll 2
+    const uint row=blockIdx.x*4+threadIdx.y*Rows, first=blockIdx.y*Tokens, l=threadIdx.x;
+    float sum[Rows][Tokens]={};
+    constexpr int Unroll=Rows>1 ? 1 : 2;
+    #pragma unroll Unroll
     for (uint i=l;i<p.width/8;i+=32) {
-        const uint idx=base+i;
-        uint word;
-        uint2 octets;
-        if (Format==8) octets=reinterpret_cast<const uint2 *>(w)[idx];
-        else word=w[idx];
-        float scale, bias=0;
-        if (Format==WM_NVFP4) {
-            scale=wm_nv_scale(w,idx*8,p.elements);
-        } else if (Format==WM_FRACTIONAL) {
-            uint meta=w[p.elements/8+idx/32];
-            scale=wm_half(meta);
-            bias=wm_half(meta>>16);
-        } else if (Format==4) {
-            wm_affine group=wm_affine4(w,idx,p);
-            scale=group.scale;
-            bias=group.bias;
-        } else {
-            uint group=p.elements/4+idx/8;
-            scale=wm_float(w[group]);
-            bias=wm_float(w[group+p.elements/64]);
-        }
-        float code[8];
-        #pragma unroll
-        for (int j=0;j<8;j++) {
-            if (Format==8) code[j]=float(reinterpret_cast<const unsigned char *>(&octets)[j]);
-            else code[j]=Format==WM_NVFP4 ? wm_mx(word>>(4*j),scale) : float((word>>(4*j))&15u);
-        }
+        float4 lo[Tokens], hi[Tokens];
+        float total[Tokens];
         #pragma unroll
         for (int u=0;u<Tokens;u++) {
             uint t=p.first+(first+u<p.batch ? first+u : 0);
             const float4 *v=reinterpret_cast<const float4 *>(x+t*p.xStep);
-            float4 a=v[2*i], b=v[2*i+1];
+            float4 a=lo[u]=v[2*i], b=hi[u]=v[2*i+1];
+            total[u]=(a.x+b.x)+(a.y+b.y)+(a.z+b.z)+(a.w+b.w);
+        }
+        #pragma unroll
+        for (int r=0;r<Rows;r++) {
+            const uint idx=(row+r)*(p.width/8)+i;
+            float scale, bias=0, code[8];
             if (Format==WM_NVFP4) {
-                sum[u]+=a.x*code[0]; sum[u]+=a.y*code[1]; sum[u]+=a.z*code[2]; sum[u]+=a.w*code[3];
-                sum[u]+=b.x*code[4]; sum[u]+=b.y*code[5]; sum[u]+=b.z*code[6]; sum[u]+=b.w*code[7];
+                uint word=w[idx];
+                scale=wm_nv_scale(w,idx*8,p.elements);
+                #pragma unroll
+                for (int j=0;j<4;j++) {
+                    float2 v=wm_mx_pair(word>>(8*j),scale);
+                    code[2*j]=v.x;
+                    code[2*j+1]=v.y;
+                }
+            } else if (Format==8) {
+                uint2 octets=reinterpret_cast<const uint2 *>(w)[idx];
+                uint group=p.elements/4+idx/8;
+                scale=wm_float(w[group]);
+                bias=wm_float(w[group+p.elements/64]);
+                #pragma unroll
+                for (int j=0;j<8;j++) code[j]=float(reinterpret_cast<const unsigned char *>(&octets)[j]);
             } else {
-                float total=(a.x+b.x)+(a.y+b.y)+(a.z+b.z)+(a.w+b.w);
-                float q=a.x*code[0]+a.y*code[1]+a.z*code[2]+a.w*code[3]
-                       +b.x*code[4]+b.y*code[5]+b.z*code[6]+b.w*code[7];
-                if (Format==WM_FRACTIONAL) sum[u]+=(q+total*bias)*scale;
-                else sum[u]+=q*scale+total*bias;
+                uint word=w[idx];
+                if (Format==WM_FRACTIONAL) {
+                    uint meta=w[p.elements/8+idx/32];
+                    scale=wm_half(meta);
+                    bias=wm_half(meta>>16);
+                } else {
+                    wm_affine group=wm_affine4(w,idx,p);
+                    scale=group.scale;
+                    bias=group.bias;
+                }
+                #pragma unroll
+                for (int j=0;j<8;j++) code[j]=float((word>>(4*j))&15u);
+            }
+            #pragma unroll
+            for (int u=0;u<Tokens;u++) {
+                float4 a=lo[u], b=hi[u];
+                if (Format==WM_NVFP4) {
+                    sum[r][u]+=a.x*code[0]; sum[r][u]+=a.y*code[1]; sum[r][u]+=a.z*code[2]; sum[r][u]+=a.w*code[3];
+                    sum[r][u]+=b.x*code[4]; sum[r][u]+=b.y*code[5]; sum[r][u]+=b.z*code[6]; sum[r][u]+=b.w*code[7];
+                } else {
+                    float q=a.x*code[0]+a.y*code[1]+a.z*code[2]+a.w*code[3]
+                           +b.x*code[4]+b.y*code[5]+b.z*code[6]+b.w*code[7];
+                    if (Format==WM_FRACTIONAL) sum[r][u]+=(q+total[u]*bias)*scale;
+                    else sum[r][u]+=q*scale+total[u]*bias;
+                }
             }
         }
     }
     #pragma unroll
-    for (int u=0;u<Tokens;u++) {
-        uint t=p.first+first+u;
-        float v=wm_sum(sum[u]);
-        if (!l && first+u<p.batch) out[t*p.outStep+wm_slot(p.position+t,p)*p.stride+r]=v;
+    for (int r=0;r<Rows;r++) {
+        #pragma unroll
+        for (int u=0;u<Tokens;u++) {
+            uint t=p.first+first+u;
+            float v=wm_sum(sum[r][u]);
+            if (!l && first+u<p.batch) out[t*p.outStep+wm_slot(p.position+t,p)*p.stride+row+r]=v;
+        }
     }
 }
 
@@ -129,15 +147,18 @@ static void wm_launch_projection_mv(cudaStream_t stream, const wm_op &op, wm_par
     float *out=(float *)op.out;
     const float *x=(const float *)op.x;
     const uint *w=(const uint *)op.weight;
-    dim3 threads(32,4);
+    constexpr bool muse=Format==WM_FRACTIONAL || Format==WM_NVFP4;
+    constexpr int rows4=muse ? 2 : 1, rows8=muse ? 4 : 1;
     if (p.batch==1)
-        wm_projection_dense_mv<Format,1><<<p.groups/4,threads,0,stream>>>(out,x,w,p);
+        wm_projection_dense_mv<Format,1><<<p.groups/4,dim3(32,4),0,stream>>>(out,x,w,p);
     else if (p.batch==2)
-        wm_projection_dense_mv<Format,2><<<p.groups/4,threads,0,stream>>>(out,x,w,p);
+        wm_projection_dense_mv<Format,2><<<p.groups/4,dim3(32,4),0,stream>>>(out,x,w,p);
     else if (p.batch<=4)
-        wm_projection_dense_mv<Format,4><<<p.groups/4,threads,0,stream>>>(out,x,w,p);
-    else
-        wm_projection_dense_mv<Format,8><<<dim3(p.groups/4,(p.batch+7)/8),threads,0,stream>>>(out,x,w,p);
+        wm_projection_dense_mv<Format,4,rows4><<<p.groups/4,dim3(32,4/rows4),0,stream>>>(out,x,w,p);
+    else {
+        dim3 blocks(p.groups/4,(p.batch+7)/8);
+        wm_projection_dense_mv<Format,8,rows8><<<blocks,dim3(32,4/rows8),0,stream>>>(out,x,w,p);
+    }
 }
 
 // The Qwen decay, beta and shared-expert gates are too narrow for the

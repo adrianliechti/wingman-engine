@@ -16,13 +16,20 @@ const (
 	space       = `\pZ\t-\r\x{85}`
 )
 
+// Tekken v7 splits every digit, including non-ASCII decimal digits.
+var TekkenSplit = wordSplitter(false, `\pN`)
+
 func WordSplitter(withContractions bool) func(string) int {
+	return wordSplitter(withContractions, `\pN{1,3}`)
+}
+
+func wordSplitter(withContractions bool, digits string) func(string) int {
 	suffix := ""
 	if withContractions {
 		suffix = contraction
 	}
 	words := regexp.MustCompile(`^(?:` + prefix + upper + "*" + lower + "+" + suffix + "|" + prefix + upper + "+" + lower + "*" + suffix +
-		`|\pN{1,3}| ?[^` + space + `\pL\pN]+[\r\n/]*|[` + space + `]*[\r\n]+)`)
+		`|` + digits + `| ?[^` + space + `\pL\pN]+[\r\n/]*|[` + space + `]*[\r\n]+)`)
 
 	return withSpaces(words)
 }

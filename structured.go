@@ -37,7 +37,7 @@ func (e *Engine) grammarTokens() []grammarToken {
 				e.language[id].end = true
 				continue
 			}
-			if _, special := e.tok.Added[p]; special || p == "" {
+			if _, special := e.tok.SpecialToken(p); special || p == "" {
 				continue
 			}
 			plain := utf8.ValidString(p)

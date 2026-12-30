@@ -38,7 +38,7 @@ type Layer struct {
 
 type Encoder struct {
 	kind                               string
-	omni                               bool
+	omni, clipstral                    bool
 	patch, hidden, heads, grid, output int
 	epsilon                            float32
 	patches                            Linear
@@ -48,6 +48,15 @@ type Encoder struct {
 	layers                             []Layer
 	project                            []Linear
 	maxWeight, maxBytes                int
+	cache                              *checkpoint.FloatCache
+}
+
+// NewPixtral builds the image tower shared by stills and video frames in
+// Clipstral. It stops after patch merging, before modality-specific pooling.
+func NewPixtral(t Tower, patch int, patches, merge Linear, pre, post Norm, cache *checkpoint.FloatCache) *Encoder {
+	return &Encoder{kind: Mistral, clipstral: true, patch: patch, hidden: patches.Out, output: merge.Out,
+		heads: t.Heads, epsilon: t.Epsilon, patches: patches, layers: t.Layers,
+		pre: pre, post: post, project: []Linear{merge}, cache: cache}
 }
 
 // New checks metadata only. Text inference remains available if a snapshot

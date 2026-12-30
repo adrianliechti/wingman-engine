@@ -8,14 +8,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
 	"github.com/adrianliechti/wingman-engine/internal/cpu"
+	"github.com/adrianliechti/wingman-engine/internal/voxtral"
 	"github.com/adrianliechti/wingman-engine/internal/whisper"
 )
 
 func TestAudioDetection(t *testing.T) {
 	for _, tc := range []struct{ file, data, arch string }{
-		{chatterbox.Checkpoint, "", chatterbox.Architecture},
+		{"params.json", `{"model_type":"voxtral_tts"}`, voxtral.TTS},
+		{"config.json", `{"model_type":"voxtral_realtime"}`, voxtral.Realtime},
 		{"config.json", `{"model_type":"whisper","d_model":64}`, whisper.Architecture},
 	} {
 		dir := t.TempDir()
@@ -38,19 +39,20 @@ func TestAudioDetection(t *testing.T) {
 }
 
 func TestSpeechLifecycle(t *testing.T) {
-	for _, arch := range []string{chatterbox.Architecture, whisper.Architecture} {
+	for _, arch := range []string{voxtral.TTS, whisper.Architecture} {
 		e := &Engine{slot: make(chan struct{}, 1)}
 		e.cfg.Type = arch
 		var invoke func(context.Context) error
-		if arch == chatterbox.Architecture {
-			e.speech = new(chatterbox.Model)
+		if arch == voxtral.TTS {
+			e.synthesizer = new(voxtral.Synthesizer)
 			if _, err := e.Transcribe(context.Background(), TranscribeRequest{}); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatal(err)
 			}
 			invoke = func(ctx context.Context) error { _, err := e.Synthesize(ctx, SpeechRequest{}); return err }
 		} else {
-			e.transcriber = new(whisper.Model)
-			e.transcriber.Device = cpu.NewEncoderDevice(&e.transcriber.Weights)
+			m := new(whisper.Model)
+			m.Device = cpu.NewEncoderDevice(&m.Weights)
+			e.transcriber = m
 			if _, err := e.Synthesize(context.Background(), SpeechRequest{}); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatal(err)
 			}

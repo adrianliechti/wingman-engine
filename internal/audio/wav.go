@@ -12,6 +12,13 @@ func PCM16(x []float32) []byte {
 	return encode16(x, false, 0)
 }
 
+// DecodePCM16 reads len(dst) signed, little-endian mono samples.
+func DecodePCM16(dst []float32, data []byte) {
+	for i := range dst {
+		dst[i] = float32(int16(binary.LittleEndian.Uint16(data[2*i:]))) / 32768
+	}
+}
+
 // WAV encodes a mono PCM16 RIFF file.
 func WAV(x []float32, rate int) []byte {
 	return encode16(x, true, rate)

@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	engine "github.com/adrianliechti/wingman-engine"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
@@ -78,5 +80,76 @@ func TestAudioCLI(t *testing.T) {
 	b, err := os.ReadFile(output)
 	if err != nil || string(b) != "keep" {
 		t.Fatal("failed synthesis changed output")
+	}
+}
+
+func TestPCMStream(t *testing.T) {
+	input := []byte{0, 128, 0, 0, 255, 127, 0, 64}
+	for _, reader := range []io.Reader{bytes.NewReader(input), iotest.OneByteReader(bytes.NewReader(input)), iotest.DataErrReader(bytes.NewReader(input))} {
+		var samples []float32
+		for part, err := range pcmStream(context.Background(), reader) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			samples = append(samples, part...)
+		}
+		if !slices.Equal(samples, []float32{-1, 0, 32767. / 32768, .5}) {
+			t.Fatal(samples)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		ctx  context.Context
+		want error
+	}{{ctx, context.Canceled}, {context.Background(), io.ErrUnexpectedEOF}} {
+		var got error
+		for _, err := range pcmStream(tc.ctx, bytes.NewReader(input[:3])) {
+			got = err
+		}
+		if !errors.Is(got, tc.want) {
+			t.Errorf("got %v, want %v", got, tc.want)
+		}
+	}
+}
+
+func TestVoxtralCommands(t *testing.T) {
+	asr, tts := t.TempDir(), t.TempDir()
+	if err := testmodel.Realtime(asr); err != nil {
+		t.Fatal(err)
+	}
+	if err := testmodel.VoxtralTTS(tts); err != nil {
+		t.Fatal(err)
+	}
+	samples := engine.SpeechResult{Samples: make([]float32, 1281), SampleRate: 16000}
+	for _, tc := range []struct {
+		args []string
+		data []byte
+	}{
+		{[]string{"-pcm", "-delay-ms", "80"}, samples.PCM()},
+		{[]string{"-stream", "-input", "-"}, samples.WAV()},
+	} {
+		var out bytes.Buffer
+		args := append(tc.args, "-model", asr)
+		if err := runAudio("transcribe", args, iotest.OneByteReader(bytes.NewReader(tc.data)), &out); err != nil || out.String() != strings.Repeat("a", 12)+"\n" {
+			t.Fatalf("transcribe %v: %q, %v", args, out.String(), err)
+		}
+	}
+	args := []string{"-model", tts, "-input", "Hello!", "-max-tokens", "7", "-voice", "neutral_female", "-seed", "13"}
+	var wav, pcm bytes.Buffer
+	if err := runAudio("speech", append(args, "-output", "-"), nil, &wav); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAudio("speech", append(args, "-pcm"), nil, &pcm); err != nil {
+		t.Fatal(err)
+	}
+	if pcm.Len() != 7*1920*2 || wav.Len() != pcm.Len()+44 || !bytes.Equal(pcm.Bytes(), wav.Bytes()[44:]) {
+		t.Fatal("streamed audio differs from WAV output")
+	}
+	if err := runAudio("speech", append(args, "-voice", "missing"), nil, io.Discard); !errors.Is(err, engine.ErrInvalidRequest) {
+		t.Fatal(err)
+	}
+	if err := runAudio("speech", append(args, "-pcm", "-output", "speech.wav"), nil, io.Discard); err == nil {
+		t.Fatal("ignored PCM output path")
 	}
 }

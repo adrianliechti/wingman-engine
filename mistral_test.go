@@ -11,6 +11,32 @@ import (
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
 )
 
+func TestMistralOptionalThinking(t *testing.T) {
+	e := &Engine{cfg: config{M5: new(mistral.Config)}}
+	req := Request{Thinking: true, Tools: []Tool{{Name: "read"}}}
+	for _, start := range [][]string{nil, {"[THINK]", "private", "[/THINK]"}} {
+		r := e.recipient(req, req.effort() != "off")
+		for _, piece := range start {
+			if visible, call, err := r.Push(piece); visible || call != nil || err != nil {
+				t.Fatal(piece, visible, call, err)
+			}
+		}
+		if visible, call, err := r.Push("Hello"); !visible || call != nil || err != nil {
+			t.Fatal("lost visible reply", start, call, err)
+		}
+	}
+	r := e.recipient(req, req.effort() != "off")
+	for _, piece := range []string{"[TOOL_CALLS]", "read", "[ARGS]", "{}"} {
+		if visible, call, err := r.Push(piece); err != nil || visible || call != nil {
+			t.Fatal(piece, visible, call, err)
+		}
+	}
+	visible, call, err := r.Push("</s>")
+	if err != nil || visible || call == nil || call.Name != "read" || string(call.Arguments) != "{}" {
+		t.Fatal("lost direct tool call", call, err)
+	}
+}
+
 func TestMistral(t *testing.T) {
 	p := testgraph.Mistral(t, false)
 	ref, err := newCPU(p, Options{})

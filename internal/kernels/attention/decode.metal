@@ -23,48 +23,76 @@ kernel void wm_attention_mix_values(
     *reinterpret_cast<device float4 *>(out+t*p.outStep+channel)=result;
 }
 
-// Muse shares one key between 16 heads. Keep eight queries in registers
-// across eight keys, with the same FP32 reduction order as wm_attention_score.
-kernel void wm_attention_score_muse(device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
-                           device const float *keys [[buffer(2)]], constant wm_params &p [[buffer(4)]],
-                           constant wm_tree &tree [[buffer(8)]],
-                           uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
-    uint t=group.y, end=p.position+(tree.count ? tree.depth[t] : t)+1, count=p.window ? min(end,p.window) : end;
-    uint tiles=(count+7)/8, h=(group.x/tiles)*8, k0=(group.x%tiles)*8;
+// Muse shares a key across 16 heads. DFlash and Voxtral Realtime share
+// it across four. Keep the FP32 lane reduction of wm_attention_score.
+template<uint Heads>
+inline void wm_muse_scores(device float *out, device const float *q, device const float *keys,
+                           constant wm_params &p, constant wm_tree &tree, uint2 group, ushort lane) {
+    uint t=group.y, end=p.position+(p.bidirectional ? p.batch : (tree.count ? tree.depth[t] : t)+1);
+    uint count=p.window ? min(end,p.window) : end;
+    uint tiles=(count+7)/8, h=(group.x/tiles)*Heads, k0=(group.x%tiles)*8;
     if (h>=p.groups) return;
+    uint kv=(h/p.headsPerKV)*128;
     q+=t*p.xStep+h*128;
-    float query[8][4];
-    for (uint j=0;j<8;j++) for (uint i=0;i<4;i++) query[j][i]=q[j*128+lane+i*32];
+    float query[Heads][4];
+    for (uint j=0;j<Heads;j++) for (uint i=0;i<4;i++) query[j][i]=q[j*128+lane+i*32];
     for (uint k=k0;k<min(k0+8,count);k++) {
         uint pos=end-count+k;
         if (tree.count && pos>=p.origin) pos=p.origin+tree.path[t][pos-p.origin];
-        uint base=wm_slot(pos,p)*p.stride+(h/16)*128;
-        float acc[8]={};
+        uint base=wm_slot(pos,p)*p.stride+kv;
+        float acc[Heads]={};
         for (uint i=0;i<4;i++) {
             float key=wm_kv(keys,base+lane+32*i,p.kvBits);
-            for (uint j=0;j<8;j++) acc[j]+=query[j][i]*key;
+            for (uint j=0;j<Heads;j++) acc[j]+=query[j][i]*key;
         }
-        for (uint j=0;j<8;j++) {
+        for (uint j=0;j<Heads;j++) {
             float v=simd_sum(acc[j]);
             if (!lane) out[t*p.outStep+(h+j)*count+k]=v/sqrt(128.f);
         }
     }
 }
 
-// Split the value channels as well as the heads to occupy more SIMD
-// groups at decode time. Each lane accumulates in token order.
+kernel void wm_attention_score_muse(device float *out [[buffer(0)]], device const float *q [[buffer(1)]],
+                           device const float *keys [[buffer(2)]], constant wm_params &p [[buffer(4)]],
+                           constant wm_tree &tree [[buffer(8)]],
+                           uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
+    if (p.headsPerKV==4) wm_muse_scores<4>(out,q,keys,p,tree,group,lane);
+    else wm_muse_scores<8>(out,q,keys,p,tree,group,lane);
+}
+
+// With only one query token, give each SIMD group 32 channels of one
+// head. Unroll consecutive loads while accumulating in token order.
+kernel void wm_attention_mix_muse_single(device float *out [[buffer(0)]], device const float *scores [[buffer(1)]],
+                           device const float *values [[buffer(2)]], constant wm_params &p [[buffer(4)]],
+                           uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
+    uint end=p.position+1, count=p.window ? min(end,p.window) : end;
+    uint h=group/4, channel=(group%4)*32+lane, kv=(h/p.headsPerKV)*128+channel;
+    scores+=h*count;
+    uint slot=wm_slot(end-count,p);
+    float sum=0;
+    #pragma unroll 32
+    for (uint i=0;i<count;i++) {
+        sum+=scores[i]*values[slot*p.stride+kv];
+        if (++slot==p.slots) slot=0;
+    }
+    out[h*128+channel]=sum;
+}
+
+// Several verification rows supply enough parallel work to reuse each
+// pair of values across two heads. Only the tail follows tree edges.
 kernel void wm_attention_mix_muse(device float *out [[buffer(0)]], device const float *scores [[buffer(1)]],
                            device const float *values [[buffer(2)]], constant wm_params &p [[buffer(4)]],
                            constant wm_tree &tree [[buffer(8)]],
                            uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
-    uint t=group.y, end=p.position+(tree.count ? tree.depth[t] : t)+1, count=p.window ? min(end,p.window) : end;
+    uint t=group.y, end=p.position+(p.bidirectional ? p.batch : (tree.count ? tree.depth[t] : t)+1);
+    uint count=p.window ? min(end,p.window) : end;
     uint h=(group.x/2)*2, channel=(group.x%2)*64+2*lane;
-    uint kv=(h/16)*128+channel;
+    uint kv=(h/p.headsPerKV)*128+channel;
     scores+=t*p.xStep+h*count;
     float2 a=0, b=0;
     uint slot=wm_slot(end-count,p);
     uint shared=tree.count ? count-min(count,uint(tree.depth[t])+1) : count;
-    #pragma unroll 4
+    #pragma unroll 16
     for (uint k=0;k<shared;k++) {
         float2 v=*reinterpret_cast<device const float2 *>(values+slot*p.stride+kv);
         a+=scores[k]*v;

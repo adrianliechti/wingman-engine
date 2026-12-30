@@ -76,13 +76,11 @@ func draftLength(c config, opt Options) (int, error) {
 		return 1, nil
 	}
 	if n == 0 {
-		// Include the anchor in the projection tile. Metal can verify
-		// eight rows together. CUDA integer MMA covers up to sixteen.
+		// Seven proposals and the anchor fill one verification tile on
+		// both GPUs. A plain CUDA chain still defaults to three guesses.
 		n = 3
-		if opt.Backend == "metal" {
+		if opt.Backend == "metal" || opt.DraftTree {
 			n = 7
-		} else if opt.DraftTree && !c.Muse.NVFP4 {
-			n = 11
 		}
 	}
 	if n < 1 || n > 15 {

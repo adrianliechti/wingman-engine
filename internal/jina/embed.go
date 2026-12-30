@@ -3,44 +3,24 @@ package jina
 import (
 	"context"
 	"fmt"
-	"github.com/adrianliechti/wingman-engine/internal/audio"
-	"image"
 	"math"
 	"slices"
 	"strings"
 
+	"github.com/adrianliechti/wingman-engine/internal/audio"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
+	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
-// EmbeddingInput produces one vector. When several fields are set they
-// form one prompt in text, image, video, audio order. Supply video frames
-// at FPS (default 24 without metadata) and mono audio at 16 kHz. Use Parts alone
-// to fuse multiple images or specify the order of multimodal inputs.
-type EmbeddingInput struct {
-	Text  string
-	Image image.Image
-	Video []image.Image
-	FPS   float64
-	Audio []float32
-	Parts []EmbeddingInput
+// Omni samples up to 32 evenly spaced frames, rounding down.
+func (*Model) VideoFrameIndices(total int) []int {
+	return vision.FrameIndices(total, min(total, 32), false)
 }
 
-type EmbedRequest struct {
-	Inputs     []EmbeddingInput
-	Task       string
-	PromptName string
-	Dimensions int
-}
-
-type EmbedResult struct {
-	Embeddings  [][]float32 `json:"embeddings"`
-	InputTokens int         `json:"input_tokens"`
-}
-
-func (r *run) embedInput(prefix string, in EmbeddingInput) ([]float32, error) {
+func (r *run) embedInput(prefix string, in model.EmbeddingInput) ([]float32, error) {
 	parts := in.Parts
 	if parts == nil {
-		parts = []EmbeddingInput{in}
+		parts = []model.EmbeddingInput{in}
 	} else if len(parts) == 0 || in.Text != "" || in.Image != nil || in.Video != nil || in.Audio != nil || in.FPS != 0 {
 		return nil, invalid("provide either one input or nonempty parts")
 	}
@@ -169,8 +149,8 @@ func (r *run) embedInput(prefix string, in EmbeddingInput) ([]float32, error) {
 	return x, nil
 }
 
-func (m *Model) Embed(ctx context.Context, req EmbedRequest) (EmbedResult, error) {
-	var result EmbedResult
+func (m *Model) Embed(ctx context.Context, req model.EmbedRequest) (model.EmbedResult, error) {
+	var result model.EmbedResult
 	if req.Task == "" {
 		req.Task = "retrieval"
 	}
@@ -232,15 +212,15 @@ func (m *Model) Embed(ctx context.Context, req EmbedRequest) (EmbedResult, error
 	}
 	for i, input := range req.Inputs {
 		if err := ctx.Err(); err != nil {
-			return EmbedResult{}, err
+			return model.EmbedResult{}, err
 		}
 		x, err := r.embedInput(prefix, input)
 		if err != nil {
-			return EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
+			return model.EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
 		}
 		if len(batch)+len(x) > batchSize*m.Hidden {
 			if err := flush(); err != nil {
-				return EmbedResult{}, err
+				return model.EmbedResult{}, err
 			}
 		}
 		if batch == nil {
@@ -251,7 +231,7 @@ func (m *Model) Embed(ctx context.Context, req EmbedRequest) (EmbedResult, error
 		lengths = append(lengths, len(x)/m.Hidden)
 	}
 	if err := flush(); err != nil {
-		return EmbedResult{}, err
+		return model.EmbedResult{}, err
 	}
 	return result, nil
 }

@@ -333,7 +333,7 @@ func TestSpeculativeSampling(t *testing.T) {
 }
 
 func TestDraftDecodeProbe(t *testing.T) {
-	for _, width := range []int{1, 3, 7} {
+	for _, width := range []int{1, 3, 6, 7, 11} {
 		e, p := scripted(t, width)
 		prompt := []int{1, 2, 3}
 		for _, wrong := range []int{-1, 0, 2} {
@@ -344,12 +344,16 @@ func TestDraftDecodeProbe(t *testing.T) {
 				for _, eos := range []int{-1, 3, len(prompt) + steps - 1} {
 					p.eosAt = eos
 					first, _ := p.Forward(context.Background(), prompt, 0)
-					_, last := timeDraftDecode(t, e, prompt, first, steps)
+					generated := make([]int, steps)
+					_, last, final := timeDraftDecode(t, e, prompt, first, steps, generated)
 					want := append([]int{}, prompt...)
 					for i := range steps {
 						logits := p.logits(len(prompt) - 1 + i)
 						logits[e.cfg.EOS] = float32(math.Inf(-1))
 						want = append(want, sample(logits, 0, nil))
+					}
+					if !slices.Equal(generated, want[len(prompt):]) || !slices.Equal(final, p.logits(len(want)-1)) {
+						t.Fatalf("draft trace differs from committed path at width=%d wrong=%d eos=%d steps=%d", width, wrong, eos, steps)
 					}
 					if !slices.Equal(p.committed, want) || last != sample(p.logits(len(want)-1), 0, nil) {
 						t.Fatalf("width=%d wrong=%d eos=%d steps=%d, committed %v, last %d", width, wrong, eos, steps, p.committed, last)
@@ -467,17 +471,20 @@ func TestDraftOptions(t *testing.T) {
 		}
 	}
 	c.Dim, c.Heads, c.KVHeads = 128, 32, 2
-	for backend, want := range map[string]int{"cuda": 11, "metal": 7} {
-		for _, bits := range []int{4, 8, 32} {
-			tree := Options{Backend: backend, DFlash2: "assistant", DraftTree: true, KVBits: bits}
-			if got, err := draftLength(c, tree); err != nil || got != want {
-				t.Fatal(got, err)
+	for _, backend := range []string{"metal", "cuda"} {
+		for _, nvfp4 := range []bool{false, true} {
+			c.Muse.NVFP4 = nvfp4
+			for _, bits := range []int{4, 8, 32} {
+				tree := Options{Backend: backend, DFlash2: "assistant", DraftTree: true, KVBits: bits}
+				if got, err := draftLength(c, tree); err != nil || got != 7 {
+					t.Fatalf("%s tree NVFP4=%t KV%d returned %d, %v", backend, nvfp4, bits, got, err)
+				}
+				tree.DraftTokens = 11
+				if got, err := draftLength(c, tree); err != nil || got != 11 {
+					t.Fatalf("%s tree override NVFP4=%t KV%d returned %d, %v", backend, nvfp4, bits, got, err)
+				}
 			}
 		}
-	}
-	c.Muse.NVFP4 = true
-	if got, err := draftLength(c, Options{Backend: "cuda", DFlash2: "assistant", DraftTree: true}); err != nil || got != 3 {
-		t.Fatal(got, err)
 	}
 	for _, invalid := range []Options{
 		{Backend: "cpu", DFlash2: "assistant", DraftTree: true},

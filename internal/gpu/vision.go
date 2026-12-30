@@ -204,11 +204,15 @@ func (g *Device) EncodeLayers(x []float32, t vision.Tower) (bool, error) {
 		if b.Window {
 			regions = t.Windows
 		}
+		both := C.uint(1)
+		if t.Causal {
+			both = 0
+		}
 		for _, r := range regions {
 			rows := r[1] - r[0]
 			ops = append(ops, bind(C.wm_op{kind: C.ATTENTION_GROUPED, groups: C.uint((rows + 3) / 4 * t.Heads),
 				params: C.wm_params{width: C.uint(d), slots: C.uint(t.Heads), stride: C.uint(stride), headsPerKV: 1,
-					elements: C.uint(rows), state: C.uint(rows), bidirectional: 1, queryScale: C.float(1 / math.Sqrt(float64(d)))}},
+					elements: C.uint(rows), state: C.uint(rows), bidirectional: both, queryScale: C.float(1 / math.Sqrt(float64(d)))}},
 				norm.at(r[0]*h), query.at(r[0]*h), k.at(r[0]*stride), v.at(r[0]*stride)))
 		}
 		ops = append(ops, project(tmp, norm, w[3], h, h))

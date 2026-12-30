@@ -7,27 +7,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
-
-type RerankRequest struct {
-	Query            string   `json:"query"`
-	Documents        []string `json:"documents"`
-	Instruction      string   `json:"instruction,omitempty"`
-	TopN             int      `json:"top_n,omitempty"`
-	ReturnEmbeddings bool     `json:"return_embeddings,omitempty"`
-}
-
-type RankingResult struct {
-	Index          int       `json:"index"`
-	Document       string    `json:"document"`
-	RelevanceScore float64   `json:"relevance_score"`
-	Embedding      []float32 `json:"embedding,omitempty"`
-}
-
-type RerankResult struct {
-	Results     []RankingResult `json:"results"`
-	InputTokens int             `json:"input_tokens"`
-}
 
 func (m *Model) truncate(s string, limit int) (string, int) {
 	ids := m.formatted(s)
@@ -132,8 +114,8 @@ func (r *run) rankBlock(ids []int, count int) ([][]float32, error) {
 	return rows, nil
 }
 
-func (m *Model) Rerank(ctx context.Context, req RerankRequest) (RerankResult, error) {
-	var result RerankResult
+func (m *Model) Rerank(ctx context.Context, req model.RerankRequest) (model.RerankResult, error) {
+	var result model.RerankResult
 	if req.Query == "" || len(req.Documents) == 0 || req.TopN < 0 {
 		return result, invalid("provide a query, documents and a nonnegative top_n")
 	}
@@ -154,7 +136,7 @@ func (m *Model) Rerank(ctx context.Context, req RerankRequest) (RerankResult, er
 		var docs []string
 		for _, text := range req.Documents[start:] {
 			if err := ctx.Err(); err != nil {
-				return RerankResult{}, err
+				return model.RerankResult{}, err
 			}
 			doc, n := m.truncate(text, maxDocLen)
 			docs = append(docs, doc)
@@ -174,11 +156,11 @@ func (m *Model) Rerank(ctx context.Context, req RerankRequest) (RerankResult, er
 			ids = m.formatted(rankingPrompt(query, docs, req.Instruction))
 		}
 		if len(ids) > m.Limit {
-			return RerankResult{}, invalid("ranking prompt has %d tokens, context limit is %d", len(ids), m.Limit)
+			return model.RerankResult{}, invalid("ranking prompt has %d tokens, context limit is %d", len(ids), m.Limit)
 		}
 		rows, err := r.rankBlock(ids, len(docs))
 		if err != nil {
-			return RerankResult{}, err
+			return model.RerankResult{}, err
 		}
 		q := rows[len(docs)]
 		weight := 0.0
@@ -196,9 +178,9 @@ func (m *Model) Rerank(ctx context.Context, req RerankRequest) (RerankResult, er
 	for i, v := range vectors {
 		score := cosine(combined, v)
 		if math.IsNaN(score) {
-			return RerankResult{}, fmt.Errorf("non-finite ranking score")
+			return model.RerankResult{}, fmt.Errorf("non-finite ranking score")
 		}
-		result.Results = append(result.Results, RankingResult{Index: i, Document: req.Documents[i], RelevanceScore: score})
+		result.Results = append(result.Results, model.RankingResult{Index: i, Document: req.Documents[i], RelevanceScore: score})
 	}
 	sort.SliceStable(result.Results, func(i, j int) bool { return result.Results[i].RelevanceScore > result.Results[j].RelevanceScore })
 	if req.TopN > 0 {

@@ -8,26 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
-	"github.com/adrianliechti/wingman-engine/internal/chatterbox"
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
 	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/jina"
-	"github.com/adrianliechti/wingman-engine/internal/tokenizer"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
-	"github.com/adrianliechti/wingman-engine/internal/whisper"
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 	"github.com/adrianliechti/wingman-engine/pkg/model/gemma"
 	"github.com/adrianliechti/wingman-engine/pkg/model/inkling"
 	"github.com/adrianliechti/wingman-engine/pkg/model/mistral"
 	"github.com/adrianliechti/wingman-engine/pkg/model/muse"
-	"github.com/adrianliechti/wingman-engine/pkg/model/qwen"
 )
 
 type Options struct {
@@ -120,61 +114,28 @@ type Engine struct {
 	disk          *sessionDisk
 	checkpoints   int
 	interval      int
-	speech        *chatterbox.Model
-	transcriber   *whisper.Model
-	encoder       *jina.Model
-	vision        *vision.Encoder
+	synthesizer   model.Synthesizer
+	transcriber   model.Transcriber
+	embedder      model.Embedder
+	reranker      model.Reranker
+	decider       model.Decider
+	vision        visionEncoder
 	visionErr     error
 	cfg           config
-	tok           *tokenizer.BPE
+	tok           textTokenizer
 	languageOnce  sync.Once
 	language      []grammarToken
 	limit         int
 	slot          chan struct{}
+	closed        bool // protected by slot
 	scheduler     *scheduler
 	stats         statistics
 	run           graph.Executor
-	experts       *gpu.ExpertCounters
+	experts       interface{ Snapshot() ExpertCacheStats }
 	draftTokens   int
 	draftTree     bool
 	gpuSampling   bool
 	window, slots int
-}
-
-func (c config) loadTokenizer(dir string) (*tokenizer.BPE, error) {
-	var err error
-	tokPath := filepath.Join(dir, "tokenizer.json")
-	if _, err := os.Stat(tokPath); os.IsNotExist(err) {
-		tokPath = filepath.Join(dir, "tokenizer-compat", "tokenizer.json")
-	}
-	var tok *tokenizer.BPE
-	if c.Gemma != nil {
-		tok, err = tokenizer.LoadGemma(tokPath, c.Vocab+c.Gemma.Markers)
-		if err == nil {
-			err = gemma.Configure(tok, c.Gemma.BOS, c.EOS)
-		}
-		if err == nil && c.Jina == jina.Decision {
-			err = jina.CheckMarkers(tok, c.Vocab)
-		}
-	} else if c.M5 != nil {
-		tok, err = mistral.Load(filepath.Join(dir, "tekken.json"), c.Vocab)
-	} else {
-		tok, err = tokenizer.Load(tokPath, c.Vocab)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if c.Ink != nil {
-		if err = inkling.Configure(tok, c.EOS); err != nil {
-			return nil, err
-		}
-	}
-	if c.Muse != nil {
-		if err = muse.Configure(tok, c.Muse.BOS, c.EOS); err != nil {
-			return nil, err
-		}
-	}
-	return tok, nil
 }
 
 func validateExperts(opts Options, hasExperts bool) error {
@@ -239,17 +200,17 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.Parallel > 1 && (c.Jina != "" || c.Type == chatterbox.Architecture || c.Type == whisper.Architecture) {
+	if opts.Parallel > 1 && (c.Jina == jina.Decision || c.encoder() || c.audio()) {
 		return nil, errors.New("parallel generation requires a text generation model")
 	}
 	hasExperts := c.Q4 != nil || c.Gemma != nil && c.Gemma.MoE
 	if opts.ExpertCacheBytes > 0 && !hasExperts {
 		return nil, errors.New("expert offloading requires Qwen4 or Gemma 4 MoE")
 	}
-	if c.Jina == jina.Omni || c.Jina == jina.Ranking {
-		return openJina(dir, c, opts)
+	if c.encoder() {
+		return openEncoder(dir, c, opts)
 	}
-	if c.Type == chatterbox.Architecture || c.Type == whisper.Architecture {
+	if c.audio() {
 		return openAudio(dir, c, opts)
 	}
 	if err = c.validate(); err != nil {
@@ -340,7 +301,7 @@ func Open(dir string, opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: tok, window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
+	e := &Engine{cfg: c, draftTokens: drafts, draftTree: opts.DraftTree, tok: c.textTokenizer(tok), window: program.Window, slots: program.Slots, limit: opts.Context, slot: make(chan struct{}, 1)}
 	e.sessions.budget = opts.SessionCacheBytes
 	e.sharedPrefix = opts.SharedPrefix
 	e.gpuSampling = opts.GPUSampling
@@ -351,8 +312,14 @@ func Open(dir string, opts Options) (*Engine, error) {
 			return nil, fmt.Errorf("session disk cache: %w", err)
 		}
 	}
-	if c.Jina == "" {
-		e.vision, e.visionErr = vision.New(c.Type, c.Hidden, c.Vision, snap)
+	if c.Jina == jina.Decision {
+		e.decider = jina.NewDecider(tok, e.limit, c.Temperatures, e.scoreDecision)
+	} else {
+		tower, err := vision.New(c.Type, c.Hidden, c.Vision, snap)
+		e.visionErr = err
+		if tower != nil {
+			e.vision = tower
+		}
 	}
 	switch opts.Backend {
 	case "", "cpu":
@@ -382,25 +349,36 @@ type ExpertCacheStats = gpu.ExpertCacheStats
 
 // ExpertCacheStats returns allocation sizes and cumulative transfers across
 // all sessions. It is safe to call during generation and after Close.
-func (e *Engine) ExpertCacheStats() ExpertCacheStats { return e.experts.Snapshot() }
+func (e *Engine) ExpertCacheStats() ExpertCacheStats {
+	if e.experts == nil {
+		return ExpertCacheStats{}
+	}
+	return e.experts.Snapshot()
+}
 
 // Task returns the inference method supported by this checkpoint.
 func (e *Engine) Task() string {
-	switch e.cfg.Type {
-	case chatterbox.Architecture:
-		return "speech"
-	case whisper.Architecture:
-		return "transcribe"
-	}
-	switch e.cfg.Jina {
-	case jina.Omni:
-		return "embed"
-	case jina.Ranking:
-		return "rerank"
-	case jina.Decision:
-		return "decide"
+	name, _ := e.taskModel()
+	return name
+}
+
+// A checkpoint supplies one task. Keep these interfaces immutable so
+// capability checks are safe even during Close. Text generation owns
+// its graph executor directly.
+func (e *Engine) taskModel() (string, model.Model) {
+	switch {
+	case e.synthesizer != nil:
+		return "speech", e.synthesizer
+	case e.transcriber != nil:
+		return "transcribe", e.transcriber
+	case e.embedder != nil:
+		return "embed", e.embedder
+	case e.reranker != nil:
+		return "rerank", e.reranker
+	case e.decider != nil:
+		return "decide", e.decider
 	default:
-		return "generate"
+		return "generate", nil
 	}
 }
 
@@ -408,8 +386,8 @@ func (e *Engine) accepts(ctx context.Context, task string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if e.Task() != task {
-		return fmt.Errorf("%w: model supports %s, requested %s", ErrInvalidRequest, e.Task(), task)
+	if supported := e.Task(); supported != task {
+		return fmt.Errorf("%w: model supports %s, requested %s", ErrInvalidRequest, supported, task)
 	}
 	return nil
 }
@@ -427,7 +405,7 @@ func (e *Engine) acquire(ctx context.Context, task string) error {
 		<-e.slot
 		return err
 	}
-	if e.encoder == nil && e.run == nil && e.speech == nil && e.transcriber == nil {
+	if e.closed {
 		<-e.slot
 		return errClosed
 	}
@@ -449,19 +427,12 @@ func (e *Engine) Close() {
 	}
 	e.slot <- struct{}{}
 	defer func() { <-e.slot }()
-	if e.speech != nil {
-		e.speech.Close()
-		e.speech = nil
+	if e.closed {
+		return
 	}
-	if e.transcriber != nil {
-		e.transcriber.Close()
-		e.transcriber = nil
-	}
-	if e.encoder != nil {
-		if e.encoder.Device != nil {
-			e.encoder.Device.Close()
-		}
-		e.encoder = nil
+	e.closed = true
+	if _, m := e.taskModel(); m != nil {
+		m.Close()
 	}
 	if e.run != nil {
 		if e.scheduler != nil {
@@ -506,18 +477,7 @@ func (e *Engine) encodePrompt(r Request, media *mediaPrompt) ([]int, error) {
 		if len(r.Tools) > 0 {
 			return nil, errors.New("tools require chat messages")
 		}
-		if e.cfg.M5 != nil {
-			return append([]int{e.tok.Added["<s>"]}, e.tok.Encode(r.Prompt)...), nil
-		}
-		// Base Gemma tokenizers prepend BOS. The instruction checkpoints
-		// leave it to the chat template, even when encoding plain text.
-		if e.cfg.Gemma != nil && !e.cfg.Gemma.Chat {
-			return append([]int{e.cfg.Gemma.BOS}, e.tok.Encode(r.Prompt)...), nil
-		}
-		if e.cfg.Muse != nil {
-			return append([]int{e.cfg.Muse.BOS}, e.tok.Encode(r.Prompt)...), nil
-		}
-		return e.tok.Encode(r.Prompt), nil
+		return e.tok.EncodePrompt(r.Prompt), nil
 	}
 	return e.chat(r.Messages, r.Tools, r.effort(), true, media)
 }
@@ -561,18 +521,7 @@ func (e *Engine) chat(messages []Message, tools []Tool, effort string, generatio
 			}
 		}
 	}
-	render := qwen.ChatWithTools
-	switch {
-	case e.cfg.Gemma != nil:
-		render = gemma.ChatWithTools
-	case e.cfg.Ink != nil:
-		render = inkling.ChatWithTools
-	case e.cfg.Muse != nil:
-		render = muse.ChatWithTools
-	case e.cfg.M5 != nil:
-		render = mistral.ChatWithTools
-	}
-	ids, err := render(e.tok, messages, tools, effort, generation)
+	ids, err := e.tok.Render(messages, tools, effort, generation)
 	if err != nil || len(visuals) == 0 {
 		return ids, err
 	}
@@ -596,7 +545,7 @@ func (e *Engine) recipient(r Request, thinking bool) recipient {
 		case e.cfg.Muse != nil:
 			return muse.NewRecipient(thinking, r.Tools...)
 		case e.cfg.M5 != nil:
-			return &mistral.Recipient{Thinking: thinking, Tools: len(r.Tools) > 0}
+			return &mistral.Recipient{Tools: len(r.Tools) > 0}
 		}
 	}
 	return nil

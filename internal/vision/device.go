@@ -1,6 +1,10 @@
 package vision
 
-import "github.com/adrianliechti/wingman-engine/internal/checkpoint"
+import (
+	"context"
+
+	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+)
 
 // Device provides the image operations shared by vision and diffusion.
 // Attention replaces q with the result. K/V are row-major and the optional
@@ -23,6 +27,7 @@ type LayerDevice interface {
 // of each attention region are consecutive, given as start and end.
 type Tower struct {
 	Kind            string
+	Causal          bool
 	Layers          []Layer
 	Heads           int
 	Epsilon         float32
@@ -32,3 +37,31 @@ type Tower struct {
 }
 
 type Rotation struct{ Cos, Sin float32 }
+
+// Encode runs a transformer over already embedded rows. Text uses causal
+// attention within each sequence. Temporal attention sees the entire clip.
+func (t Tower) Encode(ctx context.Context, x []float32, device Device, cache *checkpoint.FloatCache) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d, ok := device.(LayerDevice); ok {
+		if done, err := d.EncodeLayers(x, t); done || err != nil {
+			return err
+		}
+	}
+	e := &Encoder{kind: t.Kind, hidden: t.Layers[0].O.Out, heads: t.Heads, epsilon: t.Epsilon, layers: t.Layers, cache: cache}
+	w := workspace{Encoder: e, device: device, ctx: ctx, pairing: t.Pairing, causal: t.Causal}
+	regions := make([][]int, len(t.Frames))
+	for i, span := range t.Frames {
+		region := make([]int, span[1]-span[0])
+		for j := range region {
+			region[j] = span[0] + j
+		}
+		regions[i] = region
+	}
+	w.encode(x, t.Rotations, regions, nil)
+	if w.err != nil {
+		return w.err
+	}
+	return ctx.Err()
+}

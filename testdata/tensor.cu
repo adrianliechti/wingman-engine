@@ -53,6 +53,21 @@ static void bf16Projections() {
             std::exit(1);
         }
     }
+    // Voxtral's four encoder rows and six acoustic rows reuse a BF16
+    // weight tile. Require the same reductions as independent rows.
+    for (uint n : {4u,6u}) {
+        p.batch=n;
+        wm_projection_dense<<<dim3(rows,n),32>>>(ref,x,nullptr,w,p,nullptr);
+        if (n==4) wm_projection_bf16_rows<4><<<rows/4,dim3(32,4)>>>(out,x,w,p);
+        else wm_projection_bf16_rows<8><<<rows/4,dim3(32,4)>>>(out,x,w,p);
+        check(cudaDeviceSynchronize());
+        for (uint t=0;t<n;t++) for (uint r=0;r<rows;r++) {
+            if (out[t*pitch+r]!=ref[t*pitch+r]) {
+                std::fprintf(stderr,"BF16 batch=%u token=%u row=%u differs\n",n,t,r);
+                std::exit(1);
+            }
+        }
+    }
     p.groups=4;
     for (uint n : {1u,2u,7u}) {
         p.first=batch-n; p.batch=n;
@@ -247,6 +262,35 @@ static void project() {
         }
     }
     std::printf("FP16 format=%d dense and wrapping projections pass\n",Format);
+    // A partial final warp tile, a nonzero input offset and ring wrap
+    // must all agree bitwise with one launch per token, including guards.
+    wm_op op={};
+    op.x=x; op.weight=w; op.out=out;
+    for (bool ring : {false,true}) {
+        p.outStep=ring ? 0 : pitch;
+        p.stride=ring ? pitch : 0;
+        p.slots=ring ? slots : 0;
+        p.position=ring ? offset : 0;
+        for (uint n : {2u,3u,4u,5u,6u,7u,8u,11u,16u}) {
+            for (uint i=0;i<slots*pitch;i++) out[i]=guard;
+            p.batch=1;
+            for (uint t=0;t<n;t++) {
+                p.first=2+t;
+                wm_launch_projection_mv<Format>(nullptr,op,p);
+            }
+            check(cudaDeviceSynchronize());
+            std::vector<float> ref(out,out+slots*pitch);
+            for (uint i=0;i<slots*pitch;i++) out[i]=guard;
+            p.first=2; p.batch=n;
+            wm_launch_projection_mv<Format>(nullptr,op,p);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(ref.data(),out,ref.size()*sizeof(float))) {
+                std::fprintf(stderr,"FP32 format=%d ring=%d batch=%u differs from decode\n",Format,ring,n);
+                std::exit(1);
+            }
+        }
+    }
+    std::printf("FP32 format=%d dense and wrapping batches agree with decode\n",Format);
     check(cudaFree(scratch)); check(cudaFree(w)); check(cudaFree(x)); check(cudaFree(out));
 }
 

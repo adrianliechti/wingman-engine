@@ -47,17 +47,19 @@ run_alias() {
 test "$(run_alias jinaai/jina-embeddings-v5.1-omni-small)" = 'embed 0'
 test "$(run_alias jinaai/jina-reranker-v3.5)" = 'rerank 0'
 test "$(run_alias jinaai/jina-decision-v1)" = 'decide 4'
-test "$(run_alias ResembleAI/chatterbox-turbo)" = 'speech 0'
+test "$(run_alias mistralai/Voxtral-4B-TTS-2603)" = 'speech 0'
+test "$(run_alias mistralai/Voxtral-Mini-4B-Realtime-2602)" = 'transcribe 0'
+test "$(run_alias mistralai/Mistral-Multimodal-Embed-1B)" = 'embed 0'
 test "$(run_alias openai/whisper-large-v3-turbo)" = 'transcribe 0'
 test "$(run_alias google/gemma-4-26B-A4B-it)" = 'run 4'
 test "$(task --silent run REPO=fixture/standalone WINGMAN_MODELS="$shared" BACKEND=cpu)" = 'run 0'
 test "$(task --silent run REPO=fixture/standalone WINGMAN_MODELS="$shared" BITS=8 BACKEND=cpu)" = 'run 8'
 
 # The preparation step must not prepend a status line to binary stdout.
-mkdir "$shared/chatterbox-turbo"
-printf abc >"$shared/chatterbox-turbo/conds.pt"
-echo "3 conds.pt ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >scripts/chatterbox-turbo-files.txt
-test "$(task --silent run REPO=ResembleAI/chatterbox-turbo WINGMAN_MODELS="$shared" BACKEND=cpu 2>"$tmp/prepare.log")" = 'speech 0'
+mkdir "$shared/Voxtral-4B-TTS-2603"
+printf abc >"$shared/Voxtral-4B-TTS-2603/params.json"
+echo "3 params.json ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >scripts/voxtral-tts-files.txt
+test "$(task --silent run REPO=mistralai/Voxtral-4B-TTS-2603 WINGMAN_MODELS="$shared" BACKEND=cpu 2>"$tmp/prepare.log")" = 'speech 0'
 grep -q 'Model ready' "$tmp/prepare.log"
 
 # Simulate a partial transfer of a nested adapter followed by a resume.
@@ -82,3 +84,14 @@ PATH="$tmp/bin:$PATH" scripts/download-model.sh "$repo" "$shared/omni" >"$tmp/do
 }
 test "$(cat "$shared/omni/$path")" = abc
 VERIFY=1 scripts/download-model.sh "$repo" "$shared/omni" >/dev/null
+
+# Preset voice files also have to retain their subdirectory.
+path=voice_embedding/casual_male.pt
+echo "3 $path ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >>scripts/voxtral-tts-files.txt
+repo=mistralai/Voxtral-4B-TTS-2603
+PATH="$tmp/bin:$PATH" scripts/download-model.sh "$repo" "$shared/Voxtral-4B-TTS-2603" >"$tmp/voices.log" 2>&1 || {
+    cat "$tmp/voices.log" >&2
+    exit 1
+}
+test "$(cat "$shared/Voxtral-4B-TTS-2603/$path")" = abc
+VERIFY=1 scripts/download-model.sh "$repo" "$shared/Voxtral-4B-TTS-2603" >/dev/null

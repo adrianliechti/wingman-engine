@@ -13,7 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
-	"github.com/adrianliechti/wingman-engine/internal/jina"
+	"github.com/adrianliechti/wingman-engine/internal/graph"
 	"github.com/adrianliechti/wingman-engine/internal/qwenimage"
 	"github.com/adrianliechti/wingman-engine/internal/vision"
 )
@@ -37,6 +37,7 @@ type weightKey struct {
 	path   string
 	offset int64
 	count  int
+	folded bool // normalized, reordered weights for causal convolution
 }
 
 // Device streams projections and holds cached weights for an encoder or diffusion model.
@@ -69,7 +70,7 @@ func NewImageDevice(ctx context.Context, backend string, bits int) (qwenimage.De
 }
 
 // NewEncoderDevice opens a device with weight reuse across encoder requests.
-func NewEncoderDevice(backend string) (jina.Device, error) {
+func NewEncoderDevice(backend string) (graph.EncoderDevice, error) {
 	if backend != Backend {
 		return nil, fmt.Errorf("this build supports %s, requested %s", Backend, backend)
 	}
@@ -240,7 +241,7 @@ func (g *Device) padded(slot int, p checkpoint.Visual, cols, height, width int) 
 	case "F16":
 		w.format = 2
 	}
-	key := weightKey{t.File, t.Offset, count}
+	key := weightKey{path: t.File, offset: t.Offset, count: count}
 	if cached, ok := g.cache[key]; ok {
 		return cached, nil
 	}

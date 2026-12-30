@@ -1,14 +1,14 @@
 // Each lane in an Apple SIMD matrix holds two adjacent columns of one
 // row. Reorder K in both operands so a packed word feeds four multiplies
-// without threadgroup staging. Dense blocks use 16 output channels.
+// without threadgroup staging. Dense blocks use 8 or 16 output channels.
 // A short expert list uses eight, with a second matrix for Qwen's gate.
 #if defined(WM_MATRIX)
-template<uint T, bool Routed, bool Pair>
+template<uint T, bool Routed, bool Pair, uint DenseRows=2>
 inline void wm_fragment_tile(
     device float *out, device const float4 *x, device const uint *w,
     constant wm_params &p, uint base, ushort lane, uint count,
     device const uint *slots, uint expert) {
-    constexpr uint R=Routed && !Pair ? 1 : 2;
+    constexpr uint R=Routed ? (Pair ? 2 : 1) : DenseRows;
     const uint r=((lane>>2)&4u)+((lane>>1)&3u), c=((lane>>1)&4u)+2*(lane&1u);
     const uint row=base+r;
     const uint first=row+(Routed ? expert*(Pair?2:1)*p.stride : 0);
@@ -45,8 +45,8 @@ inline void wm_fragment_tile(
                 } else {
                     scale=wm_nv_scale(w,idx*8,p.elements);
                 }
-                lo[j]=wm_e2m1x4(word,scale);
-                hi[j]=wm_e2m1x4(word>>16,scale);
+                lo[j]=Routed ? wm_e2m1x4(word,scale) : wm_e2m1_lookup(word)*scale;
+                hi[j]=Routed ? wm_e2m1x4(word>>16,scale) : wm_e2m1_lookup(word>>16)*scale;
             } else {
                 wm_affine s=wm_affine4(w,idx,p);
                 lo[j]=wm_unpack4(word,s.scale,s.bias);
@@ -95,5 +95,15 @@ kernel void wm_projection_dense_fragment(
     uint tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
     if (p.batch<=8) wm_fragment_tile<1,false,false>(out,x,w,p,tile*16,lane,p.batch,nullptr,0);
     else wm_fragment_tile<2,false,false>(out,x,w,p,tile*16,lane,p.batch,nullptr,0);
+}
+
+// Smaller projections need more independent SIMD groups. Use one
+// output matrix per group and preserve the exact K reduction order.
+kernel void wm_projection_dense_fragment8(
+    device float *out [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device const uint *w [[buffer(3)]], constant wm_params &p [[buffer(4)]],
+    uint tile [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_threadgroup]]) {
+    if (p.batch<=8) wm_fragment_tile<1,false,false,1>(out,x,w,p,tile*8,lane,p.batch,nullptr,0);
+    else wm_fragment_tile<2,false,false,1>(out,x,w,p,tile*8,lane,p.batch,nullptr,0);
 }
 #endif

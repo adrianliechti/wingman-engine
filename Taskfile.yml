@@ -12,8 +12,8 @@ vars:
   BACKEND: '{{default (ternary "metal" "cuda" (eq OS "darwin")) .BACKEND}}'
   KV_BITS: '{{default "32" .KV_BITS}}'
   # Select the right task for explicit repositories with local aliases.
-  CHECKPOINT: '{{if or (hasPrefix "jinaai/" .REPO) (eq .REPO "ResembleAI/chatterbox-turbo" "openai/whisper-large-v3-turbo")}}{{base .REPO}}{{else}}{{base .MODEL}}{{end}}'
-  SOURCE_ONLY: '{{or (hasPrefix "jina-embeddings-" .CHECKPOINT) (hasPrefix "jina-reranker-" .CHECKPOINT) (eq .CHECKPOINT "chatterbox-turbo" "whisper-large-v3-turbo")}}'
+  CHECKPOINT: '{{if or (hasPrefix "jinaai/" .REPO) (eq .REPO "mistralai/Voxtral-4B-TTS-2603" "mistralai/Voxtral-Mini-4B-Realtime-2602" "mistralai/Mistral-Multimodal-Embed-1B" "openai/whisper-large-v3-turbo")}}{{base .REPO}}{{else}}{{base .MODEL}}{{end}}'
+  SOURCE_ONLY: '{{or (hasPrefix "jina-embeddings-" .CHECKPOINT) (hasPrefix "jina-reranker-" .CHECKPOINT) (eq .CHECKPOINT "Voxtral-4B-TTS-2603" "Voxtral-Mini-4B-Realtime-2602" "Mistral-Multimodal-Embed-1B" "whisper-large-v3-turbo")}}'
   PACKAGE:
     sh: |
       model={{shellQuote .MODEL}}
@@ -84,9 +84,9 @@ tasks:
       - task: gpu
       - |
         case "$WM_CHECKPOINT" in
-          chatterbox-turbo) set -- speech -input "$WM_PROMPT" ;;
-          whisper-large-v3-turbo) set -- transcribe ;;
-          jina-embeddings-*) set -- embed ;;
+          Voxtral-4B-TTS-2603) set -- speech -input "$WM_PROMPT" ;;
+          whisper-large-v3-turbo|Voxtral-Mini-4B-Realtime-2602) set -- transcribe ;;
+          jina-embeddings-*|Mistral-Multimodal-Embed-1B) set -- embed ;;
           jina-reranker-*) set -- rerank ;;
           jina-decision-*) set -- decide ;;
           *) set -- run -prompt "$WM_PROMPT" ;;

@@ -136,6 +136,9 @@ func TestGemmaVideoSampling(t *testing.T) {
 	if err != nil || len(media.spans) != 32 {
 		t.Fatal(len(media.spans), err)
 	}
+	imageStart, _ := e.tok.SpecialToken("<|image>")
+	video, _ := e.tok.SpecialToken("<|video|>")
+	imageEnd, _ := e.tok.SpecialToken("<image|>")
 	for i, span := range media.spans {
 		index := i * len(frames) / 32
 		if span.A != frames[index] || span.B != span.A || span.Width*span.Height != 64 {
@@ -143,7 +146,7 @@ func TestGemmaVideoSampling(t *testing.T) {
 		}
 		// Each timestamp is followed by a separate bidirectional region.
 		start := span.start
-		if ids[start-1] != e.tok.Added["<|image>"] || ids[start] != e.tok.Added["<|video|>"] || ids[start+64] != e.tok.Added["<image|>"] {
+		if ids[start-1] != imageStart || ids[start] != video || ids[start+64] != imageEnd {
 			t.Fatalf("unexpected delimiters at frame %d", i)
 		}
 	}

@@ -11,6 +11,24 @@ WM_INLINE void wm_rope_at(WM_DEVICE float *out, WM_DEVICE const float *x, WM_DEV
     uint step=p.headsPerKV==4 ? p.position/4 : p.position;
     uint anglePos=p.headsPerKV==4 ? step*4 : position;
     uint dst=wm_slot(step,p)*p.stride+row*p.width;
+    // Voxtral uses raw projected Q/K and unnormalized values.
+    if (p.headsPerKV==11) {
+        for (uint i=lane;i<p.width;i+=WM_LANES) out[dst+i]=x[src+i];
+        return;
+    }
+    if (p.headsPerKV==9 || p.headsPerKV==10) {
+        uint n=p.width/2;
+        for (uint i=lane;i<n;i+=WM_LANES) {
+            uint j=p.headsPerKV==9 ? i : 2*i;
+            uint k=p.headsPerKV==9 ? i+n : 2*i+1;
+            float angle=float(anglePos)*pow(p.theta,-float(i)/float(n));
+            float cs=cos(angle),sn=sin(angle);
+            float a=x[src+j],b=x[src+k];
+            out[dst+j]=a*cs-b*sn;
+            out[dst+k]=a*sn+b*cs;
+        }
+        return;
+    }
     uint pairs=p.width/(p.headsPerKV>2 ? 4 : 8);
     float ss=0;
     for (uint i=lane;i<p.width;i+=WM_LANES) ss+=x[src+i]*x[src+i];

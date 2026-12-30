@@ -35,18 +35,19 @@ __global__ void wm_attention_mix_decode(float *out,const float *prob,const float
 }
 
 // Match the 32-lane score reduction. Do the first one or two butterfly
-// stages in registers. A long linear history uses 16 lanes per dot to
+// stages in registers. FP32 rows can use 16 lanes per dot to
 // halve the query registers and overlap more independent key reads.
-template<bool Tree=false, bool Linear=false>
+template<bool Tree=false, bool FP32=false, uint Rows=32, bool ByKey=false>
 __global__ void wm_attention_score_gqa(float *out,const float *q,const float *keys,wm_params p,const wm_tree *tree=nullptr) {
     wm_decode_params(p);
-    constexpr uint Lanes=Linear ? 16 : 8, Columns=128/Lanes, Parts=32/Lanes;
-    constexpr int Unroll=Linear ? 4 : 1;
-    const uint t=blockIdx.z, h=blockIdx.y*4, lane=threadIdx.x%Lanes;
+    constexpr uint Lanes=FP32 ? 16 : 8, Columns=128/Lanes, Parts=32/Lanes;
+    constexpr int Unroll=FP32 ? 4 : 1;
+    const uint t=ByKey ? blockIdx.x : blockIdx.z, tile=ByKey ? blockIdx.z : blockIdx.x;
+    const uint h=blockIdx.y*4, lane=threadIdx.x%Lanes;
     const uint mask=((1u<<Lanes)-1)<<(threadIdx.x/Lanes*Lanes);
-    p.position+=Tree ? tree->depth[t] : t;
+    p.position+=Tree ? tree->depth[t] : (p.bidirectional ? p.batch-1 : t);
     const uint count=wm_visible(p), first=p.position+1-count;
-    uint i=blockIdx.x*(32*Columns)+threadIdx.y*Parts+threadIdx.x/Lanes;
+    uint i=tile*(Rows*Columns)+threadIdx.y*Parts+threadIdx.x/Lanes;
     if (i>=count) return;
     float query[4][Columns];
     #pragma unroll
@@ -55,11 +56,11 @@ __global__ void wm_attention_score_gqa(float *out,const float *q,const float *ke
         for (uint c=0;c<Columns;c++) query[j][c]=q[t*p.xStep+(h+j)*128+c*Lanes+lane];
     uint slot=wm_slot(first+i,p), kv=(h/p.headsPerKV)*128;
     #pragma unroll Unroll
-    for (uint k=0;k<32 && i<count;k++,i+=Columns) {
+    for (uint k=0;k<Rows && i<count;k++,i+=Columns) {
         if (Tree && first+i>=p.origin) slot=wm_slot(p.origin+tree->path[t][first+i-p.origin],p);
         float v[Columns];
         #pragma unroll
-        for (uint c=0;c<Columns;c++) v[c]=wm_kv(keys,slot*p.stride+kv+c*Lanes+lane,Linear ? 0 : p.kvBits);
+        for (uint c=0;c<Columns;c++) v[c]=wm_kv(keys,slot*p.stride+kv+c*Lanes+lane,FP32 ? 0 : p.kvBits);
         #pragma unroll
         for (uint j=0;j<4;j++) {
             float a[Parts]={};
@@ -79,69 +80,129 @@ __global__ void wm_attention_score_gqa(float *out,const float *q,const float *ke
     }
 }
 
-// Keep the eight ordered partial sums used by wm_attention_mix_decode.
-// Four heads share each value vector and each reads its own probabilities.
-template<bool Tree=false, bool Linear=false>
+// Nearby blocks consume the same key tile before it leaves L2. For
+// short histories, let one token occupy more blocks with a 64-key tile.
+// A verification batch has enough work to use the full 256-key tile.
+template<bool Tree>
+static void wm_launch_gqa_score(cudaStream_t stream,float *out,const float *q,const float *k,
+                                wm_params p,const wm_tree *tree) {
+    uint keys=p.position+p.batch;
+    if (p.window && keys>p.window) keys=p.window;
+    dim3 threads(32,4);
+    if (!p.kvBits && p.batch==1 && keys<=32768) {
+        dim3 blocks(1,p.groups/4,(keys+63)/64);
+        wm_attention_score_gqa<Tree,true,8,true><<<blocks,threads,0,stream>>>(out,q,k,p,tree);
+    } else if (!p.kvBits && !p.window && !p.slots && keys>2048) {
+        uint tiles=(keys+255)/256;
+        if (keys>=32768 && tiles<=65535) {
+            dim3 blocks(p.batch,p.groups/4,tiles);
+            wm_attention_score_gqa<Tree,true,32,true><<<blocks,threads,0,stream>>>(out,q,k,p,tree);
+        } else {
+            dim3 blocks(tiles,p.groups/4,p.batch);
+            wm_attention_score_gqa<Tree,true><<<blocks,threads,0,stream>>>(out,q,k,p,tree);
+        }
+    } else {
+        dim3 blocks((keys+511)/512,p.groups/4,p.batch);
+        wm_attention_score_gqa<Tree><<<blocks,threads,0,stream>>>(out,q,k,p,tree);
+    }
+}
+
+// Split a 128-channel head between two blocks. One-token decode has
+// few blocks, so give each head its own pair. During verification two
+// heads share each value read. Keep the eight ordered sums per channel.
+template<bool Tree=false, uint Heads=2>
 __global__ void wm_attention_mix_decode_gqa(float *out,const float *prob,const float *values,wm_params p,const wm_tree *tree=nullptr) {
     wm_decode_params(p);
-    __shared__ float4 parts[8][4][32];
-    uint lane=threadIdx.x, warp=threadIdx.y, t=blockIdx.y, h=blockIdx.x*4;
+    constexpr int Rows=Heads==1 ? 8 : 4;
+    __shared__ float2 parts[8][Heads][32];
+    uint lane=threadIdx.x, warp=threadIdx.y, t=blockIdx.z, h=blockIdx.x*Heads;
     p.position+=Tree ? tree->depth[t] : t;
     uint count=wm_visible(p), first=p.position+1-count;
-    uint channel=(h/p.headsPerKV)*128+lane*4;
-    float4 acc[4]={};
-    uint i=warp;
-    if constexpr (Linear) {
-        // Only the verified prefix is contiguous. Load groups of eight
-        // rows while the warp can use them without following tree edges.
-        uint end=Tree ? p.origin : count;
-        for (;i+56<end;i+=64) {
-            float4 v[8];
-            float weights[4][8];
+    uint c=blockIdx.y*64+lane*2, channel=(h/p.headsPerKV)*128+c;
+    prob+=t*p.xStep+h*count;
+    float2 acc[Heads]={};
+    uint i=warp, slot=wm_slot(first+i,p);
+    if (!p.kvBits) {
+        // Only the prefix before a tree is contiguous. Handle the
+        // ancestors separately so a sibling is never included.
+        uint end=Tree ? p.origin-min(first,p.origin) : count;
+        for (;i+8*(Rows-1)<end;i+=8*Rows) {
+            float2 v[Rows];
+            float weights[Heads][Rows];
             #pragma unroll
-            for (uint k=0;k<8;k++)
-                v[k]=*reinterpret_cast<const float4 *>(values+(i+8*k)*p.stride+channel);
+            for (int k=0;k<Rows;k++) {
+                uint s=slot+8*k;
+                if (p.slots && s>=p.slots) s-=p.slots;
+                v[k]=*reinterpret_cast<const float2 *>(values+s*p.stride+channel);
+            }
             #pragma unroll
-            for (uint j=0;j<4;j++)
+            for (uint j=0;j<Heads;j++)
                 #pragma unroll
-                for (uint k=0;k<8;k++) weights[j][k]=prob[t*p.xStep+(h+j)*count+i+8*k];
+                for (int k=0;k<Rows;k++) weights[j][k]=prob[j*count+i+8*k];
             #pragma unroll
-            for (uint k=0;k<8;k++)
+            for (int k=0;k<Rows;k++)
                 #pragma unroll
-                for (uint j=0;j<4;j++) {
+                for (uint j=0;j<Heads;j++) {
                     float a=weights[j][k];
                     acc[j].x+=a*v[k].x; acc[j].y+=a*v[k].y;
-                    acc[j].z+=a*v[k].z; acc[j].w+=a*v[k].w;
                 }
+            slot+=8*Rows;
+            if (p.slots && slot>=p.slots) slot-=p.slots;
         }
     }
-    uint slot=wm_slot(first+i,p);
     for (;i<count;i+=8) {
         if (Tree && first+i>=p.origin) slot=wm_slot(p.origin+tree->path[t][first+i-p.origin],p);
         uint base=slot*p.stride+channel;
-        float4 v;
-        if (Linear || !p.kvBits) v=*reinterpret_cast<const float4 *>(values+base);
-        else v=make_float4(wm_kv(values,base,p.kvBits),wm_kv(values,base+1,p.kvBits),
-                           wm_kv(values,base+2,p.kvBits),wm_kv(values,base+3,p.kvBits));
+        float2 v;
+        if (!p.kvBits) v=*reinterpret_cast<const float2 *>(values+base);
+        else v=make_float2(wm_kv(values,base,p.kvBits),wm_kv(values,base+1,p.kvBits));
         #pragma unroll
-        for (uint j=0;j<4;j++) {
-            float a=prob[t*p.xStep+(h+j)*count+i];
+        for (uint j=0;j<Heads;j++) {
+            float a=prob[j*count+i];
             acc[j].x+=a*v.x; acc[j].y+=a*v.y;
-            acc[j].z+=a*v.z; acc[j].w+=a*v.w;
         }
         slot+=8;
         if (p.slots && slot>=p.slots) slot-=p.slots;
     }
     #pragma unroll
-    for (uint j=0;j<4;j++) parts[warp][j][lane]=acc[j];
+    for (uint j=0;j<Heads;j++) parts[warp][j][lane]=acc[j];
     __syncthreads();
-    if (warp<4) {
-        float4 sum=parts[0][warp][lane];
+    if (warp<Heads) {
+        float2 sum=parts[0][warp][lane];
         #pragma unroll
         for (uint j=1;j<8;j++) {
-            float4 v=parts[j][warp][lane];
-            sum.x+=v.x; sum.y+=v.y; sum.z+=v.z; sum.w+=v.w;
+            float2 v=parts[j][warp][lane];
+            sum.x+=v.x; sum.y+=v.y;
         }
-        *reinterpret_cast<float4 *>(out+t*p.outStep+(h+warp)*128+lane*4)=sum;
+        *reinterpret_cast<float2 *>(out+t*p.outStep+(h+warp)*128+c)=sum;
+    }
+}
+
+// All queries in a DFlash block attend to the same window. Four
+// query heads share a value. Transpose the 32 partial sums so the
+// original lane order and butterfly reduction stay intact.
+__global__ void wm_attention_mix_dflash(float *out,const float *prob,const float *values,wm_params p) {
+    __shared__ float parts[32][4][33];
+    uint lane=threadIdx.x, warp=threadIdx.y, h=blockIdx.x*4, t=blockIdx.z;
+    p.position+=p.batch-1;
+    uint count=wm_visible(p), first=p.position+1-count;
+    uint kv=blockIdx.x*128+blockIdx.y*32+lane;
+    uint slot=wm_slot(first+warp,p);
+    float acc[4]={};
+    #pragma unroll 4
+    for (uint i=warp;i<count;i+=32) {
+        float v=values[slot*p.stride+kv];
+        #pragma unroll
+        for (uint j=0;j<4;j++) acc[j]+=prob[t*p.xStep+(h+j)*count+i]*v;
+        slot+=32;
+        if (p.slots && slot>=p.slots) slot-=p.slots;
+    }
+    #pragma unroll
+    for (uint j=0;j<4;j++) parts[warp][j][lane]=acc[j];
+    __syncthreads();
+    #pragma unroll
+    for (uint j=0;j<4;j++) {
+        float v=wm_sum(parts[lane][j][warp]);
+        if (!lane) out[t*p.outStep+(h+j)*128+blockIdx.y*32+warp]=v;
     }
 }

@@ -12,30 +12,16 @@ import (
 	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
-// Request uses mono 16 kHz samples. Language is an ISO language code or
-// empty for automatic detection. Prompt supplies prior transcript context.
-type Request struct {
-	Audio            []float32
-	Language, Prompt string
-	Timestamps       bool
-}
-
-type Result struct {
-	Text     string    `json:"text"`
-	Language string    `json:"language"`
-	Duration float64   `json:"duration"`
-	Segments []Segment `json:"segments,omitempty"`
-}
-
-type Segment struct {
-	Start float64 `json:"start"`
-	End   float64 `json:"end"`
-	Text  string  `json:"text"`
-}
+type Request = model.TranscribeRequest
+type Result = model.Transcription
+type Segment = model.TranscriptSegment
 
 func (m *Model) Transcribe(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
+	}
+	if req.DelayMS != 0 {
+		return Result{}, fmt.Errorf("%w: transcription delay requires Voxtral Realtime", model.ErrInvalidRequest)
 	}
 	if len(req.Audio) == 0 {
 		return Result{}, fmt.Errorf("%w: missing audio", model.ErrInvalidRequest)

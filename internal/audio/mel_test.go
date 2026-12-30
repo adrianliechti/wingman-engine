@@ -2,6 +2,7 @@ package audio
 
 import (
 	"math"
+	"os"
 	"slices"
 	"testing"
 )
@@ -68,6 +69,42 @@ func TestLogMel(t *testing.T) {
 		t.Fatal("peak normalization changed features")
 	}
 	if y := LogMel(x, len(x), len(x)/160); len(y) != 10*MelBins || slices.Equal(y, short[:len(y)]) {
-		t.Fatal("S3 must reflect the actual clip")
+		t.Fatal("expected reflection at the end of an unpadded clip")
+	}
+}
+
+func TestStreamingMel(t *testing.T) {
+	wav, err := os.ReadFile("../../testdata/speech.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := DecodeWAV(wav, SampleRate, 3*SampleRate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 32 silent 80 ms frames, plus half a window before the first center.
+	data := make([]float32, fftSize/2+32*8*hop)
+	data = append(data, samples...)
+	const frames = 480
+	mel := StreamingMel(data, frames)
+	// Values from the Voxtral Realtime feature extractor for speech.wav.
+	for _, ref := range []struct {
+		frame, bin int
+		value      float64
+	}{
+		{0, 0, -.625}, {255, 40, -.625}, {277, 9, .31520313},
+		{303, 30, -.1935184}, {345, 75, .12610215}, {415, 100, -.625},
+	} {
+		if got := float64(mel[ref.frame*MelBins+ref.bin]); !(math.Abs(got-ref.value) < .00002) {
+			t.Errorf("frame %d bin %d got %.8f, want %.8f", ref.frame, ref.bin, got, ref.value)
+		}
+	}
+	for i := 0; i < frames; i += 8 {
+		block := StreamingMel(data[i*hop:i*hop+7*hop+fftSize], 8)
+		for j, v := range block {
+			if !(math.Abs(float64(v-mel[i*MelBins+j])) < .0001) {
+				t.Fatalf("mel feature changed at frame %d bin %d", i+j/MelBins, j%MelBins)
+			}
+		}
 	}
 }

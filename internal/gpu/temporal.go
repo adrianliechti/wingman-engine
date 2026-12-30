@@ -5,46 +5,29 @@ package gpu
 // #include "gpu.h"
 import "C"
 
-// Temporal applies an optional Snake activation, then a dilated Conv1d.
-// The normalized weights have layout [out,tap,in]. Keep the full input on
-// device across tiles, including taps that straddle two adjacent tiles.
-func (g *Device) Temporal(dst, x, w, alpha []float32, in, out, size, dilation int) error {
-	n, k := len(x)/in, in*size
-	if err := g.upload(&g.input, x); err != nil {
+import "github.com/adrianliechti/wingman-engine/internal/checkpoint"
+
+// Temporal projects the audio decoder's causal windows. Keep the folded
+// FP32 weights separate from the raw checkpoint tensor in the device cache.
+func (g *Device) Temporal(dst, x, matrix []float32, source checkpoint.Visual, in, out int) error {
+	if err := g.prepare(len(x)/in, in, out); err != nil {
 		return err
 	}
-	if len(alpha) > 0 {
-		if err := g.upload(&g.aux, alpha); err != nil {
+	t, _ := source.FloatTensor()
+	key := weightKey{path: t.File, offset: t.Offset, count: len(matrix), folded: true}
+	w, ok := g.cache[key]
+	if !ok {
+		b := &g.weights[0]
+		if err := g.upload(b, matrix); err != nil {
 			return err
 		}
-		act := C.wm_op{kind: C.ACTIVATION_SNAKE, groups: C.uint(min(4096, (len(x)+31)/32)), out: g.input.ptr, x: g.input.ptr, y: g.aux.ptr,
-			params: C.wm_params{width: C.uint(len(x)), stride: C.uint(in)}}
-		if err := g.run([]C.wm_op{act}, nil, 1, 0); err != nil {
-			return err
+		w = deviceWeight{ptr: b.ptr, elements: C.uint(len(matrix))}
+		if g.cache != nil && int64(b.bytes) <= g.budget {
+			g.cache[key] = w
+			g.budget -= int64(b.bytes)
+			*b = deviceBuffer{}
 		}
 	}
-	if err := g.upload(&g.weights[0], w); err != nil {
-		return err
-	}
-	// Bound expanded windows to 32 MiB for long clips.
-	tile := min(n, 8192, max(1, (8<<20)/k))
-	if err := g.reserve(&g.tmp, 4*tile*k); err != nil {
-		return err
-	}
-	if err := g.reserve(&g.output, 4*tile*out); err != nil {
-		return err
-	}
-	weight := deviceWeight{ptr: g.weights[0].ptr, elements: C.uint(len(w))}
-	ops := []C.wm_op{
-		{kind: C.CONVOLUTION_TEMPORAL, groups: C.uint((k + 31) / 32), out: g.tmp.ptr, x: g.input.ptr,
-			params: C.wm_params{width: C.uint(in), window: C.uint(size), stride: C.uint(dilation), state: C.uint(n), outStep: C.uint(k)}},
-		projection(g.output.ptr, g.tmp.ptr, weight, k, out),
-	}
-	for start := 0; start < n; start += tile {
-		end := min(n, start+tile)
-		if err := g.run(ops, dst[start*out:end*out], end-start, start); err != nil {
-			return err
-		}
-	}
-	return nil
+	op := projection(g.output.ptr, g.input.ptr, w, in, out)
+	return g.batches(dst, x, in, out, []C.wm_op{op})
 }

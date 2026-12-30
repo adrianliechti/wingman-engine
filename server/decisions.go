@@ -17,7 +17,7 @@ import (
 
 // The Jina API identifies questions by key. Wingman's OpenAI endpoint
 // identifies them by array position and accepts caller-defined level values.
-func (a jinaAPI) decide(ctx context.Context, body []byte) (any, error) {
+func (a encoderAPI) decide(ctx context.Context, body []byte) (any, error) {
 	var fields struct {
 		Input jsontext.Value `json:"input"`
 		State jsontext.Value `json:"state"`
@@ -85,7 +85,7 @@ func described(label, description string) string {
 	return label + ": " + description
 }
 
-func (a jinaAPI) openAIDecision(ctx context.Context, body []byte) (any, error) {
+func (a encoderAPI) openAIDecision(ctx context.Context, body []byte) (any, error) {
 	var req decisions.Request
 	if err := jsonv2.Unmarshal(body, &req); err != nil {
 		return nil, err

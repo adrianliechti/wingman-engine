@@ -7,10 +7,10 @@ tags=""
 export CGO_ENABLED=1
 case "$backend" in
   cpu)
-    # Enable Accelerate for the large speech matrix products on macOS.
+    # Enable Accelerate for the speech and embedding matrix products on macOS.
     # task cli and task build-server still produce pure Go binaries.
     case "$(uname -s)/${WM_CHECKPOINT:-}" in
-      Darwin/chatterbox-turbo|Darwin/whisper-large-v3-turbo) ;;
+      Darwin/Voxtral-*|Darwin/Mistral-Multimodal-Embed-1B|Darwin/whisper-large-v3-turbo) ;;
       *) export CGO_ENABLED=0 ;;
     esac
     ;;
@@ -63,11 +63,6 @@ case "$backend" in
     # Include the archive checksum in the cgo cache key.
     export CGO_CFLAGS="-DWM_CUDA_BUILD=$(cksum < "$lib" | cut -d ' ' -f 1)"
     export CGO_LDFLAGS="-L$cuda_root/lib64"
-    # cgo links the archive relative to the engine sources. For the CUDA
-    # server, use the checkout that produced it instead of the module cache.
-    if [ "$target" = server ]; then
-      export GOWORK="$PWD/scripts/server.work"
-    fi
     ;;
   *) echo "Expected BACKEND=cpu, metal or cuda" >&2; exit 2 ;;
 esac

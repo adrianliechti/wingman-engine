@@ -341,3 +341,30 @@ func (b *BPE) merge(ids []int, list []node) []int {
 	}
 	return ids
 }
+
+// EncodeAdded splits added tokens before applying the ordinary pre-tokenizer.
+// Whitespace on either side of a tag remains part of the surrounding text.
+func (b *BPE) EncodeAdded(s string) []int {
+	var ids []int
+	var longest [256]int
+	for token := range b.Added {
+		longest[token[0]] = max(longest[token[0]], len(token))
+	}
+	start := 0
+	for i := 0; i < len(s); i++ {
+		match := ""
+		for n := min(len(s)-i, longest[s[i]]); n > 0; n-- {
+			if _, ok := b.Added[s[i:i+n]]; ok {
+				match = s[i : i+n]
+				break
+			}
+		}
+		if match != "" {
+			ids = append(ids, b.Encode(s[start:i])...)
+			ids = append(ids, b.Added[match])
+			start = i + len(match)
+			i = start - 1
+		}
+	}
+	return append(ids, b.Encode(s[start:])...)
+}

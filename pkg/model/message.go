@@ -1,4 +1,3 @@
-// Package model defines the input shared by model-specific chat templates.
 package model
 
 import (

@@ -7,18 +7,13 @@ import (
 	"github.com/adrianliechti/wingman-engine/internal/cpu"
 	"github.com/adrianliechti/wingman-engine/internal/gpu"
 	"github.com/adrianliechti/wingman-engine/internal/graph"
-	"github.com/adrianliechti/wingman-engine/internal/jina"
 )
 
-func newEncoderDevice(backend string, cache *checkpoint.FloatCache) (jina.Device, error) {
-	switch backend {
-	case "", "cpu":
+func newEncoderDevice(backend string, cache *checkpoint.FloatCache) (graph.EncoderDevice, error) {
+	if backend == "" || backend == "cpu" {
 		return cpu.NewEncoderDevice(cache), nil
-	case "metal", "cuda":
-		return gpu.NewEncoderDevice(backend)
-	default:
-		return nil, fmt.Errorf("unknown backend %q", backend)
 	}
+	return gpu.NewEncoderDevice(backend)
 }
 
 func (o Options) weightOptions() graph.WeightOptions {

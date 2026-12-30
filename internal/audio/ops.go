@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/dense"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/activation"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/convolution"
 	"github.com/adrianliechti/wingman-engine/internal/kernels/normalization"
@@ -133,10 +134,6 @@ func (r *Run) Linear(x []float32, l Projection) []float32 {
 // All activations are time-major. Lower Conv1d weights [out,in,kernel]
 // to a projection over windows in matching [in,kernel] order.
 func (r *Run) Conv(x []float32, l Projection, size, left, stride, n int) []float32 {
-	return r.DilatedConv(x, l, size, left, stride, 1, n)
-}
-
-func (r *Run) DilatedConv(x []float32, l Projection, size, left, stride, dilation, n int) []float32 {
 	if !r.OK() {
 		return nil
 	}
@@ -152,7 +149,7 @@ func (r *Run) DilatedConv(x []float32, l Projection, size, left, stride, dilatio
 		}
 		count := min(n-start, batch)
 		tmp := buf[:count*l.In]
-		convolution.Windows(tmp, x, l.In/size, size, stride, dilation, start*stride-left)
+		convolution.Windows(tmp, x, l.In/size, size, stride, 1, start*stride-left)
 		r.Err = r.model.Device.Project(y[start*l.Out:][:count*l.Out], tmp, l.W, l.In, l.Out)
 	}
 	AddBias(y, r.Read(l.B))
@@ -196,4 +193,44 @@ func (r *Run) GELU(x []float32, up, down Projection) []float32 {
 	y := r.Linear(x, up)
 	activation.GELU(y, false)
 	return r.Linear(y, down)
+}
+
+func (b *Binder) RMS(name string, width int) LayerNorm {
+	return LayerNorm{gain: b.Get(name+".weight", width)}
+}
+
+type gatedDevice interface {
+	Gated(dst, x []float32, gate, up, down param, h, m int, gelu bool) error
+}
+
+func (r *Run) SwiGLU(x []float32, gate, up, down Projection) []float32 {
+	if !r.OK() {
+		return nil
+	}
+	if g, ok := r.model.Device.(gatedDevice); ok {
+		y := make([]float32, len(x))
+		r.Err = g.Gated(y, x, gate.W, up.W, down.W, gate.In, gate.Out, false)
+		return y
+	}
+	a, b := r.Linear(x, gate), r.Linear(x, up)
+	if !r.OK() {
+		return nil
+	}
+	activation.Gate(a, a, b, gate.Out)
+	return r.Linear(a, down)
+}
+
+type temporalDevice interface {
+	Temporal(dst, x, matrix []float32, source param, in, out int) error
+}
+
+func (r *Run) Temporal(dst, x, matrix []float32, source param, in, out int) {
+	if !r.OK() {
+		return
+	}
+	if g, ok := r.model.Device.(temporalDevice); ok {
+		r.Err = g.Temporal(dst, x, matrix, source, in, out)
+		return
+	}
+	dense.Multiply(dst, x, matrix, len(x)/in, out, in)
 }

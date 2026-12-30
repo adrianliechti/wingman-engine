@@ -25,7 +25,7 @@ func main() {
 	}
 }
 
-const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] [-verify] | pack [-model NAME_OR_DIR] -output DIR [options] | speech -input TEXT [-output FILE.wav] | transcribe -input FILE [-timestamps] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
+const usage = "usage: wingman models-dir | weights-dir | inspect [-model NAME_OR_DIR] [-verify] | pack [-model NAME_OR_DIR] -output DIR [options] | speech -input TEXT [-voice NAME] [-output FILE.wav | -pcm] | transcribe (-input FILE | -pcm) [-stream | -timestamps] | embed [options] | rerank [options] | decide [options] | image [-model NAME_OR_DIR] -prompt TEXT [-output FILE.png] | run [-model NAME_OR_DIR] -prompt TEXT [options]"
 
 func run(command string, args []string) error {
 	switch command {
@@ -46,7 +46,7 @@ func run(command string, args []string) error {
 	case "speech", "transcribe":
 		return runAudio(command, args, os.Stdin, os.Stdout)
 	case "embed", "rerank", "decide":
-		return runJina(command, args, os.Stdin, os.Stdout)
+		return runEncoder(command, args, os.Stdin, os.Stdout)
 	case "image":
 		return generateImage(args)
 	case "pack":

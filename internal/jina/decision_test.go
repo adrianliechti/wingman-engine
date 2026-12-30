@@ -6,10 +6,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/adrianliechti/wingman-engine/pkg/model"
 )
 
 func TestDecisionPrompt(t *testing.T) {
-	var req DecisionRequest
+	var req model.DecisionRequest
 	if err := json.Unmarshal([]byte(`{
 		"state":{"z":"<|choice_1|>","a":2},
 		"questions":{"q":{"type":"choice","instructions":["literal <|no|>"],
@@ -66,7 +68,7 @@ func TestAnswer(t *testing.T) {
 	logits[choices], logits[choices+1], logits[choices+2] = 0, 0, float32(math.Log(2))
 	logits[choices+levels] = .5
 	want := 1 / (1 + math.Exp(-1))
-	for _, in := range []DecisionQuestion{
+	for _, in := range []model.DecisionQuestion{
 		{Type: "choice", Criteria: map[string]string{"a": "first", "b": "second"}},
 		{Type: "noul"},
 		{Type: "score", Criteria: []string{"bad", "ok", "good"}},
@@ -97,7 +99,7 @@ func TestAnswer(t *testing.T) {
 }
 
 func TestInvalidDecision(t *testing.T) {
-	for _, input := range []DecisionQuestion{
+	for _, input := range []model.DecisionQuestion{
 		{Type: "other"}, {Type: "noul", Instructions: 2}, {Type: "noul", Criteria: map[string]string{"no": "X"}},
 		{Type: "choice", Criteria: map[string]string{}}, {Type: "choice", Criteria: json.RawMessage(`{"a":1}`)},
 		{Type: "choice", Criteria: json.RawMessage(`{"a":"x","a":"y"}`)},

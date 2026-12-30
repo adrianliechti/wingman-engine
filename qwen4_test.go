@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
+	"github.com/adrianliechti/wingman-engine/internal/clipstral"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
 )
 
@@ -389,7 +390,11 @@ func TestPretrained(t *testing.T) {
 		testSpeechModel(t, model)
 		return
 	}
-	if model.Task() != "generate" {
+	if model.cfg.Type == clipstral.Architecture {
+		testClipstralModel(t, model)
+		return
+	}
+	if model.cfg.Jina != "" {
 		testJinaModel(t, model)
 		return
 	}

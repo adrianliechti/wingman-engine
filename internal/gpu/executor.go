@@ -50,6 +50,8 @@ type Executor struct {
 	bindings                 []historyBinding
 	layout                   graph.HistoryLayout
 	inkling, visionAttention bool
+	allRows                  bool
+	mutable                  map[*graph.Buffer]buffer
 	draft                    *graph.Draft
 	draftOps, verifyOps      []C.wm_op
 	many                     []float32
@@ -118,6 +120,7 @@ func New(p *graph.Program, opt Options) (graph.Executor, error) {
 		return nil, err
 	}
 	b := &Executor{session: &session{}, device: device, logits: make([]float32, p.Steps[len(p.Steps)-1].Dst.N), inkling: c.Type == "inkling2_loop", visionAttention: p.VisionAttention}
+	b.allRows = p.AllRows
 	b.expertStats = &ExpertCounters{}
 	b.cudaGraphs = opt.CUDAGraphs && opt.Backend == "cuda"
 	b.parallel = opt.Parallel > 1
@@ -172,8 +175,33 @@ func (b *Executor) Close() {
 // GraphReplays counts reuses of an existing single-token CUDA graph.
 func (b *Executor) GraphReplays() int { return b.graphReplays }
 
+func (b *Executor) SetVector(v *graph.Buffer, x []float32) error {
+	ptr := b.mutable[v]
+	if ptr == nil || !v.Vector || len(x) != v.N || len(x) == 0 {
+		return errors.New("invalid mutable vector")
+	}
+	if C.wm_write(b.device, ptr, unsafe.Pointer(&x[0]), C.size_t(4*len(x))) != 0 {
+		return errors.New("normalization gain upload failed")
+	}
+	return nil
+}
+
 func (b *Executor) Forward(ctx context.Context, ids []int, pos int) ([]float32, error) {
 	b.rewindDraft(max(0, pos-1))
+	if b.allRows && len(ids) > 1 {
+		// The native executor reads the final buffer of each submission.
+		// Preserve every batch, including chunks split by score workspace.
+		width := len(b.logits)
+		rows := make([]float32, len(ids)*width)
+		for i := 0; i < len(ids); {
+			n := b.batchSize(pos+i, len(ids)-i, true)
+			if _, err := b.execute(ctx, b.commands, ids[i:i+n], pos+i, rows[i*width:][:n*width], true); err != nil {
+				return nil, err
+			}
+			i += n
+		}
+		return rows, nil
+	}
 	return b.execute(ctx, b.commands, ids, pos, b.logits, true)
 }
 
