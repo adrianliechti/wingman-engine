@@ -44,7 +44,7 @@ WINGMAN_METAL_BATCH=512 task server REPO="meta-models/$model" NAME=muse \
 
 For these CUDA examples, first [configure the Spark](../setup.md#spark-environment).
 
-Start with the original INT4 weights, standard activations and the matching assistant. With `-draft-tree` the assistant proposes seven candidates per check. See [greedy chat](#greedy-chat) for benchmarks at different widths.
+Start with the original INT4 weights, standard activations and the matching assistant. With `-draft-tree` the assistant proposes seven candidates per check. See [choosing a tree width](#choosing-a-tree-width) for the measurements.
 
 ```sh
 model=Muse-Glimmer-1.5-30B-INT4
@@ -131,11 +131,13 @@ WINGMAN_CUDA_MUSE_INT24=1 task bench-spec BACKEND=cuda MODEL="$model" DRAFT_TREE
 
 ## Benchmarks
 
-[Decode comparison](#decode-comparison) · [Greedy chat](#greedy-chat) · [Coding replay on the M4 Max and GB10](#coding-replay-on-the-m4-max-and-gb10) · [Other benchmark runs](#other-benchmark-runs)
+[Decode comparison](#decode-comparison) · [Greedy chat](#greedy-chat) · [Mixed chat requests](#mixed-chat-requests) · [Sampled Go code](#sampled-go-code) · [Choosing a tree width](#choosing-a-tree-width) · [Coding replay on the M4 Max and GB10](#coding-replay-on-the-m4-max-and-gb10) · [Other benchmark runs](#other-benchmark-runs)
 
 ### Decode comparison
 
-These measurements compare Wingman `21749e6` with the updated kernels on 30 December 2026. Each cell shows **before → after** in generated tokens/s, excluding prefill. The column headings give prompt lengths. Both checkpoints used FP32 KV and their standard activation precision. The DFlash-2 trees used seven proposals with the matching assistant in both builds.
+On 30 December 2026 we compared Wingman `21749e6` with the kernels in `398fa22` on a 40-core M4 Max with 128 GB of memory and a ThinkStation PGX with an NVIDIA GB10. Rates show **before → after** in generated tokens/s, excluding prefill. The column headings give prompt lengths. We used FP32 KV, standard activations and one active inference job per GPU.
+
+Both builds used seven proposals with the matching assistant for DFlash-2. We measured ordinary decoding before the final CUDA change, which only affects the DFlash-2 assistant.
 
 | GPU | Muse | 128 | 512 | 2,048 | Pooled | Change |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -144,13 +146,13 @@ These measurements compare Wingman `21749e6` with the updated kernels on 30 Dece
 | M4 Max | NVFP4 | 8.50 → 10.93 | 7.44 → 8.56 | 6.55 → 8.77 | 7.41 → 9.30 | +25.5% |
 | M4 Max | NVFP4, tree | 7.49 → 9.62 | 10.42 → 14.53 | 7.30 → 10.34 | 8.19 → 11.13 | +36.0% |
 | GB10 | INT4 | 13.97 → 14.46 | 13.55 → 14.41 | 12.63 → 13.94 | 13.36 → 14.27 | +6.8% |
-| GB10 | INT4, tree | 10.48 → 16.30 | 10.67 → 16.67 | 8.34 → 13.57 | 9.71 → 15.38 | +58.4% |
+| GB10 | INT4, tree | 10.50 → 18.08 | 10.70 → 18.32 | 8.36 → 14.92 | 9.73 → 16.96 | +74.3% |
 | GB10 | NVFP4 | 11.32 → 12.83 | 11.03 → 12.78 | 10.45 → 12.49 | 10.92 → 12.70 | +16.3% |
-| GB10 | NVFP4, tree | 8.20 → 15.74 | 10.28 → 20.01 | 7.57 → 14.91 | 8.54 → 16.61 | +94.6% |
+| GB10 | NVFP4, tree | 8.19 → 17.44 | 10.26 → 22.31 | 7.56 → 16.37 | 8.53 → 18.38 | +115.5% |
 
 We kept both builds warm, took turns every eight decode steps and finished any verification in progress before switching. We ran two passes of 96 greedy steps at each length, reversing the order on the second pass. Each pooled rate divides 576 steps by total decode time. All 48 pairs matched on the generated token IDs and the first and last logit vectors.
 
-Throughput varied with temperature and run order. In separate GB10 runs, ordinary INT4 was 4.3% slower at 128 tokens and 1.6% slower at 512. When we alternated complete requests over four passes, the pooled rate was 13.32 → 14.26 tokens/s (+7.0%). For short INT4 prompts the gains are small enough to vary between runs.
+Throughput varied with temperature and run order. In separate GB10 runs, ordinary INT4 was 4.3% slower at 128 tokens and 1.6% slower at 512. When we alternated complete requests over four passes, the pooled rate was 13.32 → 14.26 tokens/s (+7.0%). Prefill changed by 0.4%. For short INT4 prompts, run order can outweigh the decode gain.
 
 **Longer prompts** used the same paired method with one pass per row. The 65,536-token test exercises the CUDA attention path beyond 32K. The token and logit checks also matched here.
 
@@ -159,9 +161,9 @@ Throughput varied with temperature and run order. In separate GB10 runs, ordinar
 | M4 Max | INT4 | 8,192 | 96 | 9.17 → 10.66 | +16.3% |
 | M4 Max | NVFP4 | 8,192 | 96 | 7.98 → 11.95 | +49.6% |
 | GB10 | INT4 | 16,384 | 64 | 11.11 → 13.31 | +19.8% |
-| GB10 | INT4, tree | 16,384 | 64 | 10.86 → 17.48 | +61.0% |
+| GB10 | INT4, tree | 16,384 | 64 | 10.87 → 18.98 | +74.5% |
 | GB10 | INT4 | 65,536 | 48 | 7.16 → 11.08 | +54.7% |
-| GB10 | INT4, tree | 65,536 | 48 | 6.59 → 13.20 | +100.3% |
+| GB10 | INT4, tree | 65,536 | 48 | 6.70 → 14.01 | +109.1% |
 
 To run the same short prompts on your device, install the target and assistant, then run the following from the repository root. For NVFP4, change the suffix in `model`. The standard benchmark reports medians for a single build. `WM_BENCH_HASHES=1` prints both checksums outside the decode timer.
 
@@ -182,46 +184,79 @@ The [chat benchmark](../benchmarks.md#speculative-decoding-measurements) include
 | --- | --- | ---: | ---: | ---: | ---: |
 | M4 Max | INT4 | 9.03 | 9.94 → 12.31 | 9.29 | 17.81 → 15.59 |
 | M4 Max | NVFP4 | 8.75 | 11.41 → 14.18 | 10.19 | 14.43 → 17.53 |
-| GB10 | INT4 | 13.83 | 14.64 → 22.17 | 13.83 | 22.98 → 34.06 |
-| GB10 | NVFP4 | 12.45 | 12.64 → 23.41 | 12.45 | 17.34 → 31.33 |
+| GB10 | INT4 | 13.61 | 14.64 → 24.36 | 13.61 | 22.98 → 37.17 |
+| GB10 | NVFP4 | 12.23 | 12.64 → 25.66 | 12.23 | 17.34 → 34.43 |
 
-The Go task accepted more proposals per verification than the B-tree explanation. The tree improved over ordinary decoding on both tasks in the updated build. Compared with the earlier build at the same width, M4 Max INT4 slowed down on the Go task. These medians came from separate runs. Use `WM_SPEC_PROMPT` with `task bench-spec` to test your own workload.
+The Go task accepted more proposals per verification than the B-tree explanation. With the updated build, both tasks ran faster with a tree than with ordinary decoding. In the separate INT4 runs on the M4 Max, the Go task was slower than with the previous build. See [mixed chat requests](#mixed-chat-requests) for the alternating comparison. Use `WM_SPEC_PROMPT` with `task bench-spec` to test your own workload.
 
 ```sh
 model=Muse-Glimmer-1.5-30B-INT4
 task bench-spec MODEL="$model" CONTEXT=4096 KV_BITS=32 DRAFT_TREE=1 DRAFT_TOKENS=7 RUNS=3 GENERATE=96
 ```
 
-**Choosing the tree width on GB10.** Each row compares settings in the updated build. The rates follow the order of the proposal counts. Six and seven proposals both fit in one eight-row verification tile with the preceding token. INT24 decode can fit 11 proposals in a 16-row tile.
+### Mixed chat requests
 
-| GB10 setting | Proposals | B-tree tokens/s | Go tokens/s |
-| --- | ---: | ---: | ---: |
-| INT4 | 6 / 7 / 11 | 23.47 / 22.17 / 15.15 | 34.95 / 34.06 / 25.36 |
-| INT4 with INT24 decode | 7 / 11 | 23.40 / 23.82 | 35.66 / 38.62 |
-| NVFP4 | 3 / 6 / 7 | 22.15 / 25.99 / 23.41 | 25.69 / 36.20 / 31.33 |
-| NVFP4 with FP16 + FP4 prefill | 3 / 7 | 21.63 / 23.07 | 30.38 / 33.71 |
+For this comparison we enabled trees and used **each build’s default** proposal count. The M4 Max used seven proposals throughout. On the GB10 the previous build used 11 for INT4 and three for NVFP4. The updated build uses seven for both. The table compares `21749e6` with `398fa22`. The CUDA results include the effect of the new defaults.
 
-Set `WINGMAN_CUDA_MUSE_INT24=1` to try INT24 on INT4. For NVFP4, see [the two prefill switches](#cuda-on-the-spark). Both settings can change model outputs. Check [precision](#cuda-activation-precision) on representative inputs before enabling either.
+| GPU | Model | Proposals | Output tokens/s | Change | Faster requests |
+| --- | --- | ---: | ---: | ---: | ---: |
+| M4 Max | INT4 | 7 | 14.61 → 15.67 | +7.2% | 10 / 14 |
+| M4 Max | NVFP4 | 7 | 11.12 → 13.12 | +17.9% | 14 / 14 |
+| GB10 | INT4 | 11 → 7 | 12.08 → 29.81 | +146.8% | 14 / 14 |
+| GB10 | NVFP4 | 3 → 7 | 19.75 → 27.94 | +41.5% | 14 / 14 |
+
+We alternated complete requests with an empty prefix cache, FP32 KV and a 4,096-token context. Each rate divides total output tokens by total time including prefill. Eight greedy requests covered explanation, code, JSON, travel and arithmetic. Six more used the model’s sampling settings and fixed seeds. Each request allowed 96 tokens. All 56 pairs matched on output tokens, visible text and finish reason.
+
+On M4 Max INT4 the greedy Go request ran at 18.84 → 22.70 tokens/s in this test, reversing the [separate-run result](#greedy-chat). The pooled result describes this mix of requests. Individual prompts can be slower.
+
+### Sampled Go code
+
+The [sampled benchmark](../benchmarks.md#sampled-generation) times generation after the first token. We used seven proposals in both builds, an empty prefix cache and the model’s sampling settings. Each row pools 285 decode tokens across seeds 1–3. The arrows compare `21749e6` with `398fa22`.
+
+| GPU | Model | Decode tokens/s | Change |
+| --- | --- | ---: | ---: |
+| M4 Max | INT4 | 32.47 → 30.21 | -7.0% |
+| M4 Max | NVFP4 | 28.83 → 30.97 | +7.4% |
+| GB10 | INT4 | 19.89 → 33.77 | +69.8% |
+| GB10 | NVFP4 | 17.75 → 37.02 | +108.6% |
+
+All 12 pairs matched on token checksums. Every retry reused all 183 input tokens and reproduced the output tokens and finish reason.
+
+The M4 Max INT4 result fell on this prompt. A repeat of the command below on the updated Mac build alone reproduced the same outputs at 39.61 tokens/s for INT4 and 39.42 for NVFP4. Run order and load can affect a single prompt. See [mixed chat requests](#mixed-chat-requests) for alternating runs that include prefill.
+
+```sh
+model=Muse-Glimmer-1.5-30B-INT4
+task bench-sampled MODEL="$model" ASSISTANT="$model-assistant" CONTEXT=4096 KV_BITS=32 \
+  DRAFT_TREE=1 DRAFT_TOKENS=7 GENERATE=96 RUNS=3 RETRY=1 \
+  PROMPT='Implement a bounded LRU cache in Go with Get and Put, using the standard library. Include a unit test. Start with the code.'
+```
+
+### Choosing a tree width
+
+Start with seven proposals for both checkpoints. The proposals and the previous token fill one eight-row tile. To try six or eleven, use `-draft-tokens` on the CLI, `Options.DraftTokens` in Go or `DRAFT_TOKENS` with a benchmark task. The target still verifies every selected branch.
+
+| GPU | Model | 6 proposals | 7 proposals | 11 proposals |
+| --- | --- | ---: | ---: | ---: |
+| M4 Max | INT4 | 14.88 | 15.67 | — |
+| M4 Max | NVFP4 | 13.08 | 13.12 | — |
+| GB10 | INT4 | 29.77 | 29.88 | — |
+| GB10 | NVFP4 | 27.94 | 27.89 | — |
+| GB10 | INT4 with INT24 decode | 31.75 | 31.88 | 30.31 |
+
+We repeated the [14 chat requests](#mixed-chat-requests) at each width. The table gives pooled output tokens/s including prefill. We alternated widths on the same device with the updated assistant. The GB10 had a separate model loaded but idle during these tuning runs. Six and seven proposals were within 0.5% of each other on the GB10. At each precision the outputs and finish reasons matched across widths.
+
+`WINGMAN_CUDA_MUSE_INT24=1` opts into INT24 decode on INT4. For NVFP4, see [the two prefill switches](#cuda-on-the-spark). These precision changes can affect the answer. Check [agreement on representative inputs](#cuda-activation-precision) before enabling them.
 
 ### Coding replay on the M4 Max and GB10
 
-We sent the same 16-tool request to each build using Muse INT4, a seven-proposal tree, FP32 KV and a 131,072-token context. The first turn contained 14,715 input tokens. These single measurements compare `21749e6` with the updated build, **before → after**. They exclude server startup and the time spent reading the file.
+We sent the same 16-tool request to each build using Muse INT4, a seven-proposal tree, FP32 KV and a 131,072-token context. The first turn contained 14,715 input tokens. These single measurements compare `21749e6` with `398fa22`, **before → after**. They exclude server startup and the time spent reading the file.
 
 | GPU | First tool call, s | First text after file, s | Both turns, s | Answer tokens | Cached retry |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | M4 Max | 138.87 → 118.97 | 20.37 → 22.57 | 168.52 → 149.24 | 533 | 15,302 / 15,302 |
-| GB10 | 18.55 → 17.29 | 16.21 → 10.15 | 43.91 → 33.02 | 533 | 15,302 / 15,302 |
+| GB10 | 18.55 → 17.58 | 16.21 → 9.67 | 43.91 → 32.32 | 533 | 15,302 / 15,302 |
 
 The client accepted one `read` of `paths.go`, supplied the file and checked both directory overrides and the exact INT4 cache layout in the answer. The answer matched byte for byte between builds on each device. On the M4 Max the first tool call arrived sooner, but the first text after returning the file took longer. Repeating the second turn reused its entire input and produced the same answer. The [17-tool comparison](../agents.md#coding-agent-measurements) uses a different prompt.
-
-**Six or seven proposals on the GB10.** The following results use the updated build and standard activations. Each pair shows **seven → six**. The [sampled Go benchmark](../benchmarks.md#sampled-generation) used the same coding prompt as the greedy test, 96 output tokens and seeds 1–3. The coding replay used one two-turn exchange per setting.
-
-| Muse | Go decode, tokens/s | First tool call, s | Both turns, s | Answer tokens |
-| --- | ---: | ---: | ---: | ---: |
-| INT4 | 30.77 → 35.77 | 17.29 → 17.07 | 33.02 → 31.84 | 533 |
-| NVFP4 | 33.73 → 38.79 | 17.67 → 17.44 | 30.87 → 29.80 | 469 |
-
-All six pairs of sampled completions had matching token checksums. Every retry reproduced the same tokens and finish reason. Each model returned the same answer at both widths in the coding replay. Changing the checkpoint changed the answer.
 
 ## Other benchmark runs
 
