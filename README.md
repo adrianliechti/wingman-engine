@@ -37,7 +37,7 @@ Each guide covers the available checkpoints, configuration and examples. The tex
 
 - [Run the OpenAI-compatible server](docs/server.md) and use [structured output](docs/server.md#structured-output).
 - [Connect a coding agent](docs/agents.md) and measure the first tool call.
-- [Use the Go API](docs/go.md) for generation, speech and embeddings.
+- [Use the Go API](docs/go.md) for resumable downloads, idle unloading, generation, speech and photo batches.
 - [Reproduce benchmarks and compare models](docs/benchmarks.md).
 
 ## Architecture

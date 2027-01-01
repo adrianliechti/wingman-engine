@@ -4,7 +4,56 @@
 
 Import `github.com/adrianliechti/wingman-engine` as `engine`. See [setup](setup.md) for installing a checkpoint.
 
-[Text generation](#text-generation) · [Speech in Go](#speech-in-go) · [More examples](#more-examples)
+[Download a model](#download-a-model) · [Embed photos](#embed-photos) · [Text generation](#text-generation) · [Speech in Go](#speech-in-go) · [More examples](#more-examples)
+
+## Download a model
+
+With Go 1.25 or newer, call `engine.Download` from a worker and forward progress to the UI. It accepts a [pinned repository](../pkg/download/manifests) or its short name. It returns the absolute directory to pass to `engine.Open`.
+
+```go
+path, err := engine.Download(ctx, "mistralai/Mistral-Multimodal-Embed-1B", engine.DownloadOptions{
+    Progress: func(written, total int64) {
+        fmt.Printf("%d of %d bytes\n", written, total)
+    },
+})
+if err != nil {
+    return err
+}
+```
+
+Cancel the context to pause. To resume, call `Download` with a fresh context, the same name and the same models directory, even after restarting the app. Set `DownloadOptions.Dir` to override the [shared models directory](setup.md#shared-model-directory). The installer keeps partial files in a hidden directory, verifies SHA-256 digests and publishes the completed folder atomically. Repeating the call verifies an existing installation. Use `Open` directly for ordinary startup.
+
+The optional progress callback receives serialized byte counts, including verified cache files and resumed data. The final count equals the total only after success. The installer uses the Hugging Face Hub cache, honors `HF_HUB_OFFLINE=1` and supports `HF_TOKEN` for gated repositories. Apps that need a catalog and background transfers can use [`download.New`](../pkg/download/manager.go) from `github.com/adrianliechti/wingman-engine/pkg/download`.
+
+## Embed photos
+
+Open the model once and reuse the handle. Set `IdleTimeout` to release model memory after a quiet period. The next request automatically reloads the local snapshot. The timeout starts at open and resets when the last request finishes, including any streaming iterator. In-memory sessions are released on unload. Zero keeps the model loaded until `Close`, which permanently closes the handle.
+
+For example, given the `path` above and a nonempty slice of decoded `image.Image` values called `photos`, pass one input per photo.
+
+```go
+model, err := engine.Open(path, engine.Options{
+    Backend: "metal", IdleTimeout: 5 * time.Minute,
+})
+if err != nil {
+    return err
+}
+defer model.Close()
+
+inputs := make([]engine.EmbeddingInput, len(photos))
+for i, photo := range photos {
+    inputs[i].Image = photo
+}
+out, err := model.Embed(ctx, engine.EmbedRequest{Inputs: inputs})
+if err != nil {
+    return err
+}
+for i, vector := range out.Embeddings {
+    fmt.Printf("photo %d has %d dimensions\n", i, len(vector))
+}
+```
+
+Use `"cuda"` for a CUDA build or `"cpu"` for CPU inference. Mistral and Jina batch compatible photos within a single `Embed` call and return one vector per input, in order. Keep still images together and send a few at a time to limit decoded image memory. For a video, pass frames in one `EmbeddingInput.Video` to get a single vector for the clip.
 
 ## Text generation
 

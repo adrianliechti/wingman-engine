@@ -99,8 +99,9 @@ func openEncoder(dir string, c config, o Options) (*Engine, error) {
 	return e, nil
 }
 
-// Embed returns unit-normalized vectors in input order. Clipstral embeds
-// each modality separately. Jina defaults to retrieval with the document prompt.
+// Embed returns unit-normalized vectors in input order. Pass several photos
+// as separate inputs in the same call to share the vision encoder work.
+// Clipstral embeds each modality separately. Jina defaults to retrieval with the document prompt.
 // Text-only prompts are truncated at the context limit. Media must fit.
 func (e *Engine) Embed(ctx context.Context, req EmbedRequest) (EmbedResult, error) {
 	live, err := e.acquireTask(ctx, "embed")

@@ -119,6 +119,9 @@ static inline int wm_skip(const wm_op *op, int pos, int n) {
 
 static inline wm_params wm_batch(const wm_op *op, int pos, int n) {
     wm_params p = op->params;
+    // A vision feed-forward slice binds its own offsets and row count
+    // so the whole layer can share one dispatch and one scratch buffer.
+    if (p.batch) n = p.batch;
     if (op->decodeRows == 1) {
         pos = p.position;
         n = 1;

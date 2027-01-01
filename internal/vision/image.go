@@ -5,6 +5,8 @@ import (
 	"image"
 	"image/draw"
 	"math"
+
+	"github.com/adrianliechti/wingman-engine/internal/dense"
 )
 
 // Frame describes one temporal patch. Width and Height count merged
@@ -254,37 +256,55 @@ func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 		byteFilter(fx)
 		byteFilter(fy)
 	}
-	var row draw.Image
-	var pixels []byte
-	op := draw.Over
-	if e.clipstral {
-		// PIL convert("RGB") ignores alpha.
-		r := image.NewNRGBA(image.Rect(0, 0, b.Dx(), 1))
-		row, pixels, op = r, r.Pix, draw.Src
-	} else {
-		r := image.NewRGBA(image.Rect(0, 0, b.Dx(), 1))
-		row, pixels = r, r.Pix
+	// Read standard photo buffers in independent strips. Custom images
+	// may have a stateful At method, so keep their reads sequential.
+	strips, opaque := 1, false
+	switch im := src.(type) {
+	case *image.YCbCr, *image.Gray:
+		strips, opaque = 12, true
+	case *image.RGBA:
+		strips, opaque = 12, im.Opaque()
+	case *image.NRGBA:
+		strips = 12
 	}
+	strips = min(strips, b.Dy(), 1+b.Dx()*b.Dy()/(64<<10))
 	temp := make([]float32, 3*w*b.Dy())
-	for y := range b.Dy() {
-		if op == draw.Over {
-			draw.Draw(row, row.Bounds(), image.White, image.Point{}, draw.Src)
-		}
-		draw.Draw(row, row.Bounds(), src, b.Min.Add(image.Pt(0, y)), op)
-		for x, taps := range fx {
-			dst := temp[(y*w+x)*3:][:3]
-			for _, t := range taps {
-				for c := range 3 {
-					dst[c] += float32(pixels[4*t.index+c]) * t.weight
-				}
-			}
-			if bytePixels {
-				for c, v := range dst {
-					dst[c] = float32(int(min(255, max(0, v)) + 0.5))
-				}
+	dense.Parallel(strips, b.Dx()*b.Dy()/strips, func(i int) {
+		var row draw.Image
+		var pixels []byte
+		op := draw.Src
+		if e.clipstral && !opaque {
+			// PIL convert("RGB") ignores alpha.
+			r := image.NewNRGBA(image.Rect(0, 0, b.Dx(), 1))
+			row, pixels = r, r.Pix
+		} else {
+			// image/draw has a fast YCbCr conversion into RGBA.
+			r := image.NewRGBA(image.Rect(0, 0, b.Dx(), 1))
+			row, pixels = r, r.Pix
+			if !opaque {
+				op = draw.Over
 			}
 		}
-	}
+		for y := i * b.Dy() / strips; y < (i+1)*b.Dy()/strips; y++ {
+			if op == draw.Over {
+				draw.Draw(row, row.Bounds(), image.White, image.Point{}, draw.Src)
+			}
+			draw.Draw(row, row.Bounds(), src, b.Min.Add(image.Pt(0, y)), op)
+			for x, taps := range fx {
+				dst := temp[(y*w+x)*3:][:3]
+				for _, t := range taps {
+					for c := range 3 {
+						dst[c] += float32(pixels[4*t.index+c]) * t.weight
+					}
+				}
+				if bytePixels {
+					for c, v := range dst {
+						dst[c] = float32(int(min(255, max(0, v)) + 0.5))
+					}
+				}
+			}
+		}
+	})
 	mean := [3]float32{.5, .5, .5}
 	std := mean
 	if e.kind == Mistral {
@@ -313,11 +333,10 @@ func (e *Encoder) pixels(src image.Image, w, h int) []float32 {
 	return out
 }
 
-func (e *Encoder) patchify(f Frame) []float32 {
+func (e *Encoder) patchify(patches []float32, f Frame) {
 	p := e.patch
 	merge := e.mergeSize()
 	w, h := merge*f.Width*p, merge*f.Height*p
-	patches := make([]float32, merge*merge*f.Width*f.Height*e.patches.In)
 	frames := []image.Image{f.A}
 	if e.kind == Qwen || e.kind == Muse {
 		frames = append(frames, f.B)
@@ -344,5 +363,4 @@ func (e *Encoder) patchify(f Frame) []float32 {
 			}
 		}
 	}
-	return patches
 }

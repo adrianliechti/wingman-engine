@@ -32,6 +32,8 @@ type EmbeddingInput struct {
 	Parts []EmbeddingInput
 }
 
+// EmbedRequest yields one vector per input. To batch independent photos,
+// place each in its own Image input. Video frames share one vector.
 type EmbedRequest struct {
 	Inputs     []EmbeddingInput
 	Task       string

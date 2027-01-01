@@ -20,6 +20,8 @@ For a CPU-only build use `task cli`. Use `task gpu BACKEND=metal` on macOS or `t
 
 ## Download a checkpoint
 
+Go apps can [download a model with progress](go.md#download-a-model) using Go 1.25 or newer. The Go installer and shell script share the [pinned manifests](../pkg/download/manifests). The inference API still builds with Go 1.23.
+
 `task run` and `task server` fetch missing files for `REPO` in the shared model directory. Use `MODEL=/path/to/snapshot` to load an existing directory. GPU builds require cgo. The core and CPU binaries also build with `CGO_ENABLED=0`.
 
 ```sh

@@ -26,4 +26,15 @@ Each input yields a separate 1,024-dimensional vector in request order. Use a st
 
 ## Go API
 
+For photo indexing, [pass several stills in one request](../go.md#embed-photos). The encoder groups adjacent photos by patch count and keeps attention, pooling and normalization separate for each photo. Different aspect ratios can share a batch. The context limit applies to each input.
+
 In Go, call `Embed` with one of `Text`, `Image` or `Video` per `EmbeddingInput`. The text encoder has no fixed context length. Set `Options.Context` (or `-context`) to truncate text and reject larger media inputs. Audio, PDFs, fused inputs, task adapters, prompt names and smaller output dimensions are available with [Jina embeddings](jina-embeddings-v5.1.md).
+
+## Photo throughput
+
+Compare four separate calls with a single four-photo request on an installed checkpoint. Each timed iteration starts with four decoded 4,032 × 3,024 YCbCr images and includes resizing and embedding. Model loading, file reads and JPEG decoding are outside the timed loop.
+
+```sh
+WINGMAN_TEST_MODEL=Mistral-Multimodal-Embed-1B WINGMAN_TEST_GPU=metal \
+  go test -run '^$' -bench '^BenchmarkClipstralPhotos$' -benchtime=5x .
+```

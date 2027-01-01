@@ -17,7 +17,14 @@ func (*Model) VideoFrameIndices(total int) []int {
 	return vision.FrameIndices(total, min(total, 32), false)
 }
 
-func (r *run) embedInput(prefix string, in model.EmbeddingInput) ([]float32, error) {
+// Keep frames separate until we know which inputs fit in one text batch.
+// Each offset points at the first visual placeholder in that input.
+type visualRows struct {
+	frames  []vision.Frame
+	offsets []int
+}
+
+func (r *run) embedInput(prefix string, in model.EmbeddingInput, images *visualRows) ([]float32, error) {
 	parts := in.Parts
 	if parts == nil {
 		parts = []model.EmbeddingInput{in}
@@ -47,8 +54,6 @@ func (r *run) embedInput(prefix string, in model.EmbeddingInput) ([]float32, err
 	ids := []int{r.tok.Added["<|im_start|>"]}
 	text.WriteString("user\n")
 	text.WriteString(prefix)
-	var frames []vision.Frame
-	var offsets []int
 	type clip struct {
 		offset  int
 		samples []float32
@@ -69,8 +74,8 @@ func (r *run) embedInput(prefix string, in model.EmbeddingInput) ([]float32, err
 		return at
 	}
 	visual := func(f vision.Frame, id int) {
-		frames = append(frames, f)
-		offsets = append(offsets, media(cfg.VisionStart, id, cfg.VisionEnd, f.Width*f.Height))
+		images.frames = append(images.frames, f)
+		images.offsets = append(images.offsets, media(cfg.VisionStart, id, cfg.VisionEnd, f.Width*f.Height))
 	}
 	for _, in := range parts {
 		text.WriteString(in.Text)
@@ -132,13 +137,6 @@ func (r *run) embedInput(prefix string, in model.EmbeddingInput) ([]float32, err
 	if err != nil {
 		return nil, err
 	}
-	values, err := r.task.vision.EncodeWithDevice(r.ctx, frames, r)
-	if err != nil {
-		return nil, err
-	}
-	for i, v := range values {
-		copy(x[offsets[i]*r.Hidden:], v)
-	}
 	for _, c := range clips {
 		v, err := r.encodeAudio(c.samples)
 		if err != nil {
@@ -181,10 +179,19 @@ func (m *Model) Embed(ctx context.Context, req model.EmbedRequest) (model.EmbedR
 	r.task = t
 	var batch []float32
 	var lengths []int
+	var images visualRows
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
 		}
+		values, err := t.vision.EncodeWithDevice(ctx, images.frames, r)
+		if err != nil {
+			return err
+		}
+		for i, v := range values {
+			copy(batch[images.offsets[i]*m.Hidden:], v)
+		}
+		images = visualRows{}
 		if err := r.forward(batch, lengths); err != nil {
 			return err
 		}
@@ -214,7 +221,8 @@ func (m *Model) Embed(ctx context.Context, req model.EmbedRequest) (model.EmbedR
 		if err := ctx.Err(); err != nil {
 			return model.EmbedResult{}, err
 		}
-		x, err := r.embedInput(prefix, input)
+		var rows visualRows
+		x, err := r.embedInput(prefix, input, &rows)
 		if err != nil {
 			return model.EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
 		}
@@ -222,6 +230,10 @@ func (m *Model) Embed(ctx context.Context, req model.EmbedRequest) (model.EmbedR
 			if err := flush(); err != nil {
 				return model.EmbedResult{}, err
 			}
+		}
+		images.frames = append(images.frames, rows.frames...)
+		for _, offset := range rows.offsets {
+			images.offsets = append(images.offsets, len(batch)/m.Hidden+offset)
 		}
 		if batch == nil {
 			batch = x

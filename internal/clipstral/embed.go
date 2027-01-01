@@ -35,23 +35,29 @@ func (m *Model) norm(x []float32, n vision.Norm, eps float32) error {
 	return nil
 }
 
-func (m *Model) project(x []float32, l vision.Linear) ([]float32, error) {
-	y := make([]float32, l.Out)
+// Project the pooled rows together, then normalize each vector separately.
+func (m *Model) project(x []float32, l vision.Linear, result *model.EmbedResult) error {
+	y := make([]float32, len(x)/l.In*l.Out)
 	if err := m.Device.Project(y, x, l.Weight, l.In, l.Out); err != nil {
-		return nil, err
+		return err
 	}
-	var ss float64
-	for _, v := range y {
-		ss += float64(v) * float64(v)
+	for len(y) > 0 {
+		row := y[:l.Out:l.Out]
+		y = y[l.Out:]
+		var ss float64
+		for _, v := range row {
+			ss += float64(v) * float64(v)
+		}
+		if ss == 0 || math.IsNaN(ss) || math.IsInf(ss, 0) {
+			return fmt.Errorf("invalid Clipstral embedding")
+		}
+		scale := float32(1 / math.Sqrt(ss))
+		for i := range row {
+			row[i] *= scale
+		}
+		result.Embeddings = append(result.Embeddings, row)
 	}
-	if ss == 0 || math.IsNaN(ss) || math.IsInf(ss, 0) {
-		return nil, fmt.Errorf("invalid Clipstral embedding")
-	}
-	scale := float32(1 / math.Sqrt(ss))
-	for i := range y {
-		y[i] *= scale
-	}
-	return y, nil
+	return nil
 }
 
 func rotation(pos, i, n int, theta float64) vision.Rotation {
@@ -82,11 +88,9 @@ func (m *Model) captions(ctx context.Context, device vision.Device, inputs []mod
 			if err := m.norm(row, m.textNorm, c.TextEps); err != nil {
 				return err
 			}
-			vec, err := m.project(row, m.textProject)
-			if err != nil {
+			if err := m.project(row, m.textProject, result); err != nil {
 				return err
 			}
-			result.Embeddings = append(result.Embeddings, vec)
 		}
 		result.InputTokens += len(ids)
 		t.Frames, t.Rotations, ids = nil, nil, nil
@@ -164,53 +168,64 @@ func (m *Model) frame(src image.Image, size int) (vision.Frame, error) {
 	return vision.Frame{A: src, Width: units(w), Height: units(h)}, nil
 }
 
-func (m *Model) media(ctx context.Context, device vision.Device, in model.EmbeddingInput) ([]float32, int, error) {
-	images, size := in.Video, m.videoSize
-	if in.Image != nil {
-		images, size = []image.Image{in.Image}, m.imageSize
+// A video shares the image tower but has a single temporal pool and limit.
+// Stills can have different aspect ratios, each with its own attention span.
+func (m *Model) media(ctx context.Context, device vision.Device, frames []vision.Frame, video bool, result *model.EmbedResult) error {
+	encoded, err := m.visual.EncodeWithDevice(ctx, frames, device)
+	if err != nil {
+		return err
 	}
+	if video {
+		x := slices.Concat(encoded...)
+		if err := m.video(ctx, device, x, len(frames), frames[0].Height, frames[0].Width); err != nil {
+			return err
+		}
+		encoded = [][]float32{x}
+	}
+	h := m.cfg.Vision
+	pooled := make([]float32, 0, len(encoded)*h)
+	for _, x := range encoded {
+		if err := m.norm(x, m.visualNorm, m.cfg.VisionEps); err != nil {
+			return err
+		}
+		result.InputTokens += len(x) / h
+		row := x[:h]
+		for x = x[h:]; len(x) > 0; x = x[h:] {
+			for j, v := range x[:h] {
+				row[j] = max(row[j], v)
+			}
+		}
+		pooled = append(pooled, row...)
+	}
+	return m.project(pooled, m.visualProject, result)
+}
+
+func (m *Model) videoFrames(images []image.Image) ([]vision.Frame, error) {
 	if len(images) < 1 || len(images) > 600 {
-		return nil, 0, invalid("provide 1 to 600 video frames")
+		return nil, invalid("provide 1 to 600 video frames")
 	}
 	frames := make([]vision.Frame, len(images))
 	for i, src := range images {
-		f, err := m.frame(src, size)
+		f, err := m.frame(src, m.videoSize)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if src.Bounds().Size() != images[0].Bounds().Size() {
-			return nil, 0, invalid("video frame sizes differ")
+			return nil, invalid("video frame sizes differ")
 		}
 		frames[i] = f
 	}
-	h, w := frames[0].Height, frames[0].Width
-	n := len(frames) * h * w
+	if err := m.checkLimit(len(frames) * frames[0].Height * frames[0].Width); err != nil {
+		return nil, err
+	}
+	return frames, nil
+}
+
+func (m *Model) checkLimit(n int) error {
 	if m.Limit > 0 && n > m.Limit {
-		return nil, 0, invalid("media requires %d tokens, context limit is %d", n, m.Limit)
+		return invalid("media requires %d tokens, context limit is %d", n, m.Limit)
 	}
-	encoded, err := m.visual.EncodeWithDevice(ctx, frames, device)
-	if err != nil {
-		return nil, 0, err
-	}
-	x := encoded[0]
-	if in.Video != nil {
-		x = slices.Concat(encoded...)
-		if err := m.video(ctx, device, x, len(frames), h, w); err != nil {
-			return nil, 0, err
-		}
-	}
-	if err := m.norm(x, m.visualNorm, m.cfg.VisionEps); err != nil {
-		return nil, 0, err
-	}
-	// Pool each channel independently across all merged spatial/temporal rows.
-	pooled := x[:m.cfg.Vision]
-	for i := 1; i < n; i++ {
-		for j, v := range x[i*len(pooled):][:len(pooled)] {
-			pooled[j] = max(pooled[j], v)
-		}
-	}
-	vec, err := m.project(pooled, m.visualProject)
-	return vec, n, err
+	return nil
 }
 
 func (m *Model) Embed(ctx context.Context, req model.EmbedRequest) (model.EmbedResult, error) {
@@ -247,13 +262,37 @@ func (m *Model) Embed(ctx context.Context, req model.EmbedRequest) (model.EmbedR
 			}
 			continue
 		}
-		vec, n, err := m.media(ctx, device, req.Inputs[i])
-		if err != nil {
-			return model.EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
+		var frames []vision.Frame
+		video := req.Inputs[i].Video
+		if video != nil {
+			var err error
+			frames, err = m.videoFrames(video)
+			if err != nil {
+				return model.EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
+			}
+			i++
+		} else {
+			tokens := 0
+			for i < len(req.Inputs) && req.Inputs[i].Image != nil {
+				f, err := m.frame(req.Inputs[i].Image, m.imageSize)
+				if err != nil {
+					return model.EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
+				}
+				n := f.Width * f.Height
+				if tokens > 0 && tokens+n > vision.EmbeddingBatchTokens {
+					break
+				}
+				if err := m.checkLimit(n); err != nil {
+					return model.EmbedResult{}, fmt.Errorf("input %d: %w", i, err)
+				}
+				frames = append(frames, f)
+				tokens += n
+				i++
+			}
 		}
-		result.Embeddings = append(result.Embeddings, vec)
-		result.InputTokens += n
-		i++
+		if err := m.media(ctx, device, frames, video != nil, &result); err != nil {
+			return model.EmbedResult{}, fmt.Errorf("input %d: %w", start, err)
+		}
 	}
 	return result, nil
 }

@@ -284,6 +284,10 @@ func (w *workspace) attend(q, k, v []float32, rot []Rotation, regions [][]int) [
 	return out
 }
 
+// EmbeddingBatchTokens fits four square Clipstral stills in a single pass.
+// A larger frame always runs intact so attention spans all its patches.
+const EmbeddingBatchTokens = 1024
+
 // Encode batches independent images and temporal pairs to amortize weight
 // reads without retaining the tower or expanding a whole video at once.
 func (e *Encoder) Encode(ctx context.Context, frames []Frame) ([][]float32, error) {
@@ -298,12 +302,16 @@ func (e *Encoder) EncodeWithDevice(ctx context.Context, frames []Frame, device D
 		return nil, nil
 	}
 	w := workspace{Encoder: e, device: device, ctx: ctx, pairing: e.pairing(), raw: make([]byte, e.maxBytes), weight: make([]float32, e.maxWeight)}
+	limit := 512
+	if e.clipstral || e.omni {
+		limit = EmbeddingBatchTokens
+	}
 	var out [][]float32
 	for len(frames) > 0 {
 		total, n := 0, 0
 		for _, f := range frames {
 			size := f.Width * f.Height
-			if n > 0 && total+size > 512 {
+			if n > 0 && total+size > limit {
 				break
 			}
 			total += size
@@ -331,12 +339,15 @@ func (w *workspace) batch(frames []Frame, count int) []float32 {
 	}
 	side := w.mergeSize()
 	rows := count*side*side + cls*len(frames)
-	patches := make([]float32, 0, rows*w.patches.In)
+	patches := make([]float32, count*side*side*w.patches.In)
+	dst := patches
 	for _, f := range frames {
 		if w.err = w.ctx.Err(); w.err != nil {
 			return nil
 		}
-		patches = append(patches, w.patchify(f)...)
+		size := f.Width * f.Height * side * side * w.patches.In
+		w.patchify(dst[:size], f)
+		dst = dst[size:]
 	}
 	embedded := w.apply(w.patches, patches)
 	if w.err != nil {

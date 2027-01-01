@@ -143,6 +143,33 @@ func TestJinaFusedEmbedding(t *testing.T) {
 	}
 }
 
+func TestJinaPhotoBatches(t *testing.T) {
+	e := testJinaOpen(t, jinaFixture(t, "embed"), Options{Context: 2048})
+	ctx := context.Background()
+	a, b := gradientFrame(60, 40, 1), gradientFrame(40, 60, 2)
+	inputs := []EmbeddingInput{
+		{Text: "before"}, {Image: a}, {Text: "between"}, {Image: b},
+		{Parts: []EmbeddingInput{{Text: "caption"}, {Image: b}, {Image: a}}},
+		{Text: strings.Repeat("x", 1700)}, {Image: b}, {Image: a},
+	}
+	out, err := e.Embed(ctx, EmbedRequest{Inputs: inputs})
+	if err != nil || len(out.Embeddings) != len(inputs) {
+		t.Fatal(len(out.Embeddings), err)
+	}
+	var total int
+	for i, in := range inputs {
+		one, err := e.Embed(ctx, EmbedRequest{Inputs: []EmbeddingInput{in}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compareJina(t, one.Embeddings[0], out.Embeddings[i])
+		total += one.InputTokens
+	}
+	if total <= 2048 || total != out.InputTokens {
+		t.Fatalf("expected multiple batches with %d tokens, got %d", total, out.InputTokens)
+	}
+}
+
 func TestJinaRerank(t *testing.T) {
 	dir := jinaFixture(t, "rerank")
 	full := testJinaOpen(t, dir, Options{})
@@ -339,6 +366,7 @@ func checkJinaDevice(t *testing.T, backend string) {
 				{Task: "text-matching", Inputs: []EmbeddingInput{{Text: "hello, world"}}},
 			}
 			requests := slices.Concat(slices.Repeat(short, 8), []EmbedRequest{
+				{Inputs: []EmbeddingInput{{Image: gradientFrame(48, 64, 1)}, {Image: gradientFrame(64, 48, 2)}}},
 				{Task: "text-matching", Inputs: []EmbeddingInput{{Image: solidFrame(64, 0), Text: "red"}, {Audio: a}}},
 				{Inputs: []EmbeddingInput{{Video: []image.Image{solidFrame(40, 0), solidFrame(40, 255)}}}},
 				{Inputs: []EmbeddingInput{{Parts: []EmbeddingInput{{Image: solidFrame(40, 0)}, {Audio: a}, {Text: "caption"}}}}},

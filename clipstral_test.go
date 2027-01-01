@@ -7,9 +7,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/adrianliechti/wingman-engine/internal/clipstral"
 	"github.com/adrianliechti/wingman-engine/internal/testmodel"
+	"github.com/adrianliechti/wingman-engine/internal/vision"
 )
 
 func clipstralFixture(t *testing.T) string {
@@ -23,7 +27,9 @@ func clipstralFixture(t *testing.T) string {
 
 func clipstralInputs() []EmbeddingInput {
 	return []EmbeddingInput{
-		{Text: "hello"}, {Text: "über 42"}, {Image: gradientFrame(41, 38, 0)},
+		{Text: "hello"}, {Text: "über 42"},
+		{Image: gradientFrame(41, 38, 0)}, {Image: gradientFrame(50, 20, 1)},
+		{Image: gradientFrame(27, 64, 2)}, {Image: gradientFrame(41, 41, 3)},
 		{Video: []image.Image{gradientFrame(64, 45, 0), gradientFrame(64, 45, 1)}}, {Text: "hello</s>ignored"}, {},
 	}
 }
@@ -51,7 +57,7 @@ func TestClipstral(t *testing.T) {
 	ctx := context.Background()
 	inputs := clipstralInputs()
 	out, err := e.Embed(ctx, EmbedRequest{Inputs: inputs, Dimensions: 64})
-	if err != nil || len(out.Embeddings) != len(inputs) || out.InputTokens != 3+8+4+2+3+2 {
+	if err != nil || len(out.Embeddings) != len(inputs) || out.InputTokens != 3+8+4+2+2+4+2+3+2 {
 		t.Fatal(out.InputTokens, len(out.Embeddings), err)
 	}
 	for i, in := range inputs {
@@ -69,7 +75,7 @@ func TestClipstral(t *testing.T) {
 			t.Fatalf("embedding %d length %d norm %f", i, len(v), ss)
 		}
 	}
-	compareJina(t, out.Embeddings[0], out.Embeddings[4])
+	compareJina(t, out.Embeddings[0], out.Embeddings[len(inputs)-2])
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := e.Embed(canceled, EmbedRequest{Inputs: inputs}); !errors.Is(err, context.Canceled) {
@@ -95,12 +101,103 @@ func TestClipstral(t *testing.T) {
 	}
 }
 
+func TestClipstralPhotoLimit(t *testing.T) {
+	e, err := Open(clipstralFixture(t), Options{Context: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	// Each square still uses four tokens. The context applies per photo,
+	// including when another photo has to start a fresh vision batch.
+	first := EmbeddingInput{Image: gradientFrame(45, 45, 1)}
+	last := EmbeddingInput{Image: gradientFrame(31, 40, 2)}
+	inputs := slices.Repeat([]EmbeddingInput{first}, vision.EmbeddingBatchTokens/4)
+	inputs = append(inputs, last, first)
+	ctx := context.Background()
+	out, err := e.Embed(ctx, EmbedRequest{Inputs: inputs})
+	if err != nil || len(out.Embeddings) != len(inputs) || out.InputTokens != 4*len(inputs) {
+		t.Fatal(len(out.Embeddings), out.InputTokens, err)
+	}
+	compareJina(t, out.Embeddings[0], out.Embeddings[len(inputs)-1])
+	if slices.Equal(out.Embeddings[0], out.Embeddings[len(inputs)-2]) {
+		t.Fatal("lost distinct photo across batch boundary")
+	}
+	bad := EmbeddingInput{Image: image.NewRGBA(image.Rectangle{})}
+	_, err = e.Embed(ctx, EmbedRequest{Inputs: []EmbeddingInput{first, last, bad}})
+	if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "input 2:") {
+		t.Fatal(err)
+	}
+}
+
+type photoDevice interface {
+	clipstral.Device
+	vision.Device
+	vision.LayerDevice
+}
+
+type recordPhotoBatches struct {
+	photoDevice
+	spans [][2]int
+}
+
+func (d *recordPhotoBatches) EncodeLayers(x []float32, tower vision.Tower) (bool, error) {
+	if len(tower.Frames) > len(d.spans) {
+		d.spans = tower.Frames
+	}
+	return d.photoDevice.EncodeLayers(x, tower)
+}
+
 func TestGPUClipstral(t *testing.T) {
 	backend := os.Getenv("WINGMAN_TEST_GPU")
 	if backend == "" {
 		t.Skip("set WINGMAN_TEST_GPU for native parity")
 	}
 	checkClipstralDevice(t, backend)
+}
+
+// BenchmarkClipstralPhotos measures a warm engine on decoded 12 MP photos.
+// It includes conversion and resizing, but excludes file I/O and JPEG decode.
+func BenchmarkClipstralPhotos(b *testing.B) {
+	dir := os.Getenv("WINGMAN_TEST_MODEL")
+	if dir == "" {
+		b.Skip("set WINGMAN_TEST_MODEL to Mistral-Multimodal-Embed-1B")
+	}
+	e, err := Open(dir, Options{Backend: os.Getenv("WINGMAN_TEST_GPU")})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+	photos := make([]EmbeddingInput, 4)
+	for i := range photos {
+		im := image.NewYCbCr(image.Rect(0, 0, 4032, 3024), image.YCbCrSubsampleRatio420)
+		for j := range im.Y {
+			im.Y[j] = byte(j*3 + i)
+		}
+		for j := range im.Cb {
+			im.Cb[j], im.Cr[j] = byte(j*11+i), byte(j*17+i*9)
+		}
+		photos[i].Image = im
+	}
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"single", 1}, {"batch", len(photos)}} {
+		b.Run(tc.name, func(b *testing.B) {
+			run := func() {
+				for inputs := range slices.Chunk(photos, tc.size) {
+					if _, err := e.Embed(context.Background(), EmbedRequest{Inputs: inputs}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			run()
+			b.ResetTimer()
+			for range b.N {
+				run()
+			}
+			b.ReportMetric(float64(b.N*len(photos))/b.Elapsed().Seconds(), "photos/s")
+		})
+	}
 }
 
 func checkClipstralDevice(t *testing.T, backend string) {
@@ -111,9 +208,18 @@ func checkClipstralDevice(t *testing.T, backend string) {
 			t.Fatal(err)
 		}
 		defer e.Close()
+		var recorder *recordPhotoBatches
+		if backend != "cpu" {
+			m := e.embedder.(*clipstral.Model)
+			recorder = &recordPhotoBatches{photoDevice: m.Device.(photoDevice)}
+			m.Device = recorder
+		}
 		out, err := e.Embed(context.Background(), EmbedRequest{Inputs: clipstralInputs()})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if recorder != nil && !slices.Equal(recorder.spans, [][2]int{{0, 16}, {16, 24}, {24, 32}, {32, 48}}) {
+			t.Fatalf("wanted four independent photos in a single device call, got %v", recorder.spans)
 		}
 		return out.Embeddings
 	}

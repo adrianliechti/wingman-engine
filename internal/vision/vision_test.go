@@ -10,6 +10,34 @@ import (
 	"testing"
 )
 
+func TestPhotoResize(t *testing.T) {
+	// Hide the concrete image type to exercise the sequential conversion
+	// on the same pixels. Include a crop with odd chroma sample boundaries.
+	bounds := image.Rect(3, 5, 505, 346)
+	yuv := image.NewYCbCr(bounds, image.YCbCrSubsampleRatio420)
+	for i := range yuv.Y {
+		yuv.Y[i] = byte(i)
+	}
+	for i := range yuv.Cb {
+		yuv.Cb[i], yuv.Cr[i] = byte(i*17), byte(i*11)
+	}
+	rgba := image.NewRGBA(bounds)
+	draw.Draw(rgba, bounds, yuv, bounds.Min, draw.Src)
+	alpha := image.NewNRGBA(bounds)
+	for i := range alpha.Pix {
+		alpha.Pix[i] = byte(i * 7)
+	}
+	for _, e := range []Encoder{{kind: Mistral, clipstral: true}, {kind: Qwen, omni: true}} {
+		for _, src := range []image.Image{yuv, rgba, alpha} {
+			got := e.pixels(src, 120, 80)
+			want := e.pixels(struct{ image.Image }{src}, 120, 80)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: parallel resize changed %T", e.kind, src)
+			}
+		}
+	}
+}
+
 func TestByteImageResize(t *testing.T) {
 	// Torchvision bicubic antialiasing on byte inputs, including overshoot
 	// at a sharp edge and rounding between horizontal and vertical passes.
@@ -42,7 +70,8 @@ func TestTemporalLayouts(t *testing.T) {
 	f := Frame{solid(color.RGBA{255, 0, 0, 255}), solid(color.RGBA{0, 255, 0, 255}), 1, 1}
 	for kind, want := range map[string][]float32{Qwen: {1, -1, -1, 1, -1, -1}, Muse: {1, -1, -1, -1, 1, -1}} {
 		e := Encoder{kind: kind, patch: 1, patches: Linear{In: 6}}
-		got := e.patchify(f)
+		got := make([]float32, 4*e.patches.In)
+		e.patchify(got, f)
 		for i := range 4 {
 			if !slices.Equal(got[i*6:][:6], want) {
 				t.Fatal(kind, got)

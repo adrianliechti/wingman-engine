@@ -126,13 +126,6 @@ func (g *Device) EncodeLayers(x []float32, t vision.Tower) (bool, error) {
 		op.kind, op.params.state = C.NORMALIZATION_MODULATE, 1
 		return append(ops, bind(op, state, state, y, vector(scale, 2)))
 	}
-	run := func(ops []C.wm_op, rows int, dst []float32) error {
-		if problem != nil {
-			return problem
-		}
-		return g.run(ops, dst, rows, 0)
-	}
-
 	for i, b := range t.Layers {
 		small = small[:0]
 		var w [7]deviceWeight
@@ -236,30 +229,32 @@ func (g *Device) EncodeLayers(x []float32, t vision.Tower) (bool, error) {
 			}
 			act = bind(act, wide, wide, vector(b.Up.Bias, 1))
 		}
-		last := bias(nil, tmp, b.Down)
-		last = accumulate(last, tmp, b.Post2, b.Scale2)
-
-		if problem == nil {
-			problem = g.upload(&g.mod, small)
-		}
-		if err := run(ops, n, nil); err != nil {
-			return false, err
-		}
+		// Reuse the wide buffers within the layer without waiting for
+		// the device between slices. Only the last slice can be short.
 		for j := 0; j < n; j += slice {
-			ops := []C.wm_op{project(wide, norm.at(j*h), w[4], h, pitch)}
+			start := len(ops)
+			ops = append(ops, project(wide, norm.at(j*h), w[4], h, pitch))
 			if gated {
 				ops = append(ops, project(gate, norm.at(j*h), w[5], h, pitch))
 			}
 			ops = append(ops, act, project(tmp.at(j*h), wide, w[6], pitch, h))
-			if err := run(ops, min(slice, n-j), nil); err != nil {
-				return false, err
+			for k := start; k < len(ops); k++ {
+				ops[k].params.batch = C.uint(min(slice, n-j))
 			}
+		}
+		ops = bias(ops, tmp, b.Down)
+		ops = accumulate(ops, tmp, b.Post2, b.Scale2)
+		if problem != nil {
+			return false, problem
+		}
+		if err := g.upload(&g.mod, small); err != nil {
+			return false, err
 		}
 		var dst []float32
 		if i+1 == len(t.Layers) {
 			dst = x
 		}
-		if err := run(last, n, dst); err != nil {
+		if err := g.run(ops, dst, n, 0); err != nil {
 			return false, err
 		}
 	}
