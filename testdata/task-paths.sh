@@ -31,7 +31,7 @@ task --silent verify WINGMAN_MODELS="$shared" MODEL=standalone >/dev/null
 # Exercise the run command and the downloader without building over a
 # developer's CLI or contacting Hugging Face.
 unset BITS WM_BITS CHECKPOINT WM_CHECKPOINT SOURCE_ONLY
-mkdir "$tmp/bin" "$tmp/scripts"
+mkdir -p "$tmp/bin" "$tmp/scripts" "$tmp/pkg/download/manifests"
 cp Taskfile.yml "$tmp/"
 cp scripts/download-model.sh "$tmp/scripts/"
 cd "$tmp"
@@ -58,7 +58,8 @@ test "$(task --silent run REPO=fixture/standalone WINGMAN_MODELS="$shared" BITS=
 # The preparation step must not prepend a status line to binary stdout.
 mkdir "$shared/Voxtral-4B-TTS-2603"
 printf abc >"$shared/Voxtral-4B-TTS-2603/params.json"
-echo "3 params.json ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >scripts/voxtral-tts-files.txt
+echo "mistralai/Voxtral-4B-TTS-2603 revision" >pkg/download/manifests/voxtral-tts-files.txt
+echo "3 params.json ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >>pkg/download/manifests/voxtral-tts-files.txt
 test "$(task --silent run REPO=mistralai/Voxtral-4B-TTS-2603 WINGMAN_MODELS="$shared" BACKEND=cpu 2>"$tmp/prepare.log")" = 'speech 0'
 grep -q 'Model ready' "$tmp/prepare.log"
 
@@ -76,7 +77,8 @@ printf bc >>"$2"
 EOF
 chmod +x bin/curl
 path=adapters/retrieval/adapter_model.safetensors
-echo "3 $path ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >scripts/jina-embeddings-files.txt
+echo "jinaai/jina-embeddings-v5.1-omni-small revision" >pkg/download/manifests/jina-embeddings-files.txt
+echo "3 $path ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >>pkg/download/manifests/jina-embeddings-files.txt
 repo=jinaai/jina-embeddings-v5.1-omni-small
 PATH="$tmp/bin:$PATH" scripts/download-model.sh "$repo" "$shared/omni" >"$tmp/download.log" 2>&1 || {
     cat "$tmp/download.log" >&2
@@ -87,7 +89,7 @@ VERIFY=1 scripts/download-model.sh "$repo" "$shared/omni" >/dev/null
 
 # Preset voice files also have to retain their subdirectory.
 path=voice_embedding/casual_male.pt
-echo "3 $path ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >>scripts/voxtral-tts-files.txt
+echo "3 $path ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" >>pkg/download/manifests/voxtral-tts-files.txt
 repo=mistralai/Voxtral-4B-TTS-2603
 PATH="$tmp/bin:$PATH" scripts/download-model.sh "$repo" "$shared/Voxtral-4B-TTS-2603" >"$tmp/voices.log" 2>&1 || {
     cat "$tmp/voices.log" >&2

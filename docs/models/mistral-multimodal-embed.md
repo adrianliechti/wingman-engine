@@ -2,7 +2,7 @@
 
 [All models](../../README.md#supported-models) · [Setup](../setup.md) · [Server](../server.md) · [Go API](../go.md) · [Benchmark methods](../benchmarks.md)
 
-[mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) (Clipstral) maps multilingual text, images and videos into the same space. The [download](../../scripts/mistral-multimodal-embed-files.txt) is 2.50 GB. CPU, Metal and CUDA use the original weights (`BITS=0`). Compare the returned unit vectors with a dot product to get cosine similarity.
+[mistralai/Mistral-Multimodal-Embed-1B](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B) (Clipstral) maps multilingual text, images and videos into the same space. The [download](../../pkg/download/manifests/mistral-multimodal-embed-files.txt) is 2.50 GB. CPU, Metal and CUDA use the original weights (`BITS=0`). Compare the returned unit vectors with a dot product to get cosine similarity.
 
 [CLI and server](#cli-and-server) · [HTTP API](#http-api) · [Go API](#go-api)
 

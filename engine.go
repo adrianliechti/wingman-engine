@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/adrianliechti/wingman-engine/internal/checkpoint"
@@ -48,6 +50,10 @@ type Options struct {
 	Checkpoints        int    // prompt boundaries retained per session, defaults to one
 	CheckpointInterval int    // optional token interval for additional checkpoints during text prefill
 	Context            int    // defaults to min(4096, model limit), full limit for embedding and ranking, fixed for speech
+
+	// IdleTimeout releases the model after this long without requests.
+	// The next request reloads it. Zero keeps the model resident until Close.
+	IdleTimeout time.Duration
 }
 
 type Message = model.Message
@@ -109,6 +115,7 @@ var ErrSourceWeights = errors.New("model requires source weights (bits=0)")
 
 type Engine struct {
 	session
+	idle          *idleModel
 	sessions      sessionCache
 	sharedPrefix  bool
 	disk          *sessionDisk
@@ -156,6 +163,9 @@ func validateExperts(opts Options, hasExperts bool) error {
 
 // Open loads a local snapshot by name or explicit path. See ModelPath.
 func Open(dir string, opts Options) (*Engine, error) {
+	if opts.IdleTimeout < 0 {
+		return nil, errors.New("idle timeout must be non-negative")
+	}
 	if opts.Parallel < 0 {
 		return nil, errors.New("parallel generation count must be non-negative")
 	}
@@ -196,6 +206,25 @@ func Open(dir string, opts Options) (*Engine, error) {
 			return nil, err
 		}
 	}
+	if opts.IdleTimeout > 0 {
+		// Resolve relative paths once, even if the host later changes directory.
+		if dir, err = filepath.Abs(dir); err != nil {
+			return nil, err
+		}
+		if opts.DFlash2 != "" {
+			if opts.DFlash2, err = filepath.Abs(opts.DFlash2); err != nil {
+				return nil, err
+			}
+		}
+	}
+	first, err := openModel(dir, opts)
+	if err != nil || opts.IdleTimeout == 0 {
+		return first, err
+	}
+	return withIdle(first, opts.IdleTimeout, func() (*Engine, error) { return openModel(dir, opts) }), nil
+}
+
+func openModel(dir string, opts Options) (*Engine, error) {
 	c, err := readConfig(dir)
 	if err != nil {
 		return nil, err
@@ -350,6 +379,9 @@ type ExpertCacheStats = gpu.ExpertCacheStats
 // ExpertCacheStats returns allocation sizes and cumulative transfers across
 // all sessions. It is safe to call during generation and after Close.
 func (e *Engine) ExpertCacheStats() ExpertCacheStats {
+	if e.idle != nil {
+		return e.snapshot().ExpertCache
+	}
 	if e.experts == nil {
 		return ExpertCacheStats{}
 	}
@@ -420,8 +452,13 @@ func (e *Engine) release() {
 // Gemma, Muse, Inkling and Mistral filter private blocks before streaming text.
 func (e *Engine) StreamsThinking() bool { return e.cfg.Q4 != nil }
 
-// Close waits for active requests. Call after leaving generation iterators.
+// Close permanently closes the handle, including an idle model, and waits
+// for active requests. Call after leaving any streaming iterators.
 func (e *Engine) Close() {
+	if e.idle != nil {
+		e.idle.close()
+		return
+	}
 	if e.scheduler != nil {
 		e.scheduler.shutdown()
 	}
@@ -596,6 +633,16 @@ func (e *Engine) Generate(ctx context.Context, r Request) iter.Seq2[Chunk, error
 // special-token removal and filtering of private reasoning.
 func (e *Engine) generate(ctx context.Context, request Request, onToken func(int)) iter.Seq2[Chunk, error] {
 	return func(yield func(Chunk, error) bool) {
+		if e.idle != nil {
+			live, err := e.retain(ctx, "generate")
+			if err != nil {
+				yield(Chunk{}, err)
+				return
+			}
+			defer e.idle.release()
+			live.generate(ctx, request, onToken)(yield)
+			return
+		}
 		measurement := e.stats.begin()
 		reject := func(err error) {
 			measurement.err = err

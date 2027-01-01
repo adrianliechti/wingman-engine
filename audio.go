@@ -149,12 +149,13 @@ func (e *Engine) Synthesize(ctx context.Context, req SpeechRequest) (SpeechResul
 // samples or PCM bytes in order. Ending iteration stops generation.
 func (e *Engine) SynthesizeStream(ctx context.Context, req SpeechRequest) iter.Seq2[SpeechResult, error] {
 	return func(yield func(SpeechResult, error) bool) {
-		if err := e.acquire(ctx, "speech"); err != nil {
+		live, err := e.acquireTask(ctx, "speech")
+		if err != nil {
 			yield(SpeechResult{}, err)
 			return
 		}
-		defer e.release()
-		for part, err := range e.synthesizer.Synthesize(ctx, req) {
+		defer e.releaseTask(live)
+		for part, err := range live.synthesizer.Synthesize(ctx, req) {
 			if !yield(SpeechResult(part), err) || err != nil {
 				return
 			}
@@ -165,11 +166,12 @@ func (e *Engine) SynthesizeStream(ctx context.Context, req SpeechRequest) iter.S
 // Transcribe recognizes speech in mono 16 kHz audio, optionally returning
 // segment timestamps in seconds relative to the start of the recording.
 func (e *Engine) Transcribe(ctx context.Context, req TranscribeRequest) (Transcription, error) {
-	if err := e.acquire(ctx, "transcribe"); err != nil {
+	live, err := e.acquireTask(ctx, "transcribe")
+	if err != nil {
 		return Transcription{}, err
 	}
-	defer e.release()
-	return e.transcriber.Transcribe(ctx, req)
+	defer e.releaseTask(live)
+	return live.transcriber.Transcribe(ctx, req)
 }
 
 // StreamsTranscription reports whether the active model accepts incremental audio.
@@ -184,12 +186,13 @@ func (e *Engine) StreamsTranscription() bool {
 // cancellation when waiting for audio. Use Transcribe for timestamps.
 func (e *Engine) TranscribeStream(ctx context.Context, req TranscribeRequest, chunks iter.Seq2[[]float32, error]) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
-		if err := e.acquire(ctx, "transcribe"); err != nil {
+		live, err := e.acquireTask(ctx, "transcribe")
+		if err != nil {
 			yield("", err)
 			return
 		}
-		defer e.release()
-		stream, ok := e.transcriber.(model.StreamingTranscriber)
+		defer e.releaseTask(live)
+		stream, ok := live.transcriber.(model.StreamingTranscriber)
 		if !ok {
 			yield("", fmt.Errorf("%w: model does not support streaming transcription", ErrInvalidRequest))
 			return

@@ -61,10 +61,7 @@ func (h *DurationHistogram) observe(d time.Duration) {
 
 // Metrics never takes the executor slot or waits for a reader or GPU.
 func (e *Engine) Metrics() Metrics {
-	e.stats.mu.Lock()
-	m := e.stats.data
-	e.stats.mu.Unlock()
-	m.ExpertCache = e.ExpertCacheStats()
+	m := e.snapshot()
 	for _, h := range []*DurationHistogram{&m.QueueTime, &m.TimeToFirstToken, &m.RequestTime} {
 		var total uint64
 		for i, d := range durationLimits {
@@ -73,6 +70,21 @@ func (e *Engine) Metrics() Metrics {
 			h.Buckets[i].Count = total
 		}
 	}
+	return m
+}
+
+// Keep the raw per-bucket counts across idle unloads. Metrics converts a
+// copy to cumulative counts at read time.
+func (e *Engine) snapshot() Metrics {
+	if e.idle != nil {
+		e.idle.mu.Lock()
+		defer e.idle.mu.Unlock()
+		return e.idle.snapshotLocked()
+	}
+	e.stats.mu.Lock()
+	m := e.stats.data
+	e.stats.mu.Unlock()
+	m.ExpertCache = e.ExpertCacheStats()
 	return m
 }
 

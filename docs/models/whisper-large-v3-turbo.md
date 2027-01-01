@@ -19,7 +19,7 @@ task run REPO=openai/whisper-large-v3-turbo BACKEND=metal -- \
   -input /tmp/train.wav -language en -timestamps
 ```
 
-**[Whisper](../../scripts/whisper-large-v3-turbo-files.txt)** is the default `transcribe` model. It detects language automatically or accepts a language code such as `-language de`. Use `-prompt` for prior transcript context or spellings of names. Whisper uses greedy decoding in 30-second windows, revisiting unfinished segments at the next window.
+**[Whisper](../../pkg/download/manifests/whisper-large-v3-turbo-files.txt)** is the default `transcribe` model. It detects language automatically or accepts a language code such as `-language de`. Use `-prompt` for prior transcript context or spellings of names. Whisper uses greedy decoding in 30-second windows, revisiting unfinished segments at the next window.
 
 ## Recording formats
 

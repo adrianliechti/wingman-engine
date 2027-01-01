@@ -16,7 +16,7 @@ The Mini checkpoint includes its DSpark predictor. The decoder uses both NVFP4 a
 
 For these CUDA examples, first [configure the Spark](../setup.md#spark-environment).
 
-Use `BITS=4` with the pinned [Inkling files](../../scripts/inkling-files.txt). The text decoder uses 18.89 GB of weights. It keeps the trained NVFP4 experts in the first 20 layers and MXFP8 experts in the last four. Three passes through the 12 middle layers share weights. Each of the 48 layer visits has its own KV cache and convolution state. At 4,096 tokens, FP32 KV uses 1,216 MiB with the predictor off.
+Use `BITS=4` with the pinned [Inkling files](../../pkg/download/manifests/inkling-files.txt). The text decoder uses 18.89 GB of weights. It keeps the trained NVFP4 experts in the first 20 layers and MXFP8 experts in the last four. Three passes through the 12 middle layers share weights. Each of the 48 layer visits has its own KV cache and convolution state. At 4,096 tokens, FP32 KV uses 1,216 MiB with the predictor off.
 
 ```sh
 WINGMAN_CUDA_FP16=1 WINGMAN_CUDA_FP4=1 task server REPO=thinkingmachines/Inkling-2-Mini NAME=inkling \

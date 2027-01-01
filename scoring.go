@@ -18,23 +18,25 @@ type DecisionResult = model.DecisionResult
 // Rerank scores passages jointly, retaining their original zero-based indexes.
 // It uses up to 1024 query tokens and 8192 tokens from each passage.
 func (e *Engine) Rerank(ctx context.Context, req RerankRequest) (RerankResult, error) {
-	if err := e.acquire(ctx, "rerank"); err != nil {
+	live, err := e.acquireTask(ctx, "rerank")
+	if err != nil {
 		return RerankResult{}, err
 	}
-	defer e.release()
-	return e.reranker.Rerank(ctx, req)
+	defer e.releaseTask(live)
+	return live.reranker.Rerank(ctx, req)
 }
 
 // Decide scores each question from its final prompt token. Reuse a shared
 // prefix when the questions have the same state and system instructions.
 func (e *Engine) Decide(ctx context.Context, req DecisionRequest) (DecisionResult, error) {
-	if err := e.acquire(ctx, "decide"); err != nil {
+	live, err := e.acquireTask(ctx, "decide")
+	if err != nil {
 		return DecisionResult{}, err
 	}
-	defer e.release()
-	result, err := e.decider.Decide(ctx, req)
+	defer e.releaseTask(live)
+	result, err := live.decider.Decide(ctx, req)
 	if err != nil && !errors.Is(err, ErrInvalidRequest) {
-		e.resetPrefix()
+		live.resetPrefix()
 	}
 	return result, err
 }

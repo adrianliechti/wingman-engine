@@ -103,11 +103,12 @@ func openEncoder(dir string, c config, o Options) (*Engine, error) {
 // each modality separately. Jina defaults to retrieval with the document prompt.
 // Text-only prompts are truncated at the context limit. Media must fit.
 func (e *Engine) Embed(ctx context.Context, req EmbedRequest) (EmbedResult, error) {
-	if err := e.acquire(ctx, "embed"); err != nil {
+	live, err := e.acquireTask(ctx, "embed")
+	if err != nil {
 		return EmbedResult{}, err
 	}
-	defer e.release()
-	return e.embedder.Embed(ctx, req)
+	defer e.releaseTask(live)
+	return live.embedder.Embed(ctx, req)
 }
 
 // VideoFrameIndices returns the source frames to decode for EmbeddingInput.Video,

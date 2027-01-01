@@ -32,7 +32,7 @@ task test-model MTP=1   # check the same reply with the built-in predictor
 task test           # Go, portable kernel and Wingman server tests
 ```
 
-The [download script](../scripts/download-model.sh) uses one pinned manifest per repository. For [Qwen4](../scripts/qwen4-files.txt) it fetches the 33 source shards, their index, the config, chat template and Qwen’s [compatibility tokenizer](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main/tokenizer-compat). It resumes partial transfers and skips completed files of the expected size. The engine accepts `tokenizer.json` in the root or under `tokenizer-compat/`. It implements the text chat format directly and never executes downloaded code.
+The [download script](../scripts/download-model.sh) uses one pinned manifest per repository. For [Qwen4](../pkg/download/manifests/qwen4-files.txt) it fetches the 33 source shards, their index, the config, chat template and Qwen’s [compatibility tokenizer](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main/tokenizer-compat). It resumes partial transfers and skips completed files of the expected size. The engine accepts `tokenizer.json` in the root or under `tokenizer-compat/`. It implements the text chat format directly and never executes downloaded code.
 
 Set `REPO` to download another model. Use `MODEL=alias` to name the snapshot in the shared directory or `MODEL=./destination` to specify an exact path. `task verify` accepts the same arguments.
 
